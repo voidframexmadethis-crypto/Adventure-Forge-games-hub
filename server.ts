@@ -1,0 +1,2144 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import AdmZip from 'adm-zip';
+import dotenv from 'dotenv';
+import express from 'express';
+import type {Request, Response, NextFunction} from 'express';
+import {createServer as createViteServer} from 'vite';
+import type {
+  IntegrationReadiness,
+  PublicGameListing,
+  PurchaseLedgerRecord,
+  PwaBundleInfo,
+  StudioGameRecord,
+  TargetPlatformKey,
+  WebhookTestStatus,
+} from './shared/types.ts';
+
+dotenv.config();
+
+const PORT = 3000;
+const ROOT_DIR = process.cwd();
+const DATA_DIR = path.join(ROOT_DIR, '.data');
+const STORE_FILE = path.join(DATA_DIR, 'store.json');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+
+// Runtime-only HMAC signing key for short-lived owner studio bearer sessions & fallback download tokens
+const SESSION_SIGNING_KEY = crypto.randomBytes(32);
+
+const TARGET_PLATFORM_KEYS: ReadonlyArray<TargetPlatformKey> = [
+  'iPhone',
+  'iPad',
+  'Android',
+  'Windows',
+  'Mac',
+  'Xbox',
+];
+
+interface StoredPasskeyMeta {
+  credentialId: string;
+  label: string;
+  publicKeyPem?: string;
+  signCount?: number;
+  createdAt: string;
+  transports: string[];
+}
+
+interface StoreState {
+  games: StudioGameRecord[];
+  purchases: PurchaseLedgerRecord[];
+  studioCredentialHash: string | null;
+  studioSessionVersion: number;
+  passkeys: StoredPasskeyMeta[];
+  webhookTestStatus: WebhookTestStatus;
+}
+
+const DEFAULT_WEBHOOK_TEST_STATUS: WebhookTestStatus = {
+  tested: false,
+  verified: false,
+  lastTestedAt: null,
+  lastEventType: null,
+  lastMessage: 'Webhook signature verification has not been tested yet.',
+};
+
+const DEFAULT_GAMES: StudioGameRecord[] = [];
+
+function ensureStorageDirs() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, {recursive: true});
+  }
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, {recursive: true});
+  }
+}
+
+function loadStore(): StoreState {
+  ensureStorageDirs();
+  if (!fs.existsSync(STORE_FILE)) {
+    const initial: StoreState = {
+      games: DEFAULT_GAMES,
+      purchases: [],
+      studioCredentialHash: null,
+      studioSessionVersion: 1,
+      passkeys: [],
+      webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
+    };
+    fs.writeFileSync(STORE_FILE, JSON.stringify(initial, null, 2));
+    return initial;
+  }
+  try {
+    const raw = fs.readFileSync(STORE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<StoreState>;
+    const rawStatus = parsed.webhookTestStatus;
+    const webhookTestStatus: WebhookTestStatus =
+      rawStatus && typeof rawStatus === 'object'
+        ? {
+            tested: Boolean(rawStatus.tested),
+            verified: Boolean(rawStatus.verified),
+            lastTestedAt: typeof rawStatus.lastTestedAt === 'string' ? rawStatus.lastTestedAt : null,
+            lastEventType:
+              rawStatus.lastEventType === 'paid' || rawStatus.lastEventType === 'refunded'
+                ? rawStatus.lastEventType
+                : null,
+            lastMessage:
+              typeof rawStatus.lastMessage === 'string'
+                ? rawStatus.lastMessage
+                : DEFAULT_WEBHOOK_TEST_STATUS.lastMessage,
+          }
+        : {...DEFAULT_WEBHOOK_TEST_STATUS};
+    return {
+      games: Array.isArray(parsed.games) ? parsed.games : DEFAULT_GAMES,
+      purchases: Array.isArray(parsed.purchases) ? parsed.purchases : [],
+      studioCredentialHash: typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
+      studioSessionVersion:
+        typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
+          ? parsed.studioSessionVersion
+          : 1,
+      passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+      webhookTestStatus,
+    };
+  } catch {
+    return {
+      games: DEFAULT_GAMES,
+      purchases: [],
+      studioCredentialHash: null,
+      studioSessionVersion: 1,
+      passkeys: [],
+      webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
+    };
+  }
+}
+
+function saveStore(state: StoreState) {
+  ensureStorageDirs();
+  fs.writeFileSync(STORE_FILE, JSON.stringify(state, null, 2));
+}
+
+function sanitizeTestedInstallPlatforms(input: unknown): TargetPlatformKey[] {
+  if (!Array.isArray(input)) return [];
+  const valid = new Set<TargetPlatformKey>();
+  for (const item of input) {
+    if (typeof item === 'string' && TARGET_PLATFORM_KEYS.includes(item as TargetPlatformKey)) {
+      valid.add(item as TargetPlatformKey);
+    }
+  }
+  return Array.from(valid);
+}
+
+function isBlockedPrivateHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !lower ||
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('fe80')
+  ) {
+    return true;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(lower)) {
+    const parts = lower.split('.').map(Number);
+    if (
+      parts[0] === 127 ||
+      parts[0] === 10 ||
+      parts[0] === 0 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateExternalStorageBaseUrl(rawUrl: string | undefined): URL | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (isBlockedPrivateHost(parsed.hostname)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeExternalStoragePath(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    const base = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' || isBlockedPrivateHost(parsed.hostname)) {
+        return '';
+      }
+      if (base && parsed.origin !== base.origin) {
+        return '';
+      }
+      return parsed.toString();
+    } catch {
+      return '';
+    }
+  }
+  // Safe relative object key inside owner's external storage bucket (e.g. releases/my-game-v1.zip)
+  const normalized = trimmed.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('..') || normalized.includes('://')) {
+    return '';
+  }
+  return normalized;
+}
+
+function resolveExternalStorageDownloadTarget(record: StudioGameRecord): {
+  mode: 'external' | 'local_upload' | 'none';
+  targetUrl?: string;
+} {
+  const storagePath = (record.externalStoragePath || '').trim();
+  const base = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
+  if (storagePath) {
+    if (storagePath.startsWith('https://')) {
+      try {
+        const parsed = new URL(storagePath);
+        if (!isBlockedPrivateHost(parsed.hostname) && (!base || parsed.origin === base.origin)) {
+          return {mode: 'external', targetUrl: parsed.toString()};
+        }
+      } catch {
+        // Ignore invalid URL
+      }
+    } else if (base) {
+      const cleanBase = base.toString().replace(/\/+$/, '');
+      const cleanKey = storagePath.replace(/^\/+/, '');
+      if (cleanKey && !cleanKey.includes('..')) {
+        return {mode: 'external', targetUrl: `${cleanBase}/${cleanKey}`};
+      }
+    }
+  }
+  const fallbackUrl = (record.downloadPackageUrl || '').trim();
+  if (fallbackUrl.startsWith('/uploads/')) {
+    return {mode: 'local_upload', targetUrl: fallbackUrl};
+  }
+  if (fallbackUrl.startsWith('https://')) {
+    try {
+      const parsed = new URL(fallbackUrl);
+      if (!isBlockedPrivateHost(parsed.hostname) && (!base || parsed.origin === base.origin)) {
+        return {mode: 'external', targetUrl: parsed.toString()};
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  return {mode: 'none'};
+}
+
+function getDownloadSigningKey(): Buffer | string {
+  const configured = process.env.OWNER_STORAGE_SIGNING_SECRET?.trim();
+  return configured ? configured : SESSION_SIGNING_KEY;
+}
+
+function createAuthorizedDownloadToken(gameId: string, customerEmail: string): string {
+  const exp = Math.floor(Date.now() / 1000) + 120; // 2-minute single-purpose download window
+  const payload = Buffer.from(
+    JSON.stringify({
+      scope: 'authorized_download',
+      gameId,
+      customerEmail,
+      exp,
+      nonce: crypto.randomBytes(10).toString('hex'),
+    }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getDownloadSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthorizedDownloadToken(
+  token: string | undefined,
+): {valid: true; gameId: string; customerEmail: string; exp: number} | {valid: false} {
+  if (!token) return {valid: false};
+  const parts = token.split('.');
+  if (parts.length !== 2) return {valid: false};
+  const [payload, sig] = parts;
+  if (!payload || !sig) return {valid: false};
+  const expectedSig = crypto
+    .createHmac('sha256', getDownloadSigningKey())
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return {valid: false};
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      scope?: string;
+      gameId?: string;
+      customerEmail?: string;
+      exp?: number;
+    };
+    if (
+      parsed.scope !== 'authorized_download' ||
+      !parsed.gameId ||
+      !parsed.customerEmail ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Math.floor(Date.now() / 1000)
+    ) {
+      return {valid: false};
+    }
+    return {
+      valid: true,
+      gameId: parsed.gameId,
+      customerEmail: parsed.customerEmail,
+      exp: parsed.exp,
+    };
+  } catch {
+    return {valid: false};
+  }
+}
+
+function toPublicGame(record: StudioGameRecord): PublicGameListing {
+  // Never leak private externalStoragePath, downloadPackageUrl, or payhipProductId to public storefront responses
+  const hasPackage = Boolean(
+    (record.externalStoragePath && record.externalStoragePath.trim()) ||
+      (record.downloadPackageUrl && record.downloadPackageUrl.trim()),
+  );
+  return {
+    id: record.id,
+    slug: record.slug,
+    title: record.title,
+    tagline: record.tagline,
+    category: record.category,
+    status: record.status,
+    featured: record.featured,
+    vaultExclusive: record.vaultExclusive,
+    description: record.description,
+    coverImage: record.coverImage,
+    heroImage: record.heroImage,
+    screenshots: record.screenshots,
+    trailerUrl: record.trailerUrl,
+    trailerPoster: record.trailerPoster,
+    pricePlaceholder: record.pricePlaceholder,
+    availabilityPlaceholder: record.availabilityPlaceholder,
+    versionPlaceholder: record.versionPlaceholder,
+    releasePlaceholder: record.releasePlaceholder,
+    supportedDevices: record.supportedDevices,
+    payhipCheckoutUrl: record.payhipCheckoutUrl,
+    hasPayhipConfig: Boolean(record.payhipCheckoutUrl.trim() && record.payhipProductId.trim()),
+    hasDownloadPackage: hasPackage,
+    downloadPackageName: record.downloadPackageName,
+    downloadPlatforms: Array.isArray(record.downloadPlatforms) ? record.downloadPlatforms : [],
+    testedInstallPlatforms: sanitizeTestedInstallPlatforms(record.testedInstallPlatforms),
+    downloadFormatLabel: typeof record.downloadFormatLabel === 'string' ? record.downloadFormatLabel : '',
+    storageProviderLabel:
+      typeof record.storageProviderLabel === 'string' ? record.storageProviderLabel : '',
+    editorialBadge: record.editorialBadge || 'none',
+    pwaBundle: record.pwaBundle ?? null,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function sanitizeSafeUrl(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/uploads/')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPasscode(passcode: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const expected = Buffer.from(keyHex, 'hex');
+  const actual = crypto.scryptSync(passcode, salt, 64);
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+const STUDIO_SESSION_ABSOLUTE_TTL_MS = 1000 * 60 * 60 * 2; // 2 hours absolute session lifetime
+const STUDIO_SESSION_IDLE_TTL_MS = 1000 * 60 * 30; // 30 minutes automatic idle expiration
+
+const activeStudioSessions = new Map<
+  string,
+  {createdAt: number; expiresAt: number; idleExpiresAt: number; sessionVersion: number}
+>();
+
+const studioAuthAttempts = new Map<string, {failures: number; resetAt: number}>();
+
+function getClientKey(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.ip || 'unknown';
+}
+
+function isAuthRateLimited(req: Request): boolean {
+  const key = getClientKey(req);
+  const entry = studioAuthAttempts.get(key);
+  if (!entry) return false;
+  if (entry.resetAt < Date.now()) {
+    studioAuthAttempts.delete(key);
+    return false;
+  }
+  return entry.failures >= 8;
+}
+
+function recordAuthFailure(req: Request) {
+  const key = getClientKey(req);
+  const now = Date.now();
+  const entry = studioAuthAttempts.get(key);
+  if (!entry || entry.resetAt < now) {
+    studioAuthAttempts.set(key, {failures: 1, resetAt: now + 1000 * 60 * 15});
+    return;
+  }
+  entry.failures += 1;
+}
+
+function clearAuthFailures(req: Request) {
+  studioAuthAttempts.delete(getClientKey(req));
+}
+
+function timingSafeEqualString(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function createStudioSession(sessionVersion: number): {
+  token: string;
+  expiresAt: number;
+  idleExpiresAt: number;
+  idleTimeoutMs: number;
+} {
+  const now = Date.now();
+  const sid = crypto.randomBytes(16).toString('hex');
+  const expiresAt = now + STUDIO_SESSION_ABSOLUTE_TTL_MS;
+  const idleExpiresAt = now + STUDIO_SESSION_IDLE_TTL_MS;
+  activeStudioSessions.set(sid, {
+    createdAt: now,
+    expiresAt,
+    idleExpiresAt,
+    sessionVersion,
+  });
+
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'owner_studio',
+      sid,
+      ver: sessionVersion,
+      exp: expiresAt,
+      nonce: crypto.randomBytes(12).toString('hex'),
+    }),
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  return {
+    token: `${payload}.${sig}`,
+    expiresAt,
+    idleExpiresAt,
+    idleTimeoutMs: STUDIO_SESSION_IDLE_TTL_MS,
+  };
+}
+
+function verifyAndTouchStudioToken(token: string | undefined): {
+  valid: boolean;
+  sid?: string;
+  expiresAt?: number;
+  idleExpiresAt?: number;
+} {
+  if (!token) return {valid: false};
+  const parts = token.split('.');
+  if (parts.length !== 2) return {valid: false};
+  const [payload, sig] = parts;
+  if (!payload || !sig) return {valid: false};
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return {valid: false};
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      sid?: string;
+      ver?: number;
+      exp?: number;
+    };
+    const now = Date.now();
+    if (
+      decoded.role !== 'owner_studio' ||
+      !decoded.sid ||
+      typeof decoded.ver !== 'number' ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp <= now
+    ) {
+      return {valid: false};
+    }
+    const session = activeStudioSessions.get(decoded.sid);
+    if (!session || session.expiresAt <= now || session.idleExpiresAt <= now) {
+      activeStudioSessions.delete(decoded.sid);
+      return {valid: false};
+    }
+    const store = loadStore();
+    if (decoded.ver !== store.studioSessionVersion || session.sessionVersion !== store.studioSessionVersion) {
+      activeStudioSessions.delete(decoded.sid);
+      return {valid: false};
+    }
+    session.idleExpiresAt = Math.min(session.expiresAt, now + STUDIO_SESSION_IDLE_TTL_MS);
+    return {
+      valid: true,
+      sid: decoded.sid,
+      expiresAt: session.expiresAt,
+      idleExpiresAt: session.idleExpiresAt,
+    };
+  } catch {
+    return {valid: false};
+  }
+}
+
+function revokeStudioToken(token: string | undefined) {
+  if (!token) return;
+  const parts = token.split('.');
+  if (parts.length !== 2) return;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {sid?: string};
+    if (decoded.sid) {
+      activeStudioSessions.delete(decoded.sid);
+    }
+  } catch {
+    // Ignore malformed payload
+  }
+}
+
+interface StudioAuthedRequest extends Request {
+  studioSession?: {
+    sid: string;
+    expiresAt: number;
+    idleExpiresAt: number;
+  };
+}
+
+function requireStudioAuth(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const verified = verifyAndTouchStudioToken(token);
+  if (!verified.valid || !verified.sid || !verified.expiresAt || !verified.idleExpiresAt) {
+    res.status(401).json({
+      error: 'Owner Studio authorization required or session expired.',
+      code: 'STUDIO_AUTH_REQUIRED',
+    });
+    return;
+  }
+  (req as StudioAuthedRequest).studioSession = {
+    sid: verified.sid,
+    expiresAt: verified.expiresAt,
+    idleExpiresAt: verified.idleExpiresAt,
+  };
+  next();
+}
+
+const pendingChallenges = new Map<
+  string,
+  {challenge: string; mode: 'register' | 'authenticate'; rpId: string; expectedOrigin: string; expiresAt: number}
+>();
+
+interface RequestWithRawBody extends Request {
+  rawBody?: string;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(
+    express.json({
+      limit: '15mb',
+      verify: (req, _res, buf) => {
+        (req as RequestWithRawBody).rawBody = buf.toString('utf8');
+      },
+    }),
+  );
+  app.use(
+    express.urlencoded({
+      extended: true,
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as RequestWithRawBody).rawBody = buf.toString('utf8');
+      },
+    }),
+  );
+
+  // Serve studio-uploaded non-executable media previews safely
+  app.get('/uploads/:filename', (req, res) => {
+    const rawName = path.basename(req.params.filename || '');
+    if (!rawName || rawName.includes('..')) {
+      res.status(400).json({error: 'Invalid file name'});
+      return;
+    }
+    const resolved = path.resolve(UPLOADS_DIR, rawName);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({error: 'File not found'});
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(resolved);
+  });
+
+  // Public integration readiness summary (booleans only, never secrets)
+  app.get('/api/integrations/status', (_req, res) => {
+    const store = loadStore();
+    const validExternalBase = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
+    const status: IntegrationReadiness = {
+      payhipApiKeyConfigured: Boolean(process.env.PAYHIP_API_KEY?.trim()),
+      payhipWebhookSecretConfigured: Boolean(process.env.PAYHIP_WEBHOOK_SECRET?.trim()),
+      payhipWebhookPath: '/api/webhooks/payhip',
+      webhookTestStatus: store.webhookTestStatus,
+      externalStorageConfigured: Boolean(validExternalBase),
+      externalStorageSigningConfigured: Boolean(process.env.OWNER_STORAGE_SIGNING_SECRET?.trim()),
+      externalStorageProvider: process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+      studioPasskeyRpConfigured: Boolean(process.env.STUDIO_RP_ID?.trim()),
+      studioPasskeyEnrolled: store.passkeys.some((pk) => Boolean(pk.publicKeyPem)),
+      studioRecoveryConfigured: Boolean(
+        process.env.STUDIO_OWNER_EMAIL?.trim() && process.env.STUDIO_RECOVERY_SECRET?.trim(),
+      ),
+      customerAuthConfigured: false,
+      studioEnvOverride: Boolean(process.env.STUDIO_OWNER_PASSCODE?.trim()),
+    };
+    res.json(status);
+  });
+
+  // Public Storefront Catalog (excludes draft listings and hides paid URLs/packages)
+  app.get('/api/catalog', (_req, res) => {
+    const store = loadStore();
+    const publicGames = store.games
+      .filter((game) => game.status !== 'draft')
+      .map(toPublicGame);
+    res.json({games: publicGames});
+  });
+
+  // Customer Account Endpoints — Honest integration boundaries (no simulated login)
+  app.post('/api/auth/login', (_req, res) => {
+    res.status(501).json({
+      configured: false,
+      code: 'CUSTOMER_AUTH_NOT_CONFIGURED',
+      message:
+        'Customer email/password sign-in requires configuring your identity provider in the next milestone.',
+    });
+  });
+
+  app.post('/api/auth/register', (_req, res) => {
+    res.status(501).json({
+      configured: false,
+      code: 'CUSTOMER_AUTH_NOT_CONFIGURED',
+      message:
+        'Customer registration requires configuring your identity provider in the next milestone.',
+    });
+  });
+
+  app.post('/api/auth/google', (_req, res) => {
+    res.status(501).json({
+      configured: false,
+      code: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+      message:
+        'Google Sign-In requires configuring OAuth credentials and user database persistence in the next milestone.',
+    });
+  });
+
+  app.post('/api/auth/recover', (_req, res) => {
+    res.status(501).json({
+      configured: false,
+      code: 'PASSWORD_RECOVERY_NOT_CONFIGURED',
+      message:
+        'Password recovery emails require an active customer authentication provider.',
+    });
+  });
+
+  // Cross-device Customer Library & Protected External Storage Download Gateways
+  // No in-store gameplay endpoints exist; customers download verified purchases via short-lived authorized URLs.
+  app.get('/api/library/purchases', (_req, res) => {
+    // Customer identity provider must authenticate the session before returning cross-device entitlements
+    res.status(501).json({
+      authenticated: false,
+      code: 'CUSTOMER_AUTH_NOT_CONFIGURED',
+      purchases: [],
+      message:
+        'Cross-device customer library sync requires configuring your customer authentication provider.',
+    });
+  });
+
+  function getAuthenticatedCustomerEmail(_req: Request): string | null {
+    // Customer identity provider (Firebase Auth / OAuth) is not yet active; fail closed until configured.
+    return null;
+  }
+
+  app.get('/api/library/download/:gameId', (req, res) => {
+    const store = loadStore();
+    const game = store.games.find((g) => g.id === req.params.gameId);
+    if (!game) {
+      res.status(404).json({error: 'Game not found'});
+      return;
+    }
+    const customerEmail = getAuthenticatedCustomerEmail(req);
+    if (customerEmail) {
+      const hasVerifiedPurchase = store.purchases.some(
+        (p) =>
+          p.gameId === game.id &&
+          p.customerEmail === customerEmail.toLowerCase() &&
+          p.status === 'verified',
+      );
+      if (hasVerifiedPurchase) {
+        const token = createAuthorizedDownloadToken(game.id, customerEmail.toLowerCase());
+        res.json({
+          entitled: true,
+          downloadUrl: `/api/downloads/authorized/${token}`,
+          storageProviderLabel:
+            game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+        });
+        return;
+      }
+    }
+    // Fail-closed until customer auth is configured and verified Payhip purchase exists in store.purchases
+    res.status(403).json({
+      entitled: false,
+      code: 'ENTITLEMENT_VERIFICATION_REQUIRED',
+      downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
+      testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
+      downloadFormatLabel: game.downloadFormatLabel || '',
+      storageProviderLabel:
+        game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+      message:
+        'Downloadable packages in owner-managed storage are protected. Customer sign-in and verified Payhip purchase confirmation are required before issuing an authorized download URL.',
+    });
+  });
+
+  // Short-lived authorized download delivery endpoint (Attachment download or signed external storage redirect — NEVER serves inline HTML)
+  app.get('/api/downloads/authorized/:token', (req, res) => {
+    const verification = verifyAuthorizedDownloadToken(req.params.token);
+    if (!verification.valid) {
+      res.status(403).json({
+        error: 'Invalid or expired authorized download token.',
+        code: 'INVALID_DOWNLOAD_TOKEN',
+      });
+      return;
+    }
+    const store = loadStore();
+    const game = store.games.find((g) => g.id === verification.gameId);
+    if (!game) {
+      res.status(404).json({error: 'Game not found.'});
+      return;
+    }
+    const hasVerifiedPurchase = store.purchases.some(
+      (p) =>
+        p.gameId === game.id &&
+        p.customerEmail === verification.customerEmail.toLowerCase() &&
+        p.status === 'verified',
+    );
+    if (!hasVerifiedPurchase) {
+      res.status(403).json({
+        error: 'Verified non-refunded Payhip purchase is required for download.',
+        code: 'PURCHASE_NOT_VERIFIED',
+      });
+      return;
+    }
+
+    const target = resolveExternalStorageDownloadTarget(game);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (target.mode === 'external' && target.targetUrl) {
+      const url = new URL(target.targetUrl);
+      const signingSecret = process.env.OWNER_STORAGE_SIGNING_SECRET?.trim();
+      if (signingSecret) {
+        const exp = Math.floor(Date.now() / 1000) + 120;
+        const sig = crypto
+          .createHmac('sha256', signingSecret)
+          .update(`${url.pathname}:${exp}:${verification.customerEmail}`)
+          .digest('hex');
+        url.searchParams.set('af_exp', String(exp));
+        url.searchParams.set('af_sig', sig);
+      }
+      res.redirect(302, url.toString());
+      return;
+    }
+
+    if (target.mode === 'local_upload' && target.targetUrl) {
+      const filename = path.basename(target.targetUrl);
+      const resolved = path.resolve(UPLOADS_DIR, filename);
+      if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+        const downloadName = path.basename(game.downloadPackageName || `${game.slug}.zip`);
+        res.download(resolved, downloadName);
+        return;
+      }
+    }
+
+    res.status(404).json({
+      error: 'No downloadable package configured in owner-managed storage for this release.',
+    });
+  });
+
+  // Server-Side Payhip Webhooks (Paid & Refunded) — Verifies signatures using PAYHIP_WEBHOOK_SECRET or PAYHIP_API_KEY
+  function timingSafeEqualHex(aHex: string, bHex: string): boolean {
+    const normalizedA = aHex.trim().toLowerCase();
+    const normalizedB = bHex.trim().toLowerCase();
+    if (!normalizedA || normalizedA.length !== normalizedB.length) return false;
+    const a = Buffer.from(normalizedA, 'utf8');
+    const b = Buffer.from(normalizedB, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  function verifyPayhipSignature(
+    rawBody: string,
+    bodyObj: Record<string, unknown>,
+    headerSignature: string | undefined,
+  ): {valid: boolean; configured: boolean; method?: string; reason?: string} {
+    const webhookSecret = process.env.PAYHIP_WEBHOOK_SECRET?.trim() || '';
+    const apiKey = process.env.PAYHIP_API_KEY?.trim() || '';
+
+    if (!webhookSecret && !apiKey) {
+      return {
+        valid: false,
+        configured: false,
+        reason:
+          'Neither PAYHIP_WEBHOOK_SECRET nor PAYHIP_API_KEY is configured in server secrets.',
+      };
+    }
+
+    const providedSignature =
+      (typeof headerSignature === 'string' ? headerSignature.trim() : '') ||
+      (typeof bodyObj?.signature === 'string' ? bodyObj.signature.trim() : '');
+
+    if (!providedSignature) {
+      return {
+        valid: false,
+        configured: true,
+        reason: 'Missing Payhip webhook signature (x-payhip-signature header or signature field).',
+      };
+    }
+
+    // 1) Check HMAC-SHA256 using PAYHIP_WEBHOOK_SECRET (supports raw request payload or parsed JSON)
+    if (webhookSecret) {
+      const candidates = [rawBody, JSON.stringify(bodyObj ?? {})].filter(Boolean);
+      for (const payloadStr of candidates) {
+        const expectedHmac = crypto
+          .createHmac('sha256', webhookSecret)
+          .update(payloadStr)
+          .digest('hex');
+        if (timingSafeEqualHex(providedSignature, expectedHmac)) {
+          return {valid: true, configured: true, method: 'hmac-sha256'};
+        }
+      }
+    }
+
+    // 2) Check Payhip's native webhook signature: sha256(PAYHIP_API_KEY)
+    if (apiKey && typeof bodyObj?.signature === 'string') {
+      const expectedApiKeyDigest = crypto.createHash('sha256').update(apiKey).digest('hex');
+      if (timingSafeEqualHex(providedSignature, expectedApiKeyDigest)) {
+        return {valid: true, configured: true, method: 'payhip-api-sha256'};
+      }
+    }
+
+    return {
+      valid: false,
+      configured: true,
+      reason: 'Invalid Payhip webhook signature.',
+    };
+  }
+
+  function verifyPayhipWebhookRequest(req: Request) {
+    const rawBody = (req as RequestWithRawBody).rawBody || JSON.stringify(req.body ?? {});
+    const headerSig = req.headers['x-payhip-signature'] as string | undefined;
+    const bodyObj =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    return verifyPayhipSignature(rawBody, bodyObj, headerSig);
+  }
+
+  function extractPayhipFields(body: Record<string, unknown>) {
+    const email =
+      typeof body.email === 'string'
+        ? body.email.trim().toLowerCase()
+        : typeof body.buyer_email === 'string'
+          ? body.buyer_email.trim().toLowerCase()
+          : '';
+    const items = Array.isArray(body.items) ? body.items : [];
+    const firstItem =
+      items.length > 0 && items[0] && typeof items[0] === 'object'
+        ? (items[0] as Record<string, unknown>)
+        : null;
+    const productId =
+      (typeof body.product_id === 'string' && body.product_id.trim()) ||
+      (firstItem && typeof firstItem.product_id === 'string' ? firstItem.product_id.trim() : '') ||
+      '';
+    const transactionId =
+      (typeof body.transaction_id === 'string' && body.transaction_id.trim()) ||
+      (typeof body.sale_id === 'string' && body.sale_id.trim()) ||
+      (typeof body.id === 'string' && body.id.trim()) ||
+      '';
+    const eventTypeRaw =
+      (typeof body.type === 'string' && body.type.trim().toLowerCase()) ||
+      (typeof body.event === 'string' && body.event.trim().toLowerCase()) ||
+      '';
+    return {email, productId, transactionId, eventTypeRaw};
+  }
+
+  function processPayhipPaidEvent(req: Request, res: Response) {
+    const check = verifyPayhipWebhookRequest(req);
+    if (!check.valid) {
+      const store = loadStore();
+      store.webhookTestStatus = {
+        tested: true,
+        verified: false,
+        lastTestedAt: new Date().toISOString(),
+        lastEventType: 'paid',
+        lastMessage: check.reason || 'Webhook signature verification failed.',
+      };
+      saveStore(store);
+      res.status(check.configured ? 401 : 503).json({
+        accepted: false,
+        configured: check.configured,
+        message: check.reason,
+      });
+      return;
+    }
+
+    const bodyObj =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const {email, productId, transactionId} = extractPayhipFields(bodyObj);
+    if (!email || !productId || !transactionId) {
+      res.status(400).json({error: 'Missing required Payhip paid webhook fields (email, product_id, transaction_id).'});
+      return;
+    }
+
+    const store = loadStore();
+    const matchedGame = store.games.find((g) => g.payhipProductId === productId);
+    const existingIdx = store.purchases.findIndex((p) => p.payhipTransactionId === transactionId);
+    let entry: PurchaseLedgerRecord;
+
+    if (existingIdx >= 0) {
+      entry = {
+        ...store.purchases[existingIdx],
+        customerEmail: email,
+        gameId: matchedGame?.id || store.purchases[existingIdx].gameId,
+        gameTitle: matchedGame?.title || store.purchases[existingIdx].gameTitle,
+        payhipProductId: productId,
+        status: 'verified',
+        source: 'payhip_webhook',
+      };
+      store.purchases[existingIdx] = entry;
+    } else {
+      entry = {
+        id: `ph_${crypto.randomUUID()}`,
+        customerEmail: email,
+        gameId: matchedGame?.id || 'unmapped',
+        gameTitle: matchedGame?.title || `Payhip Product ${productId}`,
+        payhipProductId: productId,
+        payhipTransactionId: transactionId,
+        status: 'verified',
+        source: 'payhip_webhook',
+        recordedAt: new Date().toISOString(),
+      };
+      store.purchases.unshift(entry);
+    }
+
+    store.webhookTestStatus = {
+      tested: true,
+      verified: true,
+      lastTestedAt: new Date().toISOString(),
+      lastEventType: 'paid',
+      lastMessage: `Verified Payhip paid webhook (${check.method || 'signed'}) for ${entry.gameTitle}.`,
+    };
+    saveStore(store);
+    res.status(200).json({accepted: true, purchaseId: entry.id, unlocked: entry.status === 'verified'});
+  }
+
+  function processPayhipRefundedEvent(req: Request, res: Response) {
+    const check = verifyPayhipWebhookRequest(req);
+    if (!check.valid) {
+      const store = loadStore();
+      store.webhookTestStatus = {
+        tested: true,
+        verified: false,
+        lastTestedAt: new Date().toISOString(),
+        lastEventType: 'refunded',
+        lastMessage: check.reason || 'Webhook signature verification failed.',
+      };
+      saveStore(store);
+      res.status(check.configured ? 401 : 503).json({
+        accepted: false,
+        configured: check.configured,
+        message: check.reason,
+      });
+      return;
+    }
+
+    const bodyObj =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const {email, productId, transactionId} = extractPayhipFields(bodyObj);
+    if (!transactionId && !(email && productId)) {
+      res.status(400).json({error: 'Missing transaction_id (or email + product_id) in Payhip refund webhook.'});
+      return;
+    }
+
+    const store = loadStore();
+    let updated = 0;
+    store.purchases = store.purchases.map((p) => {
+      const matchesTxn = Boolean(transactionId && p.payhipTransactionId === transactionId);
+      const matchesOrder = Boolean(
+        !transactionId && email && productId && p.customerEmail === email && p.payhipProductId === productId,
+      );
+      if (matchesTxn || matchesOrder) {
+        updated += 1;
+        return {...p, status: 'refunded'};
+      }
+      return p;
+    });
+    store.webhookTestStatus = {
+      tested: true,
+      verified: true,
+      lastTestedAt: new Date().toISOString(),
+      lastEventType: 'refunded',
+      lastMessage: `Verified Payhip refunded webhook (${check.method || 'signed'}); revoked ${updated} record(s).`,
+    };
+    saveStore(store);
+    res.status(200).json({accepted: true, revokedCount: updated});
+  }
+
+  // Unified Payhip Webhook URL (handles both `paid` and `refunded` events)
+  app.post('/api/webhooks/payhip', (req, res) => {
+    const bodyObj =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const {eventTypeRaw} = extractPayhipFields(bodyObj);
+    if (eventTypeRaw.includes('refund')) {
+      processPayhipRefundedEvent(req, res);
+      return;
+    }
+    if (!eventTypeRaw || eventTypeRaw.includes('paid') || eventTypeRaw.includes('sale') || eventTypeRaw.includes('subscription')) {
+      processPayhipPaidEvent(req, res);
+      return;
+    }
+    res.status(400).json({error: `Unsupported Payhip webhook event type: ${eventTypeRaw}`});
+  });
+
+  app.post('/api/webhooks/payhip/paid', processPayhipPaidEvent);
+  app.post('/api/webhooks/payhip/refunded', processPayhipRefundedEvent);
+
+  // Protected Owner Studio self-test for Payhip webhook signature verification (does NOT simulate fake customer unlocks)
+  app.post('/api/studio/payhip/test-webhook', requireStudioAuth, (_req, res) => {
+    const store = loadStore();
+    const webhookSecret = process.env.PAYHIP_WEBHOOK_SECRET?.trim() || '';
+    const apiKey = process.env.PAYHIP_API_KEY?.trim() || '';
+    const testedAt = new Date().toISOString();
+
+    if (!webhookSecret && !apiKey) {
+      const status: WebhookTestStatus = {
+        tested: true,
+        verified: false,
+        lastTestedAt: testedAt,
+        lastEventType: 'paid',
+        lastMessage:
+          'Signature test failed cleanly: configure PAYHIP_WEBHOOK_SECRET or PAYHIP_API_KEY in server secrets before activating Payhip webhooks.',
+      };
+      store.webhookTestStatus = status;
+      saveStore(store);
+      res.status(200).json({webhookTestStatus: status});
+      return;
+    }
+
+    const samplePayloadObj = {
+      type: 'paid',
+      email: 'webhook-selftest@adventureforge.invalid',
+      product_id: 'selftest',
+      transaction_id: `selftest_${crypto.randomUUID()}`,
+    };
+    const sampleRaw = JSON.stringify(samplePayloadObj);
+    const sig = webhookSecret
+      ? crypto.createHmac('sha256', webhookSecret).update(sampleRaw).digest('hex')
+      : crypto.createHash('sha256').update(apiKey).digest('hex');
+
+    const checkPaid = verifyPayhipSignature(
+      sampleRaw,
+      {...samplePayloadObj, signature: sig},
+      webhookSecret ? sig : undefined,
+    );
+
+    const sampleRefundObj = {
+      type: 'refunded',
+      transaction_id: samplePayloadObj.transaction_id,
+    };
+    const refundRaw = JSON.stringify(sampleRefundObj);
+    const refundSig = webhookSecret
+      ? crypto.createHmac('sha256', webhookSecret).update(refundRaw).digest('hex')
+      : crypto.createHash('sha256').update(apiKey).digest('hex');
+
+    const checkRefund = verifyPayhipSignature(
+      refundRaw,
+      {...sampleRefundObj, signature: refundSig},
+      webhookSecret ? refundSig : undefined,
+    );
+
+    const checkTampered = verifyPayhipSignature(
+      sampleRaw,
+      {...samplePayloadObj, signature: '0'.repeat(64)},
+      '0'.repeat(64),
+    );
+
+    const passedAll = checkPaid.valid && checkRefund.valid && !checkTampered.valid;
+    const status: WebhookTestStatus = {
+      tested: true,
+      verified: passedAll,
+      lastTestedAt: testedAt,
+      lastEventType: 'paid',
+      lastMessage: passedAll
+        ? `Webhook signature verification passed (${checkPaid.method}) for paid & refunded events; invalid signatures rejected.`
+        : 'Webhook signature self-test failed verification.',
+    };
+    store.webhookTestStatus = status;
+    saveStore(store);
+    res.status(200).json({webhookTestStatus: status});
+  });
+
+  // Private Owner Studio Authentication (Strictly separated from customer accounts; public owner registration disabled)
+  app.post('/api/studio/claim', (_req, res) => {
+    res.status(403).json({
+      error: 'Public owner registration is disabled. Sign in with your owner credentials or configure STUDIO_OWNER_PASSCODE in server secrets.',
+      code: 'PUBLIC_OWNER_REGISTRATION_DISABLED',
+    });
+  });
+
+  app.post('/api/studio/login', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many failed owner sign-in attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+    const password =
+      typeof req.body?.password === 'string'
+        ? req.body.password
+        : typeof req.body?.passcode === 'string'
+          ? req.body.passcode
+          : '';
+    if (!password) {
+      res.status(400).json({error: 'Owner password is required.'});
+      return;
+    }
+
+    const envPasscode = process.env.STUDIO_OWNER_PASSCODE?.trim();
+    const store = loadStore();
+
+    if (envPasscode) {
+      if (!timingSafeEqualString(password, envPasscode)) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Invalid owner credentials.'});
+        return;
+      }
+      clearAuthFailures(req);
+      res.json(createStudioSession(store.studioSessionVersion));
+      return;
+    }
+
+    if (!store.studioCredentialHash) {
+      res.status(503).json({
+        error: 'Owner login secret is not initialized on this server. Set STUDIO_OWNER_PASSCODE in server Secrets.',
+      });
+      return;
+    }
+
+    if (!verifyPasscode(password, store.studioCredentialHash)) {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Invalid owner credentials.'});
+      return;
+    }
+
+    clearAuthFailures(req);
+    res.json(createStudioSession(store.studioSessionVersion));
+  });
+
+  app.get('/api/studio/session', requireStudioAuth, (req, res) => {
+    const sess = (req as StudioAuthedRequest).studioSession!;
+    res.json({
+      authenticated: true,
+      expiresAt: sess.expiresAt,
+      idleExpiresAt: sess.idleExpiresAt,
+      idleTimeoutMs: STUDIO_SESSION_IDLE_TTL_MS,
+    });
+  });
+
+  app.post('/api/studio/logout', (req, res) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    revokeStudioToken(token);
+    res.json({loggedOut: true});
+  });
+
+  // Owner Password Recovery (Verified out-of-band via server secrets STUDIO_OWNER_EMAIL + STUDIO_RECOVERY_SECRET)
+  app.post('/api/studio/recover', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many recovery attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+    const configuredEmail = process.env.STUDIO_OWNER_EMAIL?.trim().toLowerCase() || '';
+    const configuredSecret = process.env.STUDIO_RECOVERY_SECRET?.trim() || '';
+    if (!configuredEmail || !configuredSecret) {
+      res.status(501).json({
+        recovered: false,
+        code: 'OWNER_RECOVERY_NOT_CONFIGURED',
+        error:
+          'Automated owner recovery requires configuring STUDIO_OWNER_EMAIL and STUDIO_RECOVERY_SECRET in server Secrets. Alternatively, update STUDIO_OWNER_PASSCODE directly in server Secrets.',
+      });
+      return;
+    }
+
+    if (process.env.STUDIO_OWNER_PASSCODE?.trim()) {
+      res.status(409).json({
+        recovered: false,
+        code: 'MANAGED_BY_SERVER_SECRET',
+        error:
+          'Owner password is currently managed by STUDIO_OWNER_PASSCODE in server Secrets. Update STUDIO_OWNER_PASSCODE directly in server Secrets to rotate it.',
+      });
+      return;
+    }
+
+    const ownerEmail =
+      typeof req.body?.ownerEmail === 'string' ? req.body.ownerEmail.trim().toLowerCase() : '';
+    const recoveryKey =
+      typeof req.body?.recoveryKey === 'string' ? req.body.recoveryKey.trim() : '';
+    const newPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!ownerEmail || !recoveryKey || newPassword.length < 8) {
+      res.status(400).json({
+        error: 'Owner email, server recovery key, and a new password (minimum 8 characters) are required.',
+      });
+      return;
+    }
+
+    const emailOk = timingSafeEqualString(ownerEmail, configuredEmail);
+    const keyOk = timingSafeEqualString(recoveryKey, configuredSecret);
+    if (!emailOk || !keyOk) {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Owner recovery verification failed.'});
+      return;
+    }
+
+    clearAuthFailures(req);
+    const store = loadStore();
+    store.studioCredentialHash = hashPasscode(newPassword);
+    store.studioSessionVersion += 1;
+    activeStudioSessions.clear();
+    saveStore(store);
+
+    res.json({
+      recovered: true,
+      message: 'Owner Studio password updated and all prior sessions signed out. You can now sign in.',
+    });
+  });
+
+  app.post('/api/studio/change-password', requireStudioAuth, (req, res) => {
+    if (process.env.STUDIO_OWNER_PASSCODE?.trim()) {
+      res.status(409).json({
+        error:
+          'Owner password is managed by STUDIO_OWNER_PASSCODE in server Secrets. Update it in server Secrets.',
+      });
+      return;
+    }
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!currentPassword || newPassword.length < 8) {
+      res.status(400).json({
+        error: 'Current password and a new password (minimum 8 characters) are required.',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    if (!store.studioCredentialHash || !verifyPasscode(currentPassword, store.studioCredentialHash)) {
+      res.status(401).json({error: 'Current owner password is incorrect.'});
+      return;
+    }
+
+    store.studioCredentialHash = hashPasscode(newPassword);
+    store.studioSessionVersion += 1;
+    activeStudioSessions.clear();
+    saveStore(store);
+
+    const nextSession = createStudioSession(store.studioSessionVersion);
+    res.json({
+      changed: true,
+      ...nextSession,
+    });
+  });
+
+  // WebAuthn / Face ID / Touch ID Passkey Challenge, Enrollment & Cryptographic Verification (Never stores biometrics)
+  function getExpectedOrigin(req: Request): string {
+    const envOrigin = process.env.STUDIO_ORIGIN?.trim();
+    if (envOrigin) return envOrigin.replace(/\/+$/, '');
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin) return reqOrigin.replace(/\/+$/, '');
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || req.hostname;
+    return `${proto}://${host}`;
+  }
+
+  function getExpectedRpId(req: Request): string {
+    const envRp = process.env.STUDIO_RP_ID?.trim();
+    if (envRp) return envRp;
+    const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+    const hostNoPort = hostHeader.split(':')[0]?.trim();
+    return hostNoPort || req.hostname;
+  }
+
+  app.post('/api/studio/webauthn/challenge', (req, res) => {
+    const mode = req.body?.mode === 'register' ? 'register' : 'authenticate';
+    if (mode === 'register') {
+      const authHeader = req.headers.authorization;
+      const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      if (!verifyAndTouchStudioToken(token).valid) {
+        res.status(401).json({error: 'Sign in to Owner Studio before registering a device passkey.'});
+        return;
+      }
+    }
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const challengeId = crypto.randomUUID();
+    const rpId = getExpectedRpId(req);
+    const expectedOrigin = getExpectedOrigin(req);
+    pendingChallenges.set(challengeId, {
+      challenge,
+      mode,
+      rpId,
+      expectedOrigin,
+      expiresAt: Date.now() + 1000 * 60 * 5,
+    });
+    const store = loadStore();
+    res.json({
+      challengeId,
+      challenge,
+      rpId,
+      rpName: 'Adventure Forge Owner Studio',
+      allowCredentialIds:
+        mode === 'authenticate'
+          ? store.passkeys.filter((p) => Boolean(p.publicKeyPem)).map((p) => p.credentialId)
+          : store.passkeys.map((p) => p.credentialId),
+      rpConfiguredInEnv: Boolean(process.env.STUDIO_RP_ID?.trim()),
+    });
+  });
+
+  app.post('/api/studio/webauthn/register', requireStudioAuth, (req, res) => {
+    const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId : '';
+    const credentialId = typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+    const clientDataJSONB64 =
+      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
+    const publicKeySpkiB64 =
+      typeof req.body?.publicKeySpki === 'string' ? req.body.publicKeySpki : '';
+    const label =
+      typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 64) : 'Owner Device Passkey';
+    const transports = Array.isArray(req.body?.transports)
+      ? req.body.transports.filter((t: unknown): t is string => typeof t === 'string')
+      : [];
+
+    const entry = pendingChallenges.get(challengeId);
+    if (!entry || entry.mode !== 'register' || entry.expiresAt < Date.now()) {
+      res.status(400).json({error: 'Passkey registration challenge expired or invalid.'});
+      return;
+    }
+    pendingChallenges.delete(challengeId);
+
+    if (!credentialId || !clientDataJSONB64 || !publicKeySpkiB64) {
+      res.status(400).json({
+        error: 'Passkey credential ID, clientDataJSON, and SPKI public key are required for registration.',
+      });
+      return;
+    }
+
+    try {
+      const clientData = JSON.parse(
+        Buffer.from(clientDataJSONB64, 'base64url').toString('utf8'),
+      ) as {type?: string; challenge?: string; origin?: string};
+      if (
+        clientData.type !== 'webauthn.create' ||
+        clientData.challenge !== entry.challenge ||
+        clientData.origin?.replace(/\/+$/, '') !== entry.expectedOrigin
+      ) {
+        res.status(400).json({error: 'Passkey registration clientData validation failed.'});
+        return;
+      }
+
+      const spkiBuf = Buffer.from(publicKeySpkiB64, 'base64url');
+      const keyObj = crypto.createPublicKey({key: spkiBuf, format: 'der', type: 'spki'});
+      const publicKeyPem = keyObj.export({format: 'pem', type: 'spki'}).toString();
+
+      const store = loadStore();
+      const existingIdx = store.passkeys.findIndex((p) => p.credentialId === credentialId);
+      const record: StoredPasskeyMeta = {
+        credentialId,
+        label: label || 'Owner Device Passkey',
+        publicKeyPem,
+        signCount: 0,
+        createdAt: new Date().toISOString(),
+        transports,
+      };
+      if (existingIdx >= 0) {
+        store.passkeys[existingIdx] = record;
+      } else {
+        store.passkeys.push(record);
+      }
+      saveStore(store);
+
+      res.status(201).json({
+        passkeys: store.passkeys.map(({credentialId: cid, label: lbl, createdAt, transports: tr}) => ({
+          credentialId: cid,
+          label: lbl,
+          createdAt,
+          transports: tr,
+        })),
+      });
+    } catch {
+      res.status(400).json({error: 'Invalid WebAuthn passkey public key or registration payload.'});
+    }
+  });
+
+  app.delete('/api/studio/webauthn/:credentialId', requireStudioAuth, (req, res) => {
+    const cid = typeof req.params.credentialId === 'string' ? req.params.credentialId : '';
+    const store = loadStore();
+    store.passkeys = store.passkeys.filter((p) => p.credentialId !== cid);
+    saveStore(store);
+    res.json({
+      passkeys: store.passkeys.map(({credentialId, label, createdAt, transports}) => ({
+        credentialId,
+        label,
+        createdAt,
+        transports,
+      })),
+    });
+  });
+
+  app.post('/api/studio/webauthn/verify', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({error: 'Too many passkey attempts. Wait 15 minutes and try again.'});
+      return;
+    }
+
+    const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId : '';
+    const credentialId = typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+    const clientDataJSONB64 =
+      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
+    const authenticatorDataB64 =
+      typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
+    const signatureB64 =
+      typeof req.body?.signature === 'string' ? req.body.signature : '';
+
+    const entry = pendingChallenges.get(challengeId);
+    if (!entry || entry.mode !== 'authenticate' || entry.expiresAt < Date.now()) {
+      res.status(400).json({error: 'Passkey sign-in challenge expired. Try again.'});
+      return;
+    }
+    pendingChallenges.delete(challengeId);
+
+    if (!credentialId || !clientDataJSONB64 || !authenticatorDataB64 || !signatureB64) {
+      res.status(400).json({error: 'Incomplete passkey assertion payload.'});
+      return;
+    }
+
+    const store = loadStore();
+    const passkeyIdx = store.passkeys.findIndex((p) => p.credentialId === credentialId);
+    if (passkeyIdx === -1) {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Unrecognized passkey credential.'});
+      return;
+    }
+    const storedPasskey = store.passkeys[passkeyIdx];
+    if (!storedPasskey.publicKeyPem) {
+      res.status(400).json({
+        error: 'This passkey was registered without a public key. Sign in with password and re-register your passkey.',
+      });
+      return;
+    }
+
+    try {
+      const clientDataBuf = Buffer.from(clientDataJSONB64, 'base64url');
+      const clientData = JSON.parse(clientDataBuf.toString('utf8')) as {
+        type?: string;
+        challenge?: string;
+        origin?: string;
+      };
+      if (
+        clientData.type !== 'webauthn.get' ||
+        clientData.challenge !== entry.challenge ||
+        clientData.origin?.replace(/\/+$/, '') !== entry.expectedOrigin
+      ) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Passkey origin or challenge verification failed.'});
+        return;
+      }
+
+      const authDataBuf = Buffer.from(authenticatorDataB64, 'base64url');
+      if (authDataBuf.length < 37) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Invalid authenticator data length.'});
+        return;
+      }
+
+      const rpIdHash = authDataBuf.subarray(0, 32);
+      const expectedRpIdHash = crypto.createHash('sha256').update(entry.rpId).digest();
+      if (!crypto.timingSafeEqual(rpIdHash, expectedRpIdHash)) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Passkey RP ID verification failed.'});
+        return;
+      }
+
+      const flags = authDataBuf[32];
+      const userPresent = (flags & 0x01) !== 0;
+      const userVerified = (flags & 0x04) !== 0;
+      if (!userPresent || !userVerified) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Device biometric / user verification check was not satisfied.'});
+        return;
+      }
+
+      const signCount = authDataBuf.readUInt32BE(33);
+      const prevCount = storedPasskey.signCount ?? 0;
+      if (prevCount > 0 && signCount > 0 && signCount <= prevCount) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Passkey counter validation failed.'});
+        return;
+      }
+
+      const clientDataHash = crypto.createHash('sha256').update(clientDataBuf).digest();
+      const signedData = Buffer.concat([authDataBuf, clientDataHash]);
+      const signatureBuf = Buffer.from(signatureB64, 'base64url');
+      const verified = crypto.verify('sha256', signedData, storedPasskey.publicKeyPem, signatureBuf);
+
+      if (!verified) {
+        recordAuthFailure(req);
+        res.status(401).json({error: 'Passkey cryptographic signature verification failed.'});
+        return;
+      }
+
+      clearAuthFailures(req);
+      if (signCount > prevCount) {
+        store.passkeys[passkeyIdx] = {...storedPasskey, signCount};
+        saveStore(store);
+      }
+
+      res.json(createStudioSession(store.studioSessionVersion));
+    } catch {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Passkey assertion verification failed.'});
+    }
+  });
+
+  // Protected Owner Studio API Routes (never expose publicKeyPem to client)
+  app.get('/api/studio/games', requireStudioAuth, (_req, res) => {
+    const store = loadStore();
+    res.json({
+      games: store.games,
+      purchases: store.purchases,
+      passkeys: store.passkeys.map(({credentialId, label, createdAt, transports}) => ({
+        credentialId,
+        label,
+        createdAt,
+        transports,
+      })),
+    });
+  });
+
+  app.post('/api/studio/games', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const body = req.body ?? {};
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!title) {
+      res.status(400).json({error: 'Game title is required.'});
+      return;
+    }
+    const slugBase = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'untitled-game';
+    const id = `${slugBase}-${crypto.randomBytes(3).toString('hex')}`;
+    const newGame: StudioGameRecord = {
+      id,
+      slug: id,
+      title,
+      tagline: typeof body.tagline === 'string' ? body.tagline.trim() : '',
+      category:
+        body.category === 'Simulation' ||
+        body.category === 'Survival Adventure' ||
+        body.category === 'Upcoming Release' ||
+        body.category === 'Exclusive Vault'
+          ? body.category
+          : 'Simulation',
+      status: body.status === 'published' || body.status === 'upcoming' ? body.status : 'draft',
+      featured: Boolean(body.featured),
+      vaultExclusive: Boolean(body.vaultExclusive),
+      description: typeof body.description === 'string' ? body.description.trim() : '',
+      coverImage: sanitizeSafeUrl(body.coverImage),
+      heroImage: sanitizeSafeUrl(body.heroImage),
+      screenshots: Array.isArray(body.screenshots)
+        ? body.screenshots.map(sanitizeSafeUrl).filter(Boolean)
+        : [],
+      trailerUrl: sanitizeSafeUrl(body.trailerUrl),
+      trailerPoster: sanitizeSafeUrl(body.trailerPoster),
+      pricePlaceholder:
+        typeof body.pricePlaceholder === 'string' ? body.pricePlaceholder.trim() : '',
+      availabilityPlaceholder:
+        typeof body.availabilityPlaceholder === 'string'
+          ? body.availabilityPlaceholder.trim()
+          : '',
+      versionPlaceholder:
+        typeof body.versionPlaceholder === 'string' ? body.versionPlaceholder.trim() : '',
+      releasePlaceholder:
+        typeof body.releasePlaceholder === 'string' ? body.releasePlaceholder.trim() : '',
+      supportedDevices: Array.isArray(body.supportedDevices) ? body.supportedDevices : [],
+      payhipProductId: typeof body.payhipProductId === 'string' ? body.payhipProductId.trim() : '',
+      payhipCheckoutUrl: sanitizeSafeUrl(body.payhipCheckoutUrl),
+      externalStoragePath: sanitizeExternalStoragePath(body.externalStoragePath),
+      storageProviderLabel:
+        typeof body.storageProviderLabel === 'string' ? body.storageProviderLabel.trim() : '',
+      downloadPackageUrl: sanitizeSafeUrl(body.downloadPackageUrl),
+      downloadPackageName:
+        typeof body.downloadPackageName === 'string' ? body.downloadPackageName.trim() : '',
+      downloadPlatforms: Array.isArray(body.downloadPlatforms)
+        ? body.downloadPlatforms.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
+        : [],
+      testedInstallPlatforms: sanitizeTestedInstallPlatforms(body.testedInstallPlatforms),
+      downloadFormatLabel:
+        typeof body.downloadFormatLabel === 'string' ? body.downloadFormatLabel.trim() : '',
+      editorialBadge:
+        body.editorialBadge === 'game_of_the_week' ||
+        body.editorialBadge === 'game_of_the_month' ||
+        body.editorialBadge === 'game_of_the_year'
+          ? body.editorialBadge
+          : 'none',
+      hasPayhipConfig: false,
+      hasDownloadPackage: false,
+      updatedAt: new Date().toISOString(),
+    };
+    newGame.hasPayhipConfig = Boolean(newGame.payhipCheckoutUrl && newGame.payhipProductId);
+    newGame.hasDownloadPackage = Boolean(newGame.externalStoragePath || newGame.downloadPackageUrl);
+
+    store.games.unshift(newGame);
+    saveStore(store);
+    res.status(201).json({game: newGame});
+  });
+
+  app.put('/api/studio/games/:id', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const index = store.games.findIndex((g) => g.id === req.params.id);
+    if (index === -1) {
+      res.status(404).json({error: 'Game not found.'});
+      return;
+    }
+    const existing = store.games[index];
+    const body = req.body ?? {};
+    const updated: StudioGameRecord = {
+      ...existing,
+      title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title,
+      tagline: typeof body.tagline === 'string' ? body.tagline.trim() : existing.tagline,
+      category:
+        body.category === 'Simulation' ||
+        body.category === 'Survival Adventure' ||
+        body.category === 'Upcoming Release' ||
+        body.category === 'Exclusive Vault'
+          ? body.category
+          : existing.category,
+      status:
+        body.status === 'published' || body.status === 'upcoming' || body.status === 'draft'
+          ? body.status
+          : existing.status,
+      featured: typeof body.featured === 'boolean' ? body.featured : existing.featured,
+      vaultExclusive:
+        typeof body.vaultExclusive === 'boolean' ? body.vaultExclusive : existing.vaultExclusive,
+      description:
+        typeof body.description === 'string' ? body.description.trim() : existing.description,
+      coverImage: sanitizeSafeUrl(body.coverImage) || existing.coverImage,
+      heroImage: sanitizeSafeUrl(body.heroImage) || existing.heroImage,
+      screenshots: Array.isArray(body.screenshots)
+        ? body.screenshots.map(sanitizeSafeUrl).filter(Boolean)
+        : existing.screenshots,
+      trailerUrl:
+        typeof body.trailerUrl === 'string'
+          ? body.trailerUrl.trim() === ''
+            ? ''
+            : sanitizeSafeUrl(body.trailerUrl)
+          : existing.trailerUrl,
+      trailerPoster: sanitizeSafeUrl(body.trailerPoster) || existing.trailerPoster,
+      pricePlaceholder:
+        typeof body.pricePlaceholder === 'string'
+          ? body.pricePlaceholder.trim()
+          : existing.pricePlaceholder,
+      availabilityPlaceholder:
+        typeof body.availabilityPlaceholder === 'string'
+          ? body.availabilityPlaceholder.trim()
+          : existing.availabilityPlaceholder,
+      versionPlaceholder:
+        typeof body.versionPlaceholder === 'string'
+          ? body.versionPlaceholder.trim()
+          : existing.versionPlaceholder,
+      releasePlaceholder:
+        typeof body.releasePlaceholder === 'string'
+          ? body.releasePlaceholder.trim()
+          : existing.releasePlaceholder,
+      supportedDevices: Array.isArray(body.supportedDevices)
+        ? body.supportedDevices
+        : existing.supportedDevices,
+      payhipProductId:
+        typeof body.payhipProductId === 'string'
+          ? body.payhipProductId.trim()
+          : existing.payhipProductId,
+      payhipCheckoutUrl:
+        typeof body.payhipCheckoutUrl === 'string'
+          ? body.payhipCheckoutUrl.trim() === ''
+            ? ''
+            : sanitizeSafeUrl(body.payhipCheckoutUrl)
+          : existing.payhipCheckoutUrl,
+      externalStoragePath:
+        typeof body.externalStoragePath === 'string'
+          ? body.externalStoragePath.trim() === ''
+            ? ''
+            : sanitizeExternalStoragePath(body.externalStoragePath)
+          : existing.externalStoragePath || '',
+      storageProviderLabel:
+        typeof body.storageProviderLabel === 'string'
+          ? body.storageProviderLabel.trim()
+          : existing.storageProviderLabel || '',
+      downloadPackageUrl:
+        typeof body.downloadPackageUrl === 'string'
+          ? body.downloadPackageUrl.trim() === ''
+            ? ''
+            : sanitizeSafeUrl(body.downloadPackageUrl)
+          : existing.downloadPackageUrl,
+      downloadPackageName:
+        typeof body.downloadPackageName === 'string'
+          ? body.downloadPackageName.trim()
+          : existing.downloadPackageName,
+      downloadPlatforms: Array.isArray(body.downloadPlatforms)
+        ? body.downloadPlatforms.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
+        : Array.isArray(existing.downloadPlatforms)
+          ? existing.downloadPlatforms
+          : [],
+      testedInstallPlatforms: Array.isArray(body.testedInstallPlatforms)
+        ? sanitizeTestedInstallPlatforms(body.testedInstallPlatforms)
+        : sanitizeTestedInstallPlatforms(existing.testedInstallPlatforms),
+      downloadFormatLabel:
+        typeof body.downloadFormatLabel === 'string'
+          ? body.downloadFormatLabel.trim()
+          : existing.downloadFormatLabel || '',
+      editorialBadge:
+        body.editorialBadge === 'game_of_the_week' ||
+        body.editorialBadge === 'game_of_the_month' ||
+        body.editorialBadge === 'game_of_the_year' ||
+        body.editorialBadge === 'none'
+          ? body.editorialBadge
+          : existing.editorialBadge || 'none',
+      updatedAt: new Date().toISOString(),
+    };
+    updated.hasPayhipConfig = Boolean(updated.payhipCheckoutUrl && updated.payhipProductId);
+    updated.hasDownloadPackage = Boolean(updated.externalStoragePath || updated.downloadPackageUrl);
+
+    store.games[index] = updated;
+    saveStore(store);
+    res.json({game: updated});
+  });
+
+  app.post('/api/studio/upload', requireStudioAuth, (req, res) => {
+    const filenameRaw = typeof req.body?.filename === 'string' ? req.body.filename : '';
+    const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
+    const ext = path.extname(filenameRaw).toLowerCase();
+    const allowedExts = new Set(['.jpg', '.jpeg', '.png', '.webp', '.mp4', '.webm', '.zip']);
+    if (!allowedExts.has(ext)) {
+      res.status(400).json({
+        error: 'Unsupported file type. Allowed: JPG, PNG, WEBP, MP4, WEBM, ZIP.',
+      });
+      return;
+    }
+    const cleanBase64 = dataBase64.includes(',') ? dataBase64.split(',')[1] || '' : dataBase64;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+      res.status(400).json({error: 'File must be between 1 byte and 10 MB.'});
+      return;
+    }
+    ensureStorageDirs();
+    const safeName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const target = path.resolve(UPLOADS_DIR, safeName);
+    if (!target.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(400).json({error: 'Invalid upload destination.'});
+      return;
+    }
+    fs.writeFileSync(target, buffer);
+    res.status(201).json({
+      url: `/uploads/${safeName}`,
+      originalName: path.basename(filenameRaw),
+      sizeBytes: buffer.length,
+    });
+  });
+
+  // Strict Download-Only PWA ZIP Packaging: inspects manifest & entry HTML metadata in memory,
+  // stores the downloadable .zip archive (or attaches to external storage metadata), and NEVER hosts/serves playable HTML.
+  app.post(
+    '/api/studio/pwa-zip',
+    requireStudioAuth,
+    express.raw({type: '*/*', limit: '50mb'}),
+    (req, res) => {
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buffer.length < 22 || buffer.length > 50 * 1024 * 1024) {
+        res.status(400).json({error: 'PWA ZIP file must be between 22 bytes and 50 MB.'});
+        return;
+      }
+      if (buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+        res.status(400).json({error: 'Invalid ZIP archive header.'});
+        return;
+      }
+
+      const rawFilename = path.basename(
+        String(req.headers['x-filename'] || 'game-pwa.zip').replace(/[^a-zA-Z0-9._-]/g, '-'),
+      );
+      const requestedGameId = String(req.headers['x-game-id'] || '').trim();
+      const publishNow = String(req.headers['x-publish'] || '').toLowerCase() === 'true';
+      const requestedTitle = decodeURIComponent(String(req.headers['x-game-title'] || '')).trim();
+      const requestedExternalPath = sanitizeExternalStoragePath(
+        decodeURIComponent(String(req.headers['x-external-storage-path'] || '')),
+      );
+
+      let zip: AdmZip;
+      try {
+        zip = new AdmZip(buffer);
+      } catch {
+        res.status(400).json({error: 'Unable to parse ZIP archive.'});
+        return;
+      }
+
+      const rawEntries = zip.getEntries().filter((entry) => {
+        if (entry.isDirectory) return false;
+        const norm = entry.entryName.replace(/\\/g, '/');
+        if (norm.startsWith('__MACOSX/') || norm.endsWith('/.DS_Store') || norm === '.DS_Store') {
+          return false;
+        }
+        return true;
+      });
+
+      if (rawEntries.length === 0) {
+        res.status(400).json({error: 'ZIP archive contains no files.'});
+        return;
+      }
+      if (rawEntries.length > 1500) {
+        res.status(400).json({error: 'ZIP archive exceeds 1,500 file limit.'});
+        return;
+      }
+
+      let totalUncompressed = 0;
+      const htmlCandidates: string[] = [];
+      let manifestData: {name?: string; short_name?: string; description?: string} | null = null;
+      let manifestFound = false;
+
+      try {
+        for (const entry of rawEntries) {
+          const rel = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+          if (!rel || rel.includes('..') || path.isAbsolute(rel)) {
+            throw new Error(`Unsafe path detected in ZIP: ${entry.entryName}`);
+          }
+          totalUncompressed += entry.header.size;
+          if (totalUncompressed > 150 * 1024 * 1024) {
+            throw new Error('ZIP uncompressed contents exceed 150 MB safety limit.');
+          }
+          const lowerRel = rel.toLowerCase();
+          if (lowerRel.endsWith('.html') || lowerRel.endsWith('.htm')) {
+            htmlCandidates.push(rel);
+          }
+          if (
+            (lowerRel.endsWith('/manifest.webmanifest') ||
+              lowerRel.endsWith('/manifest.json') ||
+              lowerRel === 'manifest.webmanifest' ||
+              lowerRel === 'manifest.json') &&
+            !manifestFound
+          ) {
+            try {
+              manifestData = JSON.parse(entry.getData().toString('utf8')) as {
+                name?: string;
+                short_name?: string;
+                description?: string;
+              };
+              manifestFound = true;
+            } catch {
+              // Ignore malformed manifest JSON
+            }
+          }
+        }
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to inspect PWA ZIP archive.',
+        });
+        return;
+      }
+
+      htmlCandidates.sort((a, b) => {
+        const aIsIdx = path.basename(a).toLowerCase() === 'index.html' ? 0 : 1;
+        const bIsIdx = path.basename(b).toLowerCase() === 'index.html' ? 0 : 1;
+        if (aIsIdx !== bIsIdx) return aIsIdx - bIsIdx;
+        return a.split('/').length - b.split('/').length;
+      });
+      const entryFile = htmlCandidates[0] || '';
+
+      ensureStorageDirs();
+      // Save ZIP archive in protected .data/uploads/ ONLY for authorized attachment delivery if owner hasn't mirrored to external storage yet
+      const zipFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`;
+      const zipDest = path.resolve(UPLOADS_DIR, zipFileName);
+      fs.writeFileSync(zipDest, buffer);
+      const zipUrl = `/uploads/${zipFileName}`;
+
+      const store = loadStore();
+      const existingIdx = requestedGameId
+        ? store.games.findIndex((g) => g.id === requestedGameId)
+        : -1;
+
+      const baseSlug =
+        (requestedTitle || rawFilename.replace(/\.zip$/i, ''))
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'game-package';
+      const targetGameId =
+        existingIdx >= 0
+          ? store.games[existingIdx].id
+          : `${baseSlug}-${crypto.randomBytes(3).toString('hex')}`;
+
+      const bundleInfo: PwaBundleInfo = {
+        entryFile,
+        manifestFound,
+        manifestName: typeof manifestData?.name === 'string' ? manifestData.name.trim() : '',
+        manifestShortName:
+          typeof manifestData?.short_name === 'string' ? manifestData.short_name.trim() : '',
+        fileCount: rawEntries.length,
+        totalSizeBytes: totalUncompressed,
+        zipSizeBytes: buffer.length,
+        publishedAt: new Date().toISOString(),
+      };
+
+      const derivedTitle =
+        requestedTitle ||
+        bundleInfo.manifestName ||
+        rawFilename
+          .replace(/\.zip$/i, '')
+          .replace(/[-_]+/g, ' ')
+          .replace(/\b\w/g, (c) => c.toUpperCase());
+
+      let savedGame: StudioGameRecord;
+      if (existingIdx >= 0) {
+        const existing = store.games[existingIdx];
+        savedGame = {
+          ...existing,
+          status: publishNow ? 'published' : existing.status,
+          externalStoragePath: requestedExternalPath || existing.externalStoragePath || '',
+          downloadPackageUrl: zipUrl,
+          downloadPackageName: rawFilename,
+          downloadPlatforms: Array.isArray(existing.downloadPlatforms) ? existing.downloadPlatforms : [],
+          testedInstallPlatforms: sanitizeTestedInstallPlatforms(existing.testedInstallPlatforms),
+          downloadFormatLabel: existing.downloadFormatLabel || 'PWA / Standalone ZIP (.zip)',
+          pwaBundle: bundleInfo,
+          hasDownloadPackage: true,
+          updatedAt: new Date().toISOString(),
+        };
+        store.games[existingIdx] = savedGame;
+      } else {
+        savedGame = {
+          id: targetGameId,
+          slug: targetGameId,
+          title: derivedTitle || 'Untitled Game Package',
+          tagline:
+            typeof manifestData?.description === 'string' ? manifestData.description.trim() : '',
+          category: 'Simulation',
+          status: publishNow ? 'published' : 'draft',
+          featured: publishNow,
+          vaultExclusive: false,
+          description:
+            typeof manifestData?.description === 'string' ? manifestData.description.trim() : '',
+          coverImage: '',
+          heroImage: '',
+          screenshots: [],
+          trailerUrl: '',
+          trailerPoster: '',
+          pricePlaceholder: '',
+          availabilityPlaceholder: '',
+          versionPlaceholder: '',
+          releasePlaceholder: '',
+          supportedDevices: [],
+          payhipProductId: '',
+          payhipCheckoutUrl: '',
+          externalStoragePath: requestedExternalPath,
+          storageProviderLabel: process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+          downloadPackageUrl: zipUrl,
+          downloadPackageName: rawFilename,
+          downloadPlatforms: [],
+          // Never mark platforms tested automatically — owner must verify each device and check them explicitly
+          testedInstallPlatforms: [],
+          downloadFormatLabel: 'PWA / Standalone ZIP (.zip)',
+          hasPayhipConfig: false,
+          hasDownloadPackage: true,
+          pwaBundle: bundleInfo,
+          updatedAt: new Date().toISOString(),
+        };
+        store.games.unshift(savedGame);
+      }
+
+      saveStore(store);
+      res.status(201).json({
+        game: savedGame,
+        pwaBundle: bundleInfo,
+        zipUrl,
+        zipName: rawFilename,
+      });
+    },
+  );
+
+  app.post('/api/studio/purchases', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const customerEmail =
+      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim().toLowerCase() : '';
+    const gameId = typeof req.body?.gameId === 'string' ? req.body.gameId.trim() : '';
+    const payhipTransactionId =
+      typeof req.body?.payhipTransactionId === 'string'
+        ? req.body.payhipTransactionId.trim()
+        : '';
+    if (!customerEmail || !gameId) {
+      res.status(400).json({error: 'Customer email and game selection are required.'});
+      return;
+    }
+    const game = store.games.find((g) => g.id === gameId);
+    if (!game) {
+      res.status(404).json({error: 'Selected game not found.'});
+      return;
+    }
+    const record: PurchaseLedgerRecord = {
+      id: `man_${crypto.randomUUID()}`,
+      customerEmail,
+      gameId: game.id,
+      gameTitle: game.title,
+      payhipProductId: game.payhipProductId || 'Unconfigured',
+      payhipTransactionId: payhipTransactionId || 'Manual Studio Entry',
+      status: 'pending_verification',
+      source: 'studio_manual',
+      recordedAt: new Date().toISOString(),
+    };
+    store.purchases.unshift(record);
+    saveStore(store);
+    res.status(201).json({purchase: record});
+  });
+
+  app.patch('/api/studio/purchases/:id', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const idx = store.purchases.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({error: 'Purchase record not found.'});
+      return;
+    }
+    const nextStatus = req.body?.status;
+    if (nextStatus !== 'verified' && nextStatus !== 'refunded' && nextStatus !== 'pending_verification') {
+      res.status(400).json({error: 'Invalid purchase status.'});
+      return;
+    }
+    store.purchases[idx] = {...store.purchases[idx], status: nextStatus};
+    saveStore(store);
+    res.json({purchase: store.purchases[idx]});
+  });
+
+  const httpServer = http.createServer(app);
+
+  // Vite middleware in dev, static dist in production
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const allowedHosts = [
+      '.run.app',
+      '.googleusercontent.com',
+      '.cloudworkstations.dev',
+      '.web.app',
+      '.firebaseapp.com',
+    ];
+    if (process.env.APP_URL) {
+      try {
+        const parsed = new URL(process.env.APP_URL);
+        if (parsed.hostname) {
+          allowedHosts.push(parsed.hostname);
+        }
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts,
+        hmr: !hmrDisabled,
+        ws: {server: httpServer},
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Adventure Forge Games Hub listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

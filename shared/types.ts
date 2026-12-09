@@ -1,0 +1,100 @@
+export type GameListingStatus = 'published' | 'upcoming' | 'draft';
+
+export type GameCategory =
+  | 'Simulation'
+  | 'Survival Adventure'
+  | 'Upcoming Release'
+  | 'Exclusive Vault';
+
+export type TargetPlatformKey = 'iPhone' | 'iPad' | 'Android' | 'Windows' | 'Mac' | 'Xbox';
+
+export interface GameDeviceSupport {
+  platform: string;
+  controls: string;
+}
+
+export interface PwaBundleInfo {
+  entryFile: string;
+  manifestFound: boolean;
+  manifestName: string;
+  manifestShortName: string;
+  fileCount: number;
+  totalSizeBytes: number;
+  zipSizeBytes: number;
+  publishedAt: string;
+}
+
+export interface PublicGameListing {
+  id: string;
+  slug: string;
+  title: string;
+  tagline: string;
+  category: GameCategory;
+  status: GameListingStatus;
+  featured: boolean;
+  vaultExclusive: boolean;
+  editorialBadge?: 'none' | 'game_of_the_week' | 'game_of_the_month' | 'game_of_the_year';
+  description: string;
+  coverImage: string;
+  heroImage: string;
+  screenshots: string[];
+  trailerUrl: string;
+  trailerPoster: string;
+  pricePlaceholder: string;
+  availabilityPlaceholder: string;
+  versionPlaceholder: string;
+  releasePlaceholder: string;
+  supportedDevices: GameDeviceSupport[];
+  payhipCheckoutUrl: string;
+  hasPayhipConfig: boolean;
+  hasDownloadPackage: boolean;
+  downloadPackageName: string;
+  downloadPlatforms?: string[];
+  testedInstallPlatforms?: TargetPlatformKey[];
+  downloadFormatLabel?: string;
+  storageProviderLabel?: string;
+  pwaBundle?: PwaBundleInfo | null;
+  updatedAt: string;
+}
+
+export interface StudioGameRecord extends PublicGameListing {
+  payhipProductId: string;
+  externalStoragePath: string;
+  downloadPackageUrl: string;
+  pwaBundle?: PwaBundleInfo | null;
+}
+
+export interface PurchaseLedgerRecord {
+  id: string;
+  customerEmail: string;
+  gameId: string;
+  gameTitle: string;
+  payhipProductId: string;
+  payhipTransactionId: string;
+  status: 'pending_verification' | 'verified' | 'refunded';
+  source: 'payhip_webhook' | 'studio_manual';
+  recordedAt: string;
+}
+
+export interface WebhookTestStatus {
+  tested: boolean;
+  verified: boolean;
+  lastTestedAt: string | null;
+  lastEventType: 'paid' | 'refunded' | null;
+  lastMessage: string;
+}
+
+export interface IntegrationReadiness {
+  payhipApiKeyConfigured: boolean;
+  payhipWebhookSecretConfigured: boolean;
+  payhipWebhookPath: string;
+  webhookTestStatus: WebhookTestStatus;
+  externalStorageConfigured: boolean;
+  externalStorageSigningConfigured: boolean;
+  externalStorageProvider: string;
+  studioPasskeyRpConfigured: boolean;
+  studioPasskeyEnrolled: boolean;
+  studioRecoveryConfigured: boolean;
+  customerAuthConfigured: boolean;
+  studioEnvOverride: boolean;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Adventure Forge Games Hub",
+  "description": "Curated storefront, playable game library, and owner studio for Adventure Forge independent games.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
