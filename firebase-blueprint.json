@@ -1,0 +1,169 @@
+{
+  "entities": {
+    "PublicGame": {
+      "title": "PublicGame",
+      "description": "Publicly visible Adventure Forge game storefront listing without private storage or Payhip product secrets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "tagline": { "type": "string", "maxLength": 400 },
+        "category": {
+          "type": "string",
+          "enum": ["Simulation", "Survival Adventure", "Upcoming Release", "Exclusive Vault"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["published", "upcoming", "draft"]
+        },
+        "featured": { "type": "boolean" },
+        "vaultExclusive": { "type": "boolean" },
+        "editorialBadge": {
+          "type": "string",
+          "enum": ["none", "game_of_the_week", "game_of_the_month", "game_of_the_year"]
+        },
+        "description": { "type": "string", "maxLength": 8000 },
+        "coverImage": { "type": "string", "maxLength": 1024 },
+        "heroImage": { "type": "string", "maxLength": 1024 },
+        "screenshots": { "type": "array", "description": "Bounded list of screenshot URLs (max 20)." },
+        "trailerUrl": { "type": "string", "maxLength": 1024 },
+        "trailerPoster": { "type": "string", "maxLength": 1024 },
+        "pricePlaceholder": { "type": "string", "maxLength": 64 },
+        "availabilityPlaceholder": { "type": "string", "maxLength": 120 },
+        "versionPlaceholder": { "type": "string", "maxLength": 64 },
+        "releasePlaceholder": { "type": "string", "maxLength": 120 },
+        "supportedDevices": { "type": "array", "description": "Bounded list of supported device/control notes (max 20)." },
+        "payhipCheckoutUrl": { "type": "string", "maxLength": 1024 },
+        "hasPayhipConfig": { "type": "boolean" },
+        "hasDownloadPackage": { "type": "boolean" },
+        "downloadPackageName": { "type": "string", "maxLength": 256 },
+        "downloadPlatforms": { "type": "array", "description": "Bounded list of target platform labels (max 15)." },
+        "testedInstallPlatforms": { "type": "array", "description": "Bounded list of verified install platforms (max 10)." },
+        "downloadFormatLabel": { "type": "string", "maxLength": 120 },
+        "storageProviderLabel": { "type": "string", "maxLength": 120 },
+        "pwaBundle": { "type": "object", "description": "Optional PWA ZIP manifest inspection metadata." },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "title", "category", "status", "featured", "vaultExclusive", "ownerId", "createdAt", "updatedAt"]
+    },
+    "StudioGame": {
+      "title": "StudioGame",
+      "description": "Private Owner Studio game record including Payhip product IDs and protected download storage paths.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "tagline": { "type": "string", "maxLength": 400 },
+        "category": {
+          "type": "string",
+          "enum": ["Simulation", "Survival Adventure", "Upcoming Release", "Exclusive Vault"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["published", "upcoming", "draft"]
+        },
+        "featured": { "type": "boolean" },
+        "vaultExclusive": { "type": "boolean" },
+        "editorialBadge": {
+          "type": "string",
+          "enum": ["none", "game_of_the_week", "game_of_the_month", "game_of_the_year"]
+        },
+        "description": { "type": "string", "maxLength": 8000 },
+        "coverImage": { "type": "string", "maxLength": 1024 },
+        "heroImage": { "type": "string", "maxLength": 1024 },
+        "screenshots": { "type": "array" },
+        "trailerUrl": { "type": "string", "maxLength": 1024 },
+        "trailerPoster": { "type": "string", "maxLength": 1024 },
+        "pricePlaceholder": { "type": "string", "maxLength": 64 },
+        "availabilityPlaceholder": { "type": "string", "maxLength": 120 },
+        "versionPlaceholder": { "type": "string", "maxLength": 64 },
+        "releasePlaceholder": { "type": "string", "maxLength": 120 },
+        "supportedDevices": { "type": "array" },
+        "payhipProductId": { "type": "string", "maxLength": 128 },
+        "payhipCheckoutUrl": { "type": "string", "maxLength": 1024 },
+        "hasPayhipConfig": { "type": "boolean" },
+        "hasDownloadPackage": { "type": "boolean" },
+        "externalStoragePath": { "type": "string", "maxLength": 1024 },
+        "downloadPackageUrl": { "type": "string", "maxLength": 1024 },
+        "downloadPackageName": { "type": "string", "maxLength": 256 },
+        "downloadPlatforms": { "type": "array" },
+        "testedInstallPlatforms": { "type": "array" },
+        "downloadFormatLabel": { "type": "string", "maxLength": 120 },
+        "storageProviderLabel": { "type": "string", "maxLength": 120 },
+        "pwaBundle": { "type": "object" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "title", "category", "status", "featured", "vaultExclusive", "ownerId", "createdAt", "updatedAt"]
+    },
+    "PurchaseLedger": {
+      "title": "PurchaseLedger",
+      "description": "Verified and pending customer purchase records isolated strictly to Owner Studio admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "gameId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "payhipProductId": { "type": "string", "maxLength": 128 },
+        "payhipTransactionId": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["pending_verification", "verified", "refunded"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["payhip_webhook", "studio_manual"]
+        },
+        "recordedAt": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "customerEmail", "gameId", "gameTitle", "status", "source", "recordedAt", "ownerId", "createdAt", "updatedAt"]
+    },
+    "AnalyticsSnapshot": {
+      "title": "AnalyticsSnapshot",
+      "description": "Cloud-persisted real storefront analytics summary, daily buckets, per-game counters, and recent events.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "startedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "lastUpdatedAt": { "type": "string", "maxLength": 64 },
+        "totals": { "type": "object" },
+        "byRoute": { "type": "array", "description": "Bounded list of route view counters (max 25)." },
+        "byDevice": { "type": "array", "description": "Bounded list of device event counters (max 25)." },
+        "perGame": { "type": "array", "description": "Bounded list of per-game metric counters (max 150)." },
+        "daily": { "type": "array", "description": "Bounded list of daily analytics buckets (max 60)." },
+        "recentEvents": { "type": "array", "description": "Bounded list of latest 50 recorded events." },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "startedAt", "totals", "byRoute", "byDevice", "perGame", "daily", "recentEvents", "ownerId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/public_games/{gameId}": {
+      "schema": { "$ref": "#/entities/PublicGame" },
+      "description": "Public storefront catalog listings (drafts restricted to admins)."
+    },
+    "/studio_games/{gameId}": {
+      "schema": { "$ref": "#/entities/StudioGame" },
+      "description": "Private Owner Studio game management records including Payhip IDs and package paths."
+    },
+    "/studio_purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/PurchaseLedger" },
+      "description": "Private customer purchase ledger strictly isolated to Owner Studio admins."
+    },
+    "/analytics_snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/AnalyticsSnapshot" },
+      "description": "Persistent cloud snapshot of live Owner Studio analytics."
+    }
+  }
+}

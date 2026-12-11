@@ -1,6 +1,7 @@
-import {useState} from 'react';
+import {useRef, useState} from 'react';
 import {ArrowRight, Film, Play, X} from 'lucide-react';
 import type {PublicGameListing} from '../../shared/types.ts';
+import {reportAnalyticsEvent} from '../lib/analytics.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 interface TrailersPageProps {
@@ -10,6 +11,7 @@ interface TrailersPageProps {
 
 export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
   const [activeTrailerGame, setActiveTrailerGame] = useState<PublicGameListing | null>(null);
+  const playedTrailersRef = useRef<Set<string>>(new Set());
 
   return (
     <div className="space-y-8">
@@ -129,6 +131,16 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
                   controls
                   autoPlay
                   playsInline
+                  onPlay={() => {
+                    if (!playedTrailersRef.current.has(activeTrailerGame.id)) {
+                      playedTrailersRef.current.add(activeTrailerGame.id);
+                      reportAnalyticsEvent({
+                        type: 'trailer_play',
+                        route: 'trailers',
+                        gameId: activeTrailerGame.id,
+                      });
+                    }
+                  }}
                   className="w-full h-full object-contain"
                 />
               </div>

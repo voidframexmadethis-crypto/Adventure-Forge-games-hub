@@ -21,6 +21,7 @@ interface StudioPayhipConfigSectionProps {
   games: StudioGameRecord[];
   integrations: IntegrationReadiness | null;
   onRefreshAll: () => Promise<void>;
+  onGameSaved?: (game: StudioGameRecord) => Promise<void> | void;
   onStatusMessage: (msg: string) => void;
   onUnauthorized: () => void;
 }
@@ -52,6 +53,7 @@ export function StudioPayhipConfigSection({
   games,
   integrations,
   onRefreshAll,
+  onGameSaved,
   onStatusMessage,
   onUnauthorized,
 }: StudioPayhipConfigSectionProps) {
@@ -221,6 +223,9 @@ export function StudioPayhipConfigSection({
           pricePlaceholder: data.game!.pricePlaceholder || '',
         },
       }));
+      if (onGameSaved) {
+        await onGameSaved(data.game);
+      }
       await onRefreshAll();
       onStatusMessage(`Saved Payhip & URL configuration for “${data.game.title}”.`);
     } catch {
@@ -274,6 +279,9 @@ export function StudioPayhipConfigSection({
         pricePlaceholder: '',
       });
       setShowAddForm(false);
+      if (onGameSaved) {
+        await onGameSaved(data.game);
+      }
       await onRefreshAll();
       onStatusMessage(
         `Created Payhip configuration for “${data.game.title}” (saved as Draft until you publish).`,

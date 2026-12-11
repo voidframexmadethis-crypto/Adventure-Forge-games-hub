@@ -97,4 +97,68 @@ export interface IntegrationReadiness {
   studioRecoveryConfigured: boolean;
   customerAuthConfigured: boolean;
   studioEnvOverride: boolean;
+  studioPasswordConfigured: boolean;
+}
+
+export type AnalyticsEventType =
+  | 'page_view'
+  | 'game_view'
+  | 'checkout_click'
+  | 'trailer_play'
+  | 'download_authorized';
+
+export interface AnalyticsGameMetrics {
+  gameId: string;
+  gameTitle: string;
+  status: GameListingStatus;
+  gameViews: number;
+  checkoutClicks: number;
+  trailerPlays: number;
+  authorizedDownloads: number;
+  verifiedPurchases: number;
+  refundedPurchases: number;
+  lastActivityAt: string | null;
+}
+
+export interface AnalyticsDailyBucket {
+  date: string;
+  pageViews: number;
+  gameViews: number;
+  checkoutClicks: number;
+  trailerPlays: number;
+  authorizedDownloads: number;
+}
+
+export interface AnalyticsRecentEvent {
+  id: string;
+  type: AnalyticsEventType;
+  route?: string;
+  gameId?: string;
+  gameTitle?: string;
+  device?: string;
+  timestamp: string;
+}
+
+export interface LiveAnalyticsSummary {
+  startedAt: string;
+  lastUpdatedAt: string | null;
+  totals: {
+    pageViews: number;
+    uniqueVisitors: number;
+    gameViews: number;
+    checkoutClicks: number;
+    trailerPlays: number;
+    authorizedDownloads: number;
+    verifiedPurchases: number;
+    pendingPurchases: number;
+    refundedPurchases: number;
+    totalGames: number;
+    publishedGames: number;
+    draftGames: number;
+  };
+  byRoute: Array<{route: string; views: number}>;
+  byDevice: Array<{device: string; events: number}>;
+  perGame: AnalyticsGameMetrics[];
+  daily: AnalyticsDailyBucket[];
+  recentEvents: AnalyticsRecentEvent[];
 }

@@ -18,6 +18,7 @@ export interface StudioSessionPayload {
   expiresAt: number;
   idleExpiresAt: number;
   idleTimeoutMs: number;
+  rememberMe?: boolean;
 }
 
 interface OwnerLoginPageProps {
@@ -53,9 +54,12 @@ export function OwnerLoginPage({
   onLoginSuccess,
   onBackToStorefront,
 }: OwnerLoginPageProps) {
-  const [mode, setMode] = useState<'login' | 'recover'>('login');
+  const [mode, setMode] = useState<'login' | 'recover' | 'setup'>(() =>
+    integrations && integrations.studioPasswordConfigured === false ? 'setup' : 'login',
+  );
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
@@ -67,9 +71,17 @@ export function OwnerLoginPage({
   const [ownerEmail, setOwnerEmail] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryStatus, setRecoveryStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (integrations && integrations.studioPasswordConfigured === false && mode === 'login') {
+      setMode('setup');
+    } else if (integrations && integrations.studioPasswordConfigured === true && mode === 'setup') {
+      setMode('login');
+    }
+  }, [integrations, mode]);
 
   useEffect(() => {
     if (
@@ -84,6 +96,46 @@ export function OwnerLoginPage({
     }
   }, []);
 
+  const handleFirstTimeSetup = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError(null);
+    setPasskeyNotice(null);
+
+    try {
+      const res = await fetch('/api/studio/setup', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({password, rememberMe}),
+      });
+      const data = (await res.json()) as Partial<StudioSessionPayload> & {
+        error?: string;
+        code?: string;
+      };
+      if (res.status === 409 || data.code === 'OWNER_PASSWORD_ALREADY_SET') {
+        setMode('login');
+        setAuthError('An owner password is already saved. Sign in with it below.');
+        return;
+      }
+      if (!res.ok || !data.token || typeof data.expiresAt !== 'number') {
+        setAuthError(data.error || 'Could not save owner password.');
+        return;
+      }
+      setPassword('');
+      await onLoginSuccess({
+        token: data.token,
+        expiresAt: data.expiresAt,
+        idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
+        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+        rememberMe: data.rememberMe ?? rememberMe,
+      });
+    } catch {
+      setAuthError('Unable to reach the authentication server. Try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const handlePasswordSignIn = async (e: FormEvent) => {
     e.preventDefault();
     setAuthBusy(true);
@@ -94,9 +146,17 @@ export function OwnerLoginPage({
       const res = await fetch('/api/studio/login', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password}),
+        body: JSON.stringify({password, rememberMe}),
       });
-      const data = (await res.json()) as Partial<StudioSessionPayload> & {error?: string};
+      const data = (await res.json()) as Partial<StudioSessionPayload> & {
+        error?: string;
+        code?: string;
+      };
+      if (data.code === 'OWNER_PASSWORD_NOT_SET') {
+        setMode('setup');
+        setAuthError(null);
+        return;
+      }
       if (!res.ok || !data.token || typeof data.expiresAt !== 'number') {
         setAuthError(data.error || 'Owner authentication failed.');
         return;
@@ -106,7 +166,8 @@ export function OwnerLoginPage({
         token: data.token,
         expiresAt: data.expiresAt,
         idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 30,
+        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+        rememberMe: data.rememberMe ?? rememberMe,
       });
     } catch {
       setAuthError('Unable to reach the authentication server. Try again.');
@@ -191,7 +252,8 @@ export function OwnerLoginPage({
         token: verifyData.token,
         expiresAt: verifyData.expiresAt,
         idleExpiresAt: verifyData.idleExpiresAt ?? verifyData.expiresAt,
-        idleTimeoutMs: verifyData.idleTimeoutMs ?? 1000 * 60 * 30,
+        idleTimeoutMs: verifyData.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+        rememberMe: verifyData.rememberMe ?? true,
       });
     } catch (err) {
       setPasskeyNotice(
@@ -209,12 +271,8 @@ export function OwnerLoginPage({
     setRecoveryStatus(null);
     setAuthError(null);
 
-    if (newPassword !== confirmNewPassword) {
-      setAuthError('New password and confirmation do not match.');
-      return;
-    }
-    if (newPassword.length < 8) {
-      setAuthError('New owner password must be at least 8 characters.');
+    if (newPassword.trim().length < 6) {
+      setAuthError('New owner password must be at least 6 characters.');
       return;
     }
 
@@ -226,7 +284,7 @@ export function OwnerLoginPage({
         body: JSON.stringify({
           ownerEmail: ownerEmail.trim(),
           recoveryKey: recoveryKey.trim(),
-          newPassword,
+          newPassword: newPassword.trim(),
         }),
       });
       const data = (await res.json()) as {recovered?: boolean; message?: string; error?: string};
@@ -238,7 +296,6 @@ export function OwnerLoginPage({
       setOwnerEmail('');
       setRecoveryKey('');
       setNewPassword('');
-      setConfirmNewPassword('');
       setMode('login');
     } catch {
       setAuthError('Unable to contact password recovery endpoint.');
@@ -264,10 +321,12 @@ export function OwnerLoginPage({
           <span>Private Owner Authentication</span>
         </div>
         <h1 className="mt-1.5 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance]">
-          Owner Studio Login
+          {mode === 'setup' ? 'Set Up Owner Studio' : 'Owner Studio Login'}
         </h1>
         <p className="mt-2 text-sm text-zinc-400 leading-relaxed">
-          Restricted administration gate for Adventure Forge. Sessions expire automatically after 30 minutes of inactivity or 2 hours total.
+          {mode === 'setup'
+            ? 'Create your Owner Studio password once. Your device stays signed in automatically so you can open Owner Studio quickly.'
+            : 'Restricted administration gate for Adventure Forge. Keep me signed in stays active for 30 days on this device.'}
         </p>
       </div>
 
@@ -291,7 +350,91 @@ export function OwnerLoginPage({
         </div>
       )}
 
-      {mode === 'login' ? (
+      {mode === 'setup' ? (
+        <section className="rounded-2xl border-2 border-amber-400/40 bg-[#0E1116] p-5 sm:p-6">
+          <form onSubmit={handleFirstTimeSetup} className="space-y-4">
+            <div className="flex items-center gap-2.5">
+              <KeyRound className="w-5 h-5 text-amber-300 shrink-0" />
+              <h2 className="font-display text-lg font-semibold text-white">
+                Create &amp; Save Owner Password
+              </h2>
+            </div>
+
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              No confirm box needed—tap the eye icon to double-check your password before saving. Your browser can save it for instant autofill next time.
+            </p>
+
+            {authError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200 leading-relaxed"
+              >
+                {authError}
+              </div>
+            )}
+
+            <input
+              type="text"
+              name="username"
+              autoComplete="username"
+              value="owner@adventureforge.studio"
+              readOnly
+              tabIndex={-1}
+              aria-hidden="true"
+              className="sr-only"
+            />
+
+            <div>
+              <label htmlFor="owner-setup-password" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                New Owner Password (minimum 6 characters)
+              </label>
+              <div className="relative">
+                <input
+                  id="owner-setup-password"
+                  name="password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  required
+                  minLength={6}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your chosen owner password"
+                  className="w-full min-h-[48px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-base sm:text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2.5 text-xs sm:text-sm text-zinc-200 cursor-pointer min-h-[44px]">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="w-4 h-4 accent-amber-400"
+              />
+              <span>Keep me signed in on this device (no re-login on refresh)</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={authBusy}
+              className="w-full min-h-[50px] rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-sm sm:text-base font-bold text-[#07080A] transition-colors cursor-pointer"
+            >
+              {authBusy ? 'Saving & Signing In...' : 'Save Password & Enter Owner Studio'}
+            </button>
+          </form>
+        </section>
+      ) : mode === 'login' ? (
         <>
           {/* Face ID / Touch ID Passkey Card */}
           <section className="rounded-2xl border border-sky-400/25 bg-[#0E1116] p-5 sm:p-6 space-y-4">
@@ -341,7 +484,7 @@ export function OwnerLoginPage({
             </button>
           </section>
 
-          {/* Password Authentication Card (No Public Registration) */}
+          {/* Password Authentication Card (Supports Browser AutoFill + Persistent Session) */}
           <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-5 sm:p-6">
             <form onSubmit={handlePasswordSignIn} className="space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -362,6 +505,17 @@ export function OwnerLoginPage({
                 </div>
               )}
 
+              <input
+                type="text"
+                name="username"
+                autoComplete="username"
+                value="owner@adventureforge.studio"
+                readOnly
+                tabIndex={-1}
+                aria-hidden="true"
+                className="sr-only"
+              />
+
               <div>
                 <label htmlFor="owner-login-password" className="block text-xs font-medium text-zinc-300 mb-1.5">
                   Owner Password
@@ -369,8 +523,12 @@ export function OwnerLoginPage({
                 <div className="relative">
                   <input
                     id="owner-login-password"
+                    name="password"
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="current-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -387,6 +545,16 @@ export function OwnerLoginPage({
                   </button>
                 </div>
               </div>
+
+              <label className="inline-flex items-center gap-2.5 text-xs sm:text-sm text-zinc-200 cursor-pointer min-h-[44px]">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="w-4 h-4 accent-amber-400"
+                />
+                <span>Keep me signed in on this device</span>
+              </label>
 
               <button
                 type="submit"
@@ -484,36 +652,32 @@ export function OwnerLoginPage({
 
             <div>
               <label htmlFor="rec-new-pass" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                New Owner Password (minimum 8 characters)
+                New Owner Password (minimum 6 characters)
               </label>
-              <input
-                id="rec-new-pass"
-                type="password"
-                required
-                minLength={8}
-                autoComplete="new-password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
-                className="w-full min-h-[48px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="rec-confirm-pass" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                Confirm New Password
-              </label>
-              <input
-                id="rec-confirm-pass"
-                type="password"
-                required
-                minLength={8}
-                autoComplete="new-password"
-                value={confirmNewPassword}
-                onChange={(e) => setConfirmNewPassword(e.target.value)}
-                placeholder="Re-enter new password"
-                className="w-full min-h-[48px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-              />
+              <div className="relative">
+                <input
+                  id="rec-new-pass"
+                  type={showNewPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  className="w-full min-h-[48px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-base sm:text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowNewPassword((prev) => !prev)}
+                  aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <button

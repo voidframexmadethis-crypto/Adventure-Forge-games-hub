@@ -1,8 +1,16 @@
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import type {ChangeEvent, FormEvent} from 'react';
+import {onAuthStateChanged} from 'firebase/auth';
+import type {User} from 'firebase/auth';
 import {
+  AlertCircle,
+  BarChart3,
+  Check,
   CheckCircle2,
   Clock,
+  Cloud,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   FileArchive,
@@ -10,9 +18,11 @@ import {
   HardDrive,
   KeyRound,
   Library,
+  Link2,
   LogOut,
   Plus,
   Receipt,
+  RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
@@ -22,13 +32,37 @@ import type {
   GameCategory,
   GameListingStatus,
   IntegrationReadiness,
+  LiveAnalyticsSummary,
   PurchaseLedgerRecord,
   PwaBundleInfo,
   StudioGameRecord,
   TargetPlatformKey,
 } from '../../shared/types.ts';
+import coverVaultEdition from '../assets/images/cover_vault_edition_1796823198302.jpg';
+import heroGreasingGears from '../assets/images/hero_greasing_gears_1796823197107.jpg';
+import heroSurvivalIsland from '../assets/images/hero_survival_island_1796823197170.jpg';
+import heroUpcomingForge from '../assets/images/hero_upcoming_forge_1796823197221.jpg';
+import screenshotGarageEngine from '../assets/images/screenshot_garage_engine_1796823197850.jpg';
+import screenshotIslandCamp from '../assets/images/screenshot_island_camp_1796823197755.jpg';
+import {
+  auth,
+  signInOwnerWithGoogle,
+  signOutOwnerCloud,
+  STUDIO_OWNER_CLOUD_EMAIL,
+} from '../firebase.ts';
+import {
+  deleteGameFromCloud,
+  isVerifiedOwnerCloudUser,
+  loadAnalyticsSnapshotFromCloud,
+  loadPurchasesFromCloud,
+  loadStudioGamesFromCloud,
+  saveAnalyticsSnapshotToCloud,
+  saveGameToCloud,
+  savePurchaseToCloud,
+} from '../lib/studioCloudSync.ts';
 import type {StudioSessionPayload} from './OwnerLoginPage.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
+import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
 
 interface OwnerStudioPageProps {
@@ -47,7 +81,23 @@ interface PasskeyMeta {
   transports: string[];
 }
 
-type StudioTab = 'listings' | 'payhip' | 'library_urls' | 'editor' | 'purchases' | 'security';
+type StudioTab =
+  | 'listings'
+  | 'analytics'
+  | 'payhip'
+  | 'library_urls'
+  | 'editor'
+  | 'purchases'
+  | 'security';
+
+const STUDIO_ARTWORK_PRESETS: ReadonlyArray<{label: string; url: string}> = [
+  {label: 'Greasing Gears', url: heroGreasingGears},
+  {label: 'Survival Island', url: heroSurvivalIsland},
+  {label: 'Upcoming Forge', url: heroUpcomingForge},
+  {label: 'Vault Edition', url: coverVaultEdition},
+  {label: 'Garage Engine', url: screenshotGarageEngine},
+  {label: 'Island Camp', url: screenshotIslandCamp},
+];
 
 function bufferToBase64Url(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -71,8 +121,10 @@ function base64UrlToBuffer(value: string): ArrayBuffer {
 
 function formatRemainingTime(expiresAt: number): string {
   const diffSec = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
-  const hrs = Math.floor(diffSec / 3600);
+  const days = Math.floor(diffSec / 86400);
+  const hrs = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
+  if (days > 0) return `${days}d ${hrs}h`;
   if (hrs > 0) return `${hrs}h ${mins}m`;
   return `${mins}m`;
 }
@@ -161,8 +213,38 @@ export function OwnerStudioPage({
   // Password change form
   const [currentPassword, setCurrentPassword] = useState('');
   const [nextPassword, setNextPassword] = useState('');
-  const [confirmNextPassword, setConfirmNextPassword] = useState('');
+  const [showNextPassword, setShowNextPassword] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
+
+  // Live Analytics state (real server events only — zero placeholders)
+  const [analyticsData, setAnalyticsData] = useState<LiveAnalyticsSummary | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+
+  // Cloud Firestore Persistent Office Storage state
+  const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [lastCloudSyncedAt, setLastCloudSyncedAt] = useState<string | null>(null);
+  const [confirmDeleteGameId, setConfirmDeleteGameId] = useState<string | null>(null);
+  const [deletingGameId, setDeletingGameId] = useState<string | null>(null);
+  const autoCloudSyncedUidRef = useRef<string | null>(null);
+
+  const cloudVerifiedOwner = Boolean(
+    cloudUser &&
+      cloudUser.emailVerified &&
+      (cloudUser.email || '').toLowerCase() === STUDIO_OWNER_CLOUD_EMAIL,
+  );
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCloudUser(user);
+      if (!user) {
+        autoCloudSyncedUidRef.current = null;
+      }
+    });
+    return () => unsubscribe();
+  }, []);
 
   useEffect(() => {
     setRemainingText(formatRemainingTime(sessionExpiresAt));
@@ -200,11 +282,254 @@ export function OwnerStudioPage({
     }
   }, [studioToken, onLogout, purchaseGameId]);
 
+  const fetchAnalytics = useCallback(async () => {
+    if (!studioToken) return;
+    setAnalyticsLoading(true);
+    setAnalyticsError(null);
+    try {
+      const res = await fetch('/api/studio/analytics', {
+        headers: {Authorization: `Bearer ${studioToken}`},
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {analytics?: LiveAnalyticsSummary; error?: string};
+      if (!res.ok || !data.analytics) {
+        setAnalyticsError(data.error || 'Unable to load live analytics.');
+        return;
+      }
+      setAnalyticsData(data.analytics);
+      if (isVerifiedOwnerCloudUser()) {
+        saveAnalyticsSnapshotToCloud(data.analytics)
+          .then(() => {
+            setLastCloudSyncedAt(new Date().toISOString());
+          })
+          .catch(() => {
+            // Keep studio UI responsive even if passive background backup hits a transient error
+          });
+      }
+    } catch {
+      setAnalyticsError('Unable to reach server analytics endpoint right now.');
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }, [studioToken, onLogout]);
+
+  const syncStudioWithCloud = useCallback(
+    async (options?: {manual?: boolean}) => {
+      if (!studioToken || !isVerifiedOwnerCloudUser()) return;
+      setCloudSyncing(true);
+      setCloudError(null);
+      try {
+        const [cloudGames, cloudPurchases, cloudAnalytics] = await Promise.all([
+          loadStudioGamesFromCloud(),
+          loadPurchasesFromCloud(),
+          loadAnalyticsSnapshotFromCloud(),
+        ]);
+
+        // Hydrate server runtime store with any listings or purchases saved in Cloud Firestore
+        const syncRes = await fetch('/api/studio/sync-from-cloud', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${studioToken}`,
+          },
+          body: JSON.stringify({games: cloudGames, purchases: cloudPurchases}),
+        });
+        if (syncRes.status === 401) {
+          onLogout('Your Owner Studio session expired. Please sign in again.');
+          return;
+        }
+        const syncData = (await syncRes.json()) as {
+          games?: StudioGameRecord[];
+          purchases?: PurchaseLedgerRecord[];
+          mergedGamesCount?: number;
+          mergedPurchasesCount?: number;
+        };
+
+        const mergedGames = Array.isArray(syncData.games) ? syncData.games : [];
+        const mergedPurchases = Array.isArray(syncData.purchases) ? syncData.purchases : [];
+        if (Array.isArray(syncData.games)) {
+          setGames(syncData.games);
+        }
+        if (Array.isArray(syncData.purchases)) {
+          setPurchases(syncData.purchases);
+        }
+
+        // Push any local-only or newer server games/purchases up to Cloud Firestore
+        const cloudGameById = new Map(cloudGames.map((g) => [g.id, g]));
+        for (const game of mergedGames) {
+          const remote = cloudGameById.get(game.id);
+          if (!remote || game.updatedAt > remote.updatedAt) {
+            await saveGameToCloud(game);
+          }
+        }
+
+        const cloudPurchaseIds = new Set(cloudPurchases.map((p) => p.id));
+        for (const purchase of mergedPurchases) {
+          if (!cloudPurchaseIds.has(purchase.id)) {
+            await savePurchaseToCloud(purchase);
+          }
+        }
+
+        // Sync analytics between server & cloud (restore on empty server restart; otherwise save latest)
+        const aRes = await fetch('/api/studio/analytics', {
+          headers: {Authorization: `Bearer ${studioToken}`},
+        });
+        if (aRes.ok) {
+          const aJson = (await aRes.json()) as {analytics?: LiveAnalyticsSummary};
+          const localAnalytics = aJson.analytics;
+          if (localAnalytics) {
+            const localIsEmpty =
+              localAnalytics.lastUpdatedAt === null &&
+              localAnalytics.totals.pageViews === 0 &&
+              localAnalytics.totals.gameViews === 0 &&
+              localAnalytics.totals.checkoutClicks === 0 &&
+              localAnalytics.totals.trailerPlays === 0 &&
+              localAnalytics.totals.authorizedDownloads === 0 &&
+              localAnalytics.recentEvents.length === 0;
+
+            const cloudHasData = Boolean(
+              cloudAnalytics &&
+                (cloudAnalytics.lastUpdatedAt !== null ||
+                  cloudAnalytics.totals.pageViews > 0 ||
+                  cloudAnalytics.totals.gameViews > 0 ||
+                  cloudAnalytics.totals.checkoutClicks > 0 ||
+                  cloudAnalytics.totals.trailerPlays > 0 ||
+                  cloudAnalytics.totals.authorizedDownloads > 0 ||
+                  cloudAnalytics.recentEvents.length > 0),
+            );
+
+            if (localIsEmpty && cloudHasData && cloudAnalytics) {
+              const restoreRes = await fetch('/api/studio/analytics/restore', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${studioToken}`,
+                },
+                body: JSON.stringify({analytics: cloudAnalytics}),
+              });
+              if (restoreRes.ok) {
+                const restoredJson = (await restoreRes.json()) as {
+                  analytics?: LiveAnalyticsSummary;
+                };
+                if (restoredJson.analytics) {
+                  setAnalyticsData(restoredJson.analytics);
+                }
+              }
+            } else {
+              setAnalyticsData(localAnalytics);
+              await saveAnalyticsSnapshotToCloud(localAnalytics);
+            }
+          }
+        }
+
+        if ((syncData.mergedGamesCount ?? 0) > 0) {
+          await onRefreshCatalog();
+        }
+        const nowIso = new Date().toISOString();
+        setLastCloudSyncedAt(nowIso);
+        if (options?.manual) {
+          setStudioStatus(
+            `Cloud storage synced (${mergedGames.length} game listing${
+              mergedGames.length === 1 ? '' : 's'
+            } backed up to Firestore).`,
+          );
+        }
+      } catch (err) {
+        setCloudError(
+          err instanceof Error
+            ? `Cloud sync error: ${err.message}`
+            : 'Unable to sync studio data with Cloud Firestore.',
+        );
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [studioToken, onLogout, onRefreshCatalog],
+  );
+
+  const handleConnectCloudStorage = async () => {
+    setCloudError(null);
+    try {
+      const cred = await signInOwnerWithGoogle();
+      const email = (cred.user.email || '').toLowerCase();
+      if (!cred.user.emailVerified || email !== STUDIO_OWNER_CLOUD_EMAIL) {
+        setCloudError(
+          `Signed in as ${cred.user.email || 'unknown'}. Persistent cloud storage requires the verified owner account (${STUDIO_OWNER_CLOUD_EMAIL}).`,
+        );
+        return;
+      }
+      await syncStudioWithCloud({manual: true});
+    } catch (err) {
+      setCloudError(
+        err instanceof Error
+          ? `Google cloud sign-in did not complete: ${err.message}`
+          : 'Google cloud sign-in was cancelled.',
+      );
+    }
+  };
+
+  const handleDisconnectCloudStorage = async () => {
+    await signOutOwnerCloud();
+    autoCloudSyncedUidRef.current = null;
+    setLastCloudSyncedAt(null);
+    setStudioStatus('Disconnected Google Cloud Storage.');
+  };
+
+  const handleResetAnalytics = async () => {
+    if (!studioToken) return;
+    setAnalyticsError(null);
+    try {
+      const res = await fetch('/api/studio/analytics/reset', {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${studioToken}`},
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {analytics?: LiveAnalyticsSummary; error?: string};
+      if (!res.ok || !data.analytics) {
+        setAnalyticsError(data.error || 'Could not reset analytics counters.');
+        return;
+      }
+      setAnalyticsData(data.analytics);
+      if (isVerifiedOwnerCloudUser()) {
+        await saveAnalyticsSnapshotToCloud(data.analytics);
+        setLastCloudSyncedAt(new Date().toISOString());
+      }
+      setStudioStatus('Live analytics counters reset to 0.');
+    } catch {
+      setAnalyticsError('Network error while resetting analytics.');
+    }
+  };
+
   useEffect(() => {
     if (studioToken) {
       void fetchStudioData();
+      void fetchAnalytics();
     }
-  }, [studioToken, fetchStudioData]);
+  }, [studioToken, fetchStudioData, fetchAnalytics]);
+
+  useEffect(() => {
+    if (
+      studioToken &&
+      cloudVerifiedOwner &&
+      cloudUser &&
+      autoCloudSyncedUidRef.current !== cloudUser.uid
+    ) {
+      autoCloudSyncedUidRef.current = cloudUser.uid;
+      void syncStudioWithCloud();
+    }
+  }, [studioToken, cloudVerifiedOwner, cloudUser, syncStudioWithCloud]);
+
+  useEffect(() => {
+    if (studioToken && tab === 'analytics') {
+      void fetchAnalytics();
+    }
+  }, [studioToken, tab, fetchAnalytics]);
 
   const handleEnrollPasskey = async () => {
     if (!studioToken) return;
@@ -344,12 +669,8 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     setStudioStatus(null);
 
-    if (nextPassword !== confirmNextPassword) {
-      setStudioStatus('New password and confirmation do not match.');
-      return;
-    }
-    if (nextPassword.length < 8) {
-      setStudioStatus('New owner password must be at least 8 characters.');
+    if (nextPassword.trim().length < 6) {
+      setStudioStatus('New owner password must be at least 6 characters.');
       return;
     }
 
@@ -361,7 +682,7 @@ export function OwnerStudioPage({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${studioToken}`,
         },
-        body: JSON.stringify({currentPassword, newPassword: nextPassword}),
+        body: JSON.stringify({currentPassword, newPassword: nextPassword.trim()}),
       });
       if (res.status === 401) {
         onLogout('Session expired or current password rejected.');
@@ -379,11 +700,11 @@ export function OwnerStudioPage({
         token: data.token,
         expiresAt: data.expiresAt,
         idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 30,
+        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+        rememberMe: data.rememberMe ?? true,
       });
       setCurrentPassword('');
       setNextPassword('');
-      setConfirmNextPassword('');
       setStudioStatus('Owner password updated. All previous sessions have been signed out.');
     } catch {
       setStudioStatus('Unable to update owner password right now.');
@@ -478,6 +799,10 @@ export function OwnerStudioPage({
         return;
       }
 
+      if (isVerifiedOwnerCloudUser()) {
+        await saveGameToCloud(data.game);
+        setLastCloudSyncedAt(new Date().toISOString());
+      }
       await fetchStudioData();
       await onRefreshCatalog();
 
@@ -505,7 +830,7 @@ export function OwnerStudioPage({
           data.pwaBundle.manifestFound ? ', PWA manifest detected' : ''
         })${
           data.game.status === 'published' ? ' — Published to storefront.' : ' — Saved as Draft.'
-        }`,
+        }${isVerifiedOwnerCloudUser() ? ' Saved to Cloud.' : ''}`,
       );
     } catch {
       setStudioStatus('ZIP upload failed. Ensure the .zip is valid and under 50 MB.');
@@ -531,11 +856,12 @@ export function OwnerStudioPage({
         onLogout('Your Owner Studio session expired. Please sign in again.');
         return;
       }
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      if (res.ok) {
+      const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
+      if (res.ok && data.game) {
+        if (isVerifiedOwnerCloudUser()) {
+          await saveGameToCloud(data.game);
+          setLastCloudSyncedAt(new Date().toISOString());
+        }
         await fetchStudioData();
         await onRefreshCatalog();
         setStudioStatus(
@@ -544,6 +870,42 @@ export function OwnerStudioPage({
       }
     } catch {
       setStudioStatus('Unable to update game status.');
+    }
+  };
+
+  const handleDeleteGame = async (game: StudioGameRecord) => {
+    if (!studioToken) return;
+    setDeletingGameId(game.id);
+    setStudioStatus(null);
+    try {
+      const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
+        method: 'DELETE',
+        headers: {Authorization: `Bearer ${studioToken}`},
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      if (!res.ok) {
+        setStudioStatus(`Could not delete “${game.title}”.`);
+        return;
+      }
+      if (isVerifiedOwnerCloudUser()) {
+        await deleteGameFromCloud(game.id);
+        setLastCloudSyncedAt(new Date().toISOString());
+      }
+      setConfirmDeleteGameId(null);
+      if (form.id === game.id) {
+        setForm(EMPTY_FORM);
+        setFormPwaBundle(null);
+      }
+      await fetchStudioData();
+      await onRefreshCatalog();
+      setStudioStatus(`Deleted “${game.title}” from storefront and studio catalog.`);
+    } catch {
+      setStudioStatus('Unable to remove game listing right now.');
+    } finally {
+      setDeletingGameId(null);
     }
   };
 
@@ -666,10 +1028,18 @@ export function OwnerStudioPage({
         setStudioStatus(data.error || 'Failed to save game.');
         return;
       }
+      if (isVerifiedOwnerCloudUser()) {
+        await saveGameToCloud(data.game);
+        setLastCloudSyncedAt(new Date().toISOString());
+      }
       await fetchStudioData();
       await onRefreshCatalog();
       setForm((prev) => ({...prev, id: data.game!.id}));
-      setStudioStatus(`Saved “${data.game.title}” to the catalog.`);
+      setStudioStatus(
+        `Saved “${data.game.title}” to the catalog${
+          isVerifiedOwnerCloudUser() ? ' & synced to Cloud Storage.' : '.'
+        }`,
+      );
     } catch {
       setStudioStatus('Network error while saving game.');
     } finally {
@@ -698,14 +1068,19 @@ export function OwnerStudioPage({
         onLogout('Your Owner Studio session expired. Please sign in again.');
         return;
       }
-      const data = (await res.json()) as {error?: string};
+      const data = (await res.json()) as {purchase?: PurchaseLedgerRecord; error?: string};
       if (!res.ok) {
         setStudioStatus(data.error || 'Could not record purchase.');
         return;
       }
+      if (data.purchase && isVerifiedOwnerCloudUser()) {
+        await savePurchaseToCloud(data.purchase);
+        setLastCloudSyncedAt(new Date().toISOString());
+      }
       setPurchaseEmail('');
       setPurchaseTxnId('');
       await fetchStudioData();
+      void fetchAnalytics();
       setStudioStatus('Purchase ledger entry added.');
     } catch {
       setStudioStatus('Network error recording purchase.');
@@ -730,12 +1105,14 @@ export function OwnerStudioPage({
         onLogout('Your Owner Studio session expired. Please sign in again.');
         return;
       }
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
+      const data = (await res.json()) as {purchase?: PurchaseLedgerRecord};
       if (res.ok) {
+        if (data.purchase && isVerifiedOwnerCloudUser()) {
+          await savePurchaseToCloud(data.purchase);
+          setLastCloudSyncedAt(new Date().toISOString());
+        }
         await fetchStudioData();
+        void fetchAnalytics();
       }
     } catch {
       setStudioStatus('Unable to update purchase record.');
@@ -796,156 +1173,420 @@ export function OwnerStudioPage({
         </div>
       )}
 
-      {/* Studio Tabs */}
-      <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl border border-white/[0.08] bg-[#0E1116]">
-        {(
-          [
-            {id: 'listings', label: 'Manage Listings'},
-            {id: 'payhip', label: 'Payhip & URLs'},
-            {id: 'library_urls', label: 'Adventure Forge Library'},
-            {id: 'editor', label: form.id ? 'Edit Game' : 'Add Game'},
-            {id: 'purchases', label: 'Customer Purchases'},
-            {id: 'security', label: 'Storage & Face ID'},
-          ] as Array<{id: StudioTab; label: string}>
-        ).map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => setTab(item.id)}
-            className={`min-h-[44px] px-4 py-1.5 rounded-xl text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              tab === item.id
-                ? 'bg-amber-400 text-[#07080A] font-semibold'
-                : 'text-zinc-400 hover:text-white'
+      {/* Office Cloud Persistent Storage Bar */}
+      <section
+        aria-label="Office Cloud Persistent Storage"
+        className={`rounded-2xl border px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+          cloudVerifiedOwner
+            ? 'border-emerald-500/30 bg-[#0E1116]'
+            : 'border-amber-400/35 bg-[#0E1116]'
+        }`}
+      >
+        <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+          <div
+            className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+              cloudVerifiedOwner
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
             }`}
           >
-            {item.label}
-          </button>
-        ))}
-      </div>
-
-      {/* TAB: Adventure Forge Library URL Generator & Payhip Delivery */}
-      {tab === 'library_urls' && (
-        <div className="space-y-6">
-          <div className="rounded-3xl border border-amber-400/30 bg-[#0E1116] p-6 sm:p-8 space-y-6">
-            <div className="flex items-start gap-4">
-              <div className="w-12 h-12 rounded-2xl border border-amber-400/40 bg-amber-500/15 flex items-center justify-center shrink-0">
-                <Library className="w-6 h-6 text-amber-300" />
-              </div>
-              <div>
-                <h2 className="font-display text-xl font-bold text-white">
-                  Adventure Forge Library URL Generator & Payhip Delivery
-                </h2>
-                <p className="mt-1.5 text-sm text-zinc-300 leading-relaxed">
-                  Generate permanent production Library URLs for your games and paste them into Payhip’s Beta Content Editor. Payhip handles payment processing while Adventure Forge delivers the game files from your owner-managed storage after verified webhook confirmation.
-                </p>
-              </div>
-            </div>
-
-            {/* Production Domain Notice */}
-            <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs sm:text-sm text-sky-200">
-              <div>
-                <span className="font-semibold text-white block mb-0.5">Production Domain Status</span>
-                <span>Production URLs use your live deployed domain (or <span className="font-mono text-white">{window.location.origin}</span>), ensuring links never break when temporary preview sessions expire.</span>
-              </div>
-            </div>
-
-            <div className="space-y-4 pt-2">
-              <h3 className="font-display text-base font-semibold text-white">
-                Game Library Delivery URLs ({games.length})
-              </h3>
-
-              {games.length === 0 ? (
-                <div className="p-8 text-center text-sm text-zinc-400 border border-white/10 rounded-2xl">
-                  No games found in catalog. Create a game listing first to generate its Library URL.
-                </div>
+            {cloudVerifiedOwner ? (
+              <Cloud className="w-5 h-5" />
+            ) : (
+              <AlertCircle className="w-5 h-5" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-white">
+              {cloudVerifiedOwner
+                ? 'Office Cloud Persistent Storage Active'
+                : 'Connect Google Cloud Storage to Save Games Permanently'}
+            </p>
+            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+              {cloudVerifiedOwner ? (
+                <>
+                  Signed in as{' '}
+                  <span className="font-mono text-emerald-300">{cloudUser?.email}</span>. Game
+                  listings, Payhip settings, purchase ledger, and analytics sync to Firestore across
+                  restarts.
+                  {lastCloudSyncedAt && (
+                    <span className="text-zinc-500 font-mono tabular-nums">
+                      {' '}
+                      · Synced {new Date(lastCloudSyncedAt).toLocaleTimeString()}
+                    </span>
+                  )}
+                </>
+              ) : cloudUser ? (
+                <>
+                  Signed in as{' '}
+                  <span className="font-mono text-amber-300">{cloudUser.email}</span>. Sign in with{' '}
+                  <span className="font-mono text-zinc-200">{STUDIO_OWNER_CLOUD_EMAIL}</span> to
+                  persist Studio games and analytics to Cloud Firestore.
+                </>
               ) : (
-                <div className="space-y-4">
-                  {games.map((game) => {
-                    const productionOrigin = window.location.origin;
-                    const libraryUrl = `${productionOrigin}/#/library?game=${encodeURIComponent(game.id)}`;
-                    const isCopied = copiedGameId === game.id;
-
-                    return (
-                      <div
-                        key={game.id}
-                        className="rounded-2xl border border-white/10 bg-[#07080A] p-5 sm:p-6 space-y-4"
-                      >
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                          <div className="flex items-center gap-4 min-w-0">
-                            <div className="w-16 h-12 rounded-xl overflow-hidden border border-white/10 shrink-0 bg-[#151921]">
-                              <ResilientImage
-                                src={game.coverImage}
-                                alt={game.title}
-                                fallbackTitle={game.title}
-                                className="w-full h-full object-cover"
-                              />
-                            </div>
-                            <div className="min-w-0">
-                              <h4 className="font-display text-base font-bold text-white truncate">
-                                {game.title}
-                              </h4>
-                              <p className="text-xs text-zinc-400">
-                                Payhip Product ID: <span className="font-mono text-zinc-200">{game.payhipProductId || 'Not set'}</span> · Price: <span className="font-mono text-zinc-200">{game.pricePlaceholder || 'N/A'}</span>
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                try {
-                                  await navigator.clipboard.writeText(libraryUrl);
-                                  setCopiedGameId(game.id);
-                                  setTimeout(() => setCopiedGameId(null), 3000);
-                                  setStudioStatus(`Copied permanent Library URL for ${game.title}!`);
-                                } catch {
-                                  setStudioStatus('Clipboard copy failed. Please select and copy manually.');
-                                }
-                              }}
-                              className="min-h-[48px] px-6 rounded-xl bg-amber-400 hover:bg-amber-300 text-sm font-bold text-[#07080A] transition-colors inline-flex items-center gap-2 cursor-pointer shadow-md"
-                            >
-                              <span>{isCopied ? '✓ Copied Library URL!' : 'Copy Library URL'}</span>
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="space-y-2 pt-2 border-t border-white/[0.07]">
-                          <label className="block text-xs font-medium text-zinc-300">
-                            Permanent Production Library URL (Paste into Payhip Beta Content Editor)
-                          </label>
-                          <input
-                            type="text"
-                            readOnly
-                            value={libraryUrl}
-                            onClick={(e) => (e.target as HTMLInputElement).select()}
-                            className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#0E1116] px-3.5 text-xs font-mono text-amber-300 focus:outline-none select-all"
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <>
+                  Connect <span className="font-mono text-zinc-200">{STUDIO_OWNER_CLOUD_EMAIL}</span>{' '}
+                  so your uploaded games, Payhip links, purchase ledger, and live analytics survive
+                  restarts and stay synced everywhere.
+                </>
               )}
-            </div>
-
-            {/* Payhip Workflow Instructions */}
-            <div className="rounded-2xl border border-white/10 bg-[#07080A] p-5 sm:p-6 space-y-3">
-              <h4 className="font-display text-sm font-semibold text-white">
-                Payhip Beta Content Editor Delivery Steps
-              </h4>
-              <ol className="list-decimal list-inside space-y-2 text-xs sm:text-sm text-zinc-300 leading-relaxed">
-                <li>Create or select your digital product in your Payhip Dashboard.</li>
-                <li>Open Adventure Forge Owner Studio &rarr; Adventure Forge Library tab.</li>
-                <li>Click <strong className="text-white">Copy Library URL</strong> for the corresponding game.</li>
-                <li>Open Payhip&apos;s <strong className="text-white">Beta Content Editor</strong> for that digital product.</li>
-                <li>Paste the Adventure Forge Library URL and customer instructions into Payhip&apos;s digital delivery content box.</li>
-                <li>Save. Payhip processes secure checkout and payment webhooks, while Adventure Forge delivers the verified game package from owner-managed storage.</li>
-              </ol>
-            </div>
+            </p>
+            {cloudError && <p className="mt-1.5 text-xs text-rose-300">{cloudError}</p>}
           </div>
         </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {cloudVerifiedOwner ? (
+            <>
+              <button
+                type="button"
+                disabled={cloudSyncing}
+                onClick={() => void syncStudioWithCloud({manual: true})}
+                className="min-h-[42px] px-4 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 text-xs font-semibold text-emerald-200 inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${cloudSyncing ? 'animate-spin' : ''}`} />
+                <span>{cloudSyncing ? 'Syncing...' : 'Sync Cloud Now'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDisconnectCloudStorage()}
+                className="min-h-[42px] px-3.5 rounded-xl border border-white/15 text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleConnectCloudStorage()}
+              className="min-h-[44px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs sm:text-sm font-bold text-[#07080A] inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Cloud className="w-4 h-4 shrink-0" />
+              <span>{cloudUser ? 'Switch Google Account' : 'Connect Google Cloud'}</span>
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Studio Navigation Bar + Prominent Analytics & Library Link Buttons */}
+      <nav
+        aria-label="Owner Studio navigation"
+        className="flex flex-col xl:flex-row xl:items-center justify-between gap-3"
+      >
+        <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl border border-white/[0.08] bg-[#0E1116]">
+          {(
+            [
+              {id: 'listings', label: 'Manage Listings'},
+              {id: 'payhip', label: 'Payhip & URLs'},
+              {id: 'editor', label: form.id ? 'Edit Game' : 'Add Game'},
+              {id: 'purchases', label: 'Customer Purchases'},
+              {id: 'security', label: 'Storage & Face ID'},
+            ] as Array<{id: StudioTab; label: string}>
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`min-h-[46px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                tab === item.id
+                  ? 'bg-amber-400 text-[#07080A] font-semibold'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Prominent Owner Studio Analytics Button */}
+          <button
+            type="button"
+            onClick={() => setTab('analytics')}
+            aria-current={tab === 'analytics' ? 'page' : undefined}
+            className={`min-h-[54px] px-6 py-3 rounded-2xl border-2 text-base sm:text-lg font-bold tracking-tight transition-all inline-flex items-center justify-center gap-3 whitespace-nowrap shrink-0 cursor-pointer shadow-lg ${
+              tab === 'analytics'
+                ? 'border-emerald-300 bg-emerald-500 text-[#07080A]'
+                : 'border-emerald-400/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 hover:text-white'
+            }`}
+          >
+            <BarChart3 className="w-5 h-5 shrink-0" />
+            <span>Analytics</span>
+          </button>
+
+          {/* Separate Owner Studio Navigation Link for Library Link */}
+          <button
+            type="button"
+            onClick={() => setTab('library_urls')}
+            aria-current={tab === 'library_urls' ? 'page' : undefined}
+            className={`min-h-[54px] px-6 py-3 rounded-2xl border-2 text-base sm:text-lg font-bold tracking-tight transition-all inline-flex items-center justify-center gap-3 whitespace-nowrap shrink-0 cursor-pointer shadow-lg ${
+              tab === 'library_urls'
+                ? 'border-amber-300 bg-amber-400 text-[#07080A]'
+                : 'border-amber-400/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 hover:text-white'
+            }`}
+          >
+            <Link2 className="w-5 h-5 shrink-0" />
+            <span>Library Link</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* TAB: Live Analytics (Zero Placeholders — Real Recorded Server Events Only) */}
+      {tab === 'analytics' && (
+        <StudioAnalyticsDashboard
+          analyticsData={analyticsData}
+          loading={analyticsLoading}
+          error={analyticsError}
+          cloudConnected={cloudVerifiedOwner}
+          lastCloudSyncedAt={lastCloudSyncedAt}
+          onRefresh={() => void fetchAnalytics()}
+          onReset={handleResetAnalytics}
+        />
       )}
+
+      {/* TAB: Library Link & Payhip Delivery URLs */}
+      {tab === 'library_urls' && (() => {
+        const productionOrigin = window.location.origin;
+        const mainLibraryUrl = `${productionOrigin}/#/library`;
+        const isMainCopied = copiedGameId === '__main_library__';
+
+        const copyText = async (text: string, idKey: string, label: string) => {
+          try {
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(text);
+            } else {
+              const ta = document.createElement('textarea');
+              ta.value = text;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand('copy');
+              document.body.removeChild(ta);
+            }
+            setCopiedGameId(idKey);
+            window.setTimeout(() => setCopiedGameId(null), 3000);
+            setStudioStatus(`Copied ${label} to clipboard!`);
+          } catch {
+            setStudioStatus('Clipboard copy failed. Please tap and copy the URL text directly.');
+          }
+        };
+
+        return (
+          <div className="space-y-6">
+            <div className="rounded-3xl border-2 border-amber-400/40 bg-[#0E1116] p-6 sm:p-8 space-y-6">
+              <div className="flex items-start gap-4">
+                <div className="w-14 h-14 rounded-2xl border border-amber-400/40 bg-amber-500/15 flex items-center justify-center shrink-0">
+                  <Library className="w-7 h-7 text-amber-300" />
+                </div>
+                <div>
+                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">
+                    Library Link &amp; Payhip Delivery URLs
+                  </h2>
+                  <p className="mt-1.5 text-sm sm:text-base text-zinc-300 leading-relaxed">
+                    Use these large, permanent production Library URLs in Payhip&apos;s Beta Content Editor or customer delivery messages. Payhip handles payment processing while Adventure Forge delivers verified game files from your owner-managed storage.
+                  </p>
+                </div>
+              </div>
+
+              {/* Main Library URL — Always Visible & Extra Large */}
+              <div className="rounded-2xl border-2 border-amber-400/50 bg-[#07080A] p-5 sm:p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                      Main Storefront Library Link
+                    </span>
+                    <h3 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5">
+                      Adventure Forge Library URL
+                    </h3>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(mainLibraryUrl, '__main_library__', 'Main Library URL')
+                      }
+                      className="min-h-[52px] px-6 rounded-xl bg-amber-400 hover:bg-amber-300 text-base font-bold text-[#07080A] transition-colors inline-flex items-center gap-2 cursor-pointer shadow-md"
+                    >
+                      {isMainCopied ? (
+                        <>
+                          <Check className="w-5 h-5 shrink-0" />
+                          <span>Copied Library Link!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-5 h-5 shrink-0" />
+                          <span>Copy Library Link</span>
+                        </>
+                      )}
+                    </button>
+
+                    <a
+                      href={mainLibraryUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[52px] px-5 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-sm sm:text-base font-semibold text-white inline-flex items-center gap-2 transition-colors"
+                    >
+                      <span>Open Library</span>
+                      <ExternalLink className="w-4 h-4 shrink-0" />
+                    </a>
+                  </div>
+                </div>
+
+                <div
+                  onClick={(e) => {
+                    const range = document.createRange();
+                    range.selectNodeContents(e.currentTarget);
+                    const sel = window.getSelection();
+                    sel?.removeAllRanges();
+                    sel?.addRange(range);
+                  }}
+                  title="Click to select full Library URL"
+                  className="w-full rounded-2xl border border-amber-400/35 bg-[#0E1116] px-5 py-4 text-lg sm:text-xl md:text-2xl font-mono font-bold text-amber-300 break-all select-all leading-snug cursor-text"
+                >
+                  {mainLibraryUrl}
+                </div>
+              </div>
+
+              {/* Per-Game Direct Library Links */}
+              <div className="space-y-4 pt-2">
+                <h3 className="font-display text-lg sm:text-xl font-semibold text-white">
+                  Per-Game Direct Library URLs ({games.length})
+                </h3>
+
+                {games.length === 0 ? (
+                  <div className="p-8 text-center text-sm sm:text-base text-zinc-400 border border-white/10 rounded-2xl">
+                    No games found in catalog yet. Create a game listing first to generate a game-specific Library URL below, or use the main Adventure Forge Library URL above.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {games.map((game) => {
+                      const libraryUrl = `${productionOrigin}/#/library?game=${encodeURIComponent(game.id)}`;
+                      const isCopied = copiedGameId === game.id;
+
+                      return (
+                        <div
+                          key={game.id}
+                          className="rounded-2xl border border-white/15 bg-[#07080A] p-5 sm:p-6 space-y-4"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                            <div className="flex items-center gap-4 min-w-0">
+                              <div className="w-16 h-12 rounded-xl overflow-hidden border border-white/10 shrink-0 bg-[#151921]">
+                                <ResilientImage
+                                  src={game.coverImage}
+                                  alt={game.title}
+                                  fallbackTitle={game.title}
+                                  className="w-full h-full object-cover"
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <h4 className="font-display text-lg font-bold text-white truncate">
+                                  {game.title}
+                                </h4>
+                                <p className="text-xs sm:text-sm text-zinc-400">
+                                  Payhip Product ID:{' '}
+                                  <span className="font-mono text-zinc-200">
+                                    {game.payhipProductId || 'Not set'}
+                                  </span>{' '}
+                                  · Price:{' '}
+                                  <span className="font-mono text-zinc-200">
+                                    {game.pricePlaceholder || 'N/A'}
+                                  </span>
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void copyText(
+                                    libraryUrl,
+                                    game.id,
+                                    `Library URL for ${game.title}`,
+                                  )
+                                }
+                                className="min-h-[50px] px-6 rounded-xl bg-amber-400 hover:bg-amber-300 text-sm sm:text-base font-bold text-[#07080A] transition-colors inline-flex items-center gap-2 cursor-pointer shadow-md"
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="w-4 h-4 shrink-0" />
+                                    <span>Copied Library URL!</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-4 h-4 shrink-0" />
+                                    <span>Copy Library URL</span>
+                                  </>
+                                )}
+                              </button>
+
+                              <a
+                                href={libraryUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="min-h-[50px] px-4 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors"
+                              >
+                                <span>Open</span>
+                                <ExternalLink className="w-4 h-4 shrink-0" />
+                              </a>
+                            </div>
+                          </div>
+
+                          <div className="space-y-2 pt-3 border-t border-white/[0.08]">
+                            <p className="text-xs sm:text-sm font-medium text-zinc-300">
+                              Direct Game Library URL (Paste into Payhip Beta Content Editor)
+                            </p>
+                            <div
+                              onClick={(e) => {
+                                const range = document.createRange();
+                                range.selectNodeContents(e.currentTarget);
+                                const sel = window.getSelection();
+                                sel?.removeAllRanges();
+                                sel?.addRange(range);
+                              }}
+                              title="Click to select full Game Library URL"
+                              className="w-full rounded-2xl border border-white/15 bg-[#0E1116] px-4 py-3.5 text-base sm:text-lg md:text-xl font-mono font-semibold text-amber-300 break-all select-all leading-relaxed cursor-text"
+                            >
+                              {libraryUrl}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Payhip Workflow Instructions */}
+              <div className="rounded-2xl border border-white/10 bg-[#07080A] p-5 sm:p-6 space-y-3">
+                <h4 className="font-display text-base font-semibold text-white">
+                  Payhip Beta Content Editor Delivery Steps
+                </h4>
+                <ol className="list-decimal list-inside space-y-2 text-xs sm:text-sm text-zinc-300 leading-relaxed">
+                  <li>Create or select your digital product in your Payhip Dashboard.</li>
+                  <li>
+                    Open Adventure Forge Owner Studio &rarr; <strong className="text-amber-300">Library Link</strong>.
+                  </li>
+                  <li>
+                    Click <strong className="text-white">Copy Library URL</strong> for the corresponding game (or copy the Main Storefront Library URL).
+                  </li>
+                  <li>
+                    Open Payhip&apos;s <strong className="text-white">Beta Content Editor</strong> for that digital product.
+                  </li>
+                  <li>
+                    Paste the Adventure Forge Library URL and customer instructions into Payhip&apos;s digital delivery content box.
+                  </li>
+                  <li>
+                    Save. Payhip processes secure checkout and payment webhooks, while Adventure Forge delivers the verified game package from owner-managed storage.
+                  </li>
+                </ol>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* TAB: Payhip Connection & Per-Game URL Configuration */}
       {tab === 'payhip' && studioToken && (
@@ -953,6 +1594,12 @@ export function OwnerStudioPage({
           studioToken={studioToken}
           games={games}
           integrations={integrations}
+          onGameSaved={async (savedGame) => {
+            if (isVerifiedOwnerCloudUser()) {
+              await saveGameToCloud(savedGame);
+              setLastCloudSyncedAt(new Date().toISOString());
+            }
+          }}
           onRefreshAll={async () => {
             await fetchStudioData();
             await onRefreshCatalog();
@@ -1145,6 +1792,35 @@ export function OwnerStudioPage({
                     >
                       Edit Details
                     </button>
+
+                    {confirmDeleteGameId === game.id ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={deletingGameId === game.id}
+                          onClick={() => void handleDeleteGame(game)}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-xs font-bold text-white cursor-pointer"
+                        >
+                          {deletingGameId === game.id ? 'Removing...' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteGameId(null)}
+                          className="min-h-[44px] px-3 rounded-xl border border-white/15 text-xs text-zinc-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteGameId(game.id)}
+                        aria-label={`Delete ${game.title}`}
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-white/10 text-zinc-400 hover:text-rose-300 hover:border-rose-400/40 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))
@@ -1345,6 +2021,29 @@ export function OwnerStudioPage({
                     />
                   </label>
                 </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-zinc-500 mr-1">Studio Presets:</span>
+                  {STUDIO_ARTWORK_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          coverImage: preset.url,
+                          heroImage: prev.heroImage || preset.url,
+                        }))
+                      }
+                      className={`px-2 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+                        form.coverImage === preset.url
+                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                          : 'border-white/10 bg-[#07080A] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div>
@@ -1383,6 +2082,9 @@ export function OwnerStudioPage({
                   placeholder="releases/my-game-v1.zip or https://storage.yourdomain.com/my-game.zip"
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs font-mono text-white focus:outline-none focus:border-sky-400"
                 />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  Tip: Use an HTTPS External Storage URL (R2/S3) or bundled preset artwork so binaries and thumbnails remain permanently accessible across rebuilds.
+                </p>
               </div>
 
               <div>
@@ -1794,29 +2496,38 @@ export function OwnerStudioPage({
                 <input
                   type="password"
                   required
+                  autoComplete="current-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
                   placeholder="Current owner password"
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
                 />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={nextPassword}
-                  onChange={(e) => setNextPassword(e.target.value)}
-                  placeholder="New password (min 8 chars)"
-                  className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
-                />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={confirmNextPassword}
-                  onChange={(e) => setConfirmNextPassword(e.target.value)}
-                  placeholder="Confirm new password"
-                  className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
-                />
+                <div className="relative">
+                  <input
+                    type={showNextPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={nextPassword}
+                    onChange={(e) => setNextPassword(e.target.value)}
+                    placeholder="New password (min 6 chars)"
+                    className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNextPassword((prev) => !prev)}
+                    aria-label={showNextPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    {showNextPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
                 <button
                   type="submit"
                   disabled={changingPassword}

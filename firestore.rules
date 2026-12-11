@@ -1,0 +1,345 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Pillar 3: Reusable primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'tyroxmadethis@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidGameCategory(cat) {
+      return cat in ['Simulation', 'Survival Adventure', 'Upcoming Release', 'Exclusive Vault'];
+    }
+
+    function isValidGameStatus(st) {
+      return st in ['published', 'upcoming', 'draft'];
+    }
+
+    function isValidEditorialBadge(badge) {
+      return badge in ['none', 'game_of_the_week', 'game_of_the_month', 'game_of_the_year'];
+    }
+
+    function isValidPublicGame(data, gameId) {
+      return data.keys().hasAll([
+          'id', 'slug', 'title', 'category', 'status', 'featured',
+          'vaultExclusive', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'slug', 'title', 'tagline', 'category', 'status', 'featured',
+          'vaultExclusive', 'editorialBadge', 'description', 'coverImage', 'heroImage',
+          'screenshots', 'trailerUrl', 'trailerPoster', 'pricePlaceholder',
+          'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
+          'supportedDevices', 'payhipCheckoutUrl', 'hasPayhipConfig', 'hasDownloadPackage',
+          'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
+          'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle',
+          'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == gameId && data.id.size() <= 128 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 400)) &&
+        isValidGameCategory(data.category) &&
+        isValidGameStatus(data.status) &&
+        data.featured is bool &&
+        data.vaultExclusive is bool &&
+        (!('editorialBadge' in data) || isValidEditorialBadge(data.editorialBadge)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 8000)) &&
+        (!('coverImage' in data) || (data.coverImage is string && data.coverImage.size() <= 1024)) &&
+        (!('heroImage' in data) || (data.heroImage is string && data.heroImage.size() <= 1024)) &&
+        (!('screenshots' in data) || (
+          data.screenshots is list &&
+          data.screenshots.size() <= 20 &&
+          (data.screenshots.size() == 0 || data.screenshots[0] is string)
+        )) &&
+        (!('trailerUrl' in data) || (data.trailerUrl is string && data.trailerUrl.size() <= 1024)) &&
+        (!('trailerPoster' in data) || (data.trailerPoster is string && data.trailerPoster.size() <= 1024)) &&
+        (!('pricePlaceholder' in data) || (data.pricePlaceholder is string && data.pricePlaceholder.size() <= 64)) &&
+        (!('availabilityPlaceholder' in data) || (data.availabilityPlaceholder is string && data.availabilityPlaceholder.size() <= 120)) &&
+        (!('versionPlaceholder' in data) || (data.versionPlaceholder is string && data.versionPlaceholder.size() <= 64)) &&
+        (!('releasePlaceholder' in data) || (data.releasePlaceholder is string && data.releasePlaceholder.size() <= 120)) &&
+        (!('supportedDevices' in data) || (
+          data.supportedDevices is list &&
+          data.supportedDevices.size() <= 20 &&
+          (data.supportedDevices.size() == 0 || data.supportedDevices[0] is map)
+        )) &&
+        (!('payhipCheckoutUrl' in data) || (data.payhipCheckoutUrl is string && data.payhipCheckoutUrl.size() <= 1024)) &&
+        (!('hasPayhipConfig' in data) || data.hasPayhipConfig is bool) &&
+        (!('hasDownloadPackage' in data) || data.hasDownloadPackage is bool) &&
+        (!('downloadPackageName' in data) || (data.downloadPackageName is string && data.downloadPackageName.size() <= 256)) &&
+        (!('downloadPlatforms' in data) || (
+          data.downloadPlatforms is list &&
+          data.downloadPlatforms.size() <= 15 &&
+          (data.downloadPlatforms.size() == 0 || data.downloadPlatforms[0] is string)
+        )) &&
+        (!('testedInstallPlatforms' in data) || (
+          data.testedInstallPlatforms is list &&
+          data.testedInstallPlatforms.size() <= 10 &&
+          (data.testedInstallPlatforms.size() == 0 || data.testedInstallPlatforms[0] is string)
+        )) &&
+        (!('downloadFormatLabel' in data) || (data.downloadFormatLabel is string && data.downloadFormatLabel.size() <= 120)) &&
+        (!('storageProviderLabel' in data) || (data.storageProviderLabel is string && data.storageProviderLabel.size() <= 120)) &&
+        (!('pwaBundle' in data) || data.pwaBundle == null || data.pwaBundle is map) &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudioGame(data, gameId) {
+      return data.keys().hasAll([
+          'id', 'slug', 'title', 'category', 'status', 'featured',
+          'vaultExclusive', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'slug', 'title', 'tagline', 'category', 'status', 'featured',
+          'vaultExclusive', 'editorialBadge', 'description', 'coverImage', 'heroImage',
+          'screenshots', 'trailerUrl', 'trailerPoster', 'pricePlaceholder',
+          'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
+          'supportedDevices', 'payhipProductId', 'payhipCheckoutUrl', 'hasPayhipConfig',
+          'hasDownloadPackage', 'externalStoragePath', 'downloadPackageUrl',
+          'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
+          'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle',
+          'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == gameId && data.id.size() <= 128 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 400)) &&
+        isValidGameCategory(data.category) &&
+        isValidGameStatus(data.status) &&
+        data.featured is bool &&
+        data.vaultExclusive is bool &&
+        (!('editorialBadge' in data) || isValidEditorialBadge(data.editorialBadge)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 8000)) &&
+        (!('coverImage' in data) || (data.coverImage is string && data.coverImage.size() <= 1024)) &&
+        (!('heroImage' in data) || (data.heroImage is string && data.heroImage.size() <= 1024)) &&
+        (!('screenshots' in data) || (
+          data.screenshots is list &&
+          data.screenshots.size() <= 20 &&
+          (data.screenshots.size() == 0 || data.screenshots[0] is string)
+        )) &&
+        (!('trailerUrl' in data) || (data.trailerUrl is string && data.trailerUrl.size() <= 1024)) &&
+        (!('trailerPoster' in data) || (data.trailerPoster is string && data.trailerPoster.size() <= 1024)) &&
+        (!('pricePlaceholder' in data) || (data.pricePlaceholder is string && data.pricePlaceholder.size() <= 64)) &&
+        (!('availabilityPlaceholder' in data) || (data.availabilityPlaceholder is string && data.availabilityPlaceholder.size() <= 120)) &&
+        (!('versionPlaceholder' in data) || (data.versionPlaceholder is string && data.versionPlaceholder.size() <= 64)) &&
+        (!('releasePlaceholder' in data) || (data.releasePlaceholder is string && data.releasePlaceholder.size() <= 120)) &&
+        (!('supportedDevices' in data) || (
+          data.supportedDevices is list &&
+          data.supportedDevices.size() <= 20 &&
+          (data.supportedDevices.size() == 0 || data.supportedDevices[0] is map)
+        )) &&
+        (!('payhipProductId' in data) || (data.payhipProductId is string && data.payhipProductId.size() <= 128)) &&
+        (!('payhipCheckoutUrl' in data) || (data.payhipCheckoutUrl is string && data.payhipCheckoutUrl.size() <= 1024)) &&
+        (!('hasPayhipConfig' in data) || data.hasPayhipConfig is bool) &&
+        (!('hasDownloadPackage' in data) || data.hasDownloadPackage is bool) &&
+        (!('externalStoragePath' in data) || (data.externalStoragePath is string && data.externalStoragePath.size() <= 1024)) &&
+        (!('downloadPackageUrl' in data) || (data.downloadPackageUrl is string && data.downloadPackageUrl.size() <= 1024)) &&
+        (!('downloadPackageName' in data) || (data.downloadPackageName is string && data.downloadPackageName.size() <= 256)) &&
+        (!('downloadPlatforms' in data) || (
+          data.downloadPlatforms is list &&
+          data.downloadPlatforms.size() <= 15 &&
+          (data.downloadPlatforms.size() == 0 || data.downloadPlatforms[0] is string)
+        )) &&
+        (!('testedInstallPlatforms' in data) || (
+          data.testedInstallPlatforms is list &&
+          data.testedInstallPlatforms.size() <= 10 &&
+          (data.testedInstallPlatforms.size() == 0 || data.testedInstallPlatforms[0] is string)
+        )) &&
+        (!('downloadFormatLabel' in data) || (data.downloadFormatLabel is string && data.downloadFormatLabel.size() <= 120)) &&
+        (!('storageProviderLabel' in data) || (data.storageProviderLabel is string && data.storageProviderLabel.size() <= 120)) &&
+        (!('pwaBundle' in data) || data.pwaBundle == null || data.pwaBundle is map) &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPurchaseLedger(data, purchaseId) {
+      return data.keys().hasAll([
+          'id', 'customerEmail', 'gameId', 'gameTitle', 'status',
+          'source', 'recordedAt', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'customerEmail', 'gameId', 'gameTitle', 'payhipProductId',
+          'payhipTransactionId', 'status', 'source', 'recordedAt',
+          'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == purchaseId && data.id.size() <= 128 &&
+        data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 254 &&
+        data.gameId is string && data.gameId.size() >= 1 && data.gameId.size() <= 128 &&
+        data.gameTitle is string && data.gameTitle.size() >= 1 && data.gameTitle.size() <= 160 &&
+        (!('payhipProductId' in data) || (data.payhipProductId is string && data.payhipProductId.size() <= 128)) &&
+        (!('payhipTransactionId' in data) || (data.payhipTransactionId is string && data.payhipTransactionId.size() <= 128)) &&
+        data.status in ['pending_verification', 'verified', 'refunded'] &&
+        data.source in ['payhip_webhook', 'studio_manual'] &&
+        data.recordedAt is string && data.recordedAt.size() <= 64 &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAnalyticsSnapshot(data, snapshotId) {
+      return data.keys().hasAll([
+          'id', 'startedAt', 'totals', 'byRoute', 'byDevice',
+          'perGame', 'daily', 'recentEvents', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'startedAt', 'lastUpdatedAt', 'totals', 'byRoute', 'byDevice',
+          'perGame', 'daily', 'recentEvents', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == snapshotId && data.id.size() <= 64 &&
+        data.startedAt is string && data.startedAt.size() >= 1 && data.startedAt.size() <= 64 &&
+        (!('lastUpdatedAt' in data) || data.lastUpdatedAt == null || (data.lastUpdatedAt is string && data.lastUpdatedAt.size() <= 64)) &&
+        data.totals is map &&
+        data.byRoute is list && data.byRoute.size() <= 25 && (data.byRoute.size() == 0 || data.byRoute[0] is map) &&
+        data.byDevice is list && data.byDevice.size() <= 25 && (data.byDevice.size() == 0 || data.byDevice[0] is map) &&
+        data.perGame is list && data.perGame.size() <= 150 && (data.perGame.size() == 0 || data.perGame[0] is map) &&
+        data.daily is list && data.daily.size() <= 60 && (data.daily.size() == 0 || data.daily[0] is map) &&
+        data.recentEvents is list && data.recentEvents.size() <= 50 && (data.recentEvents.size() == 0 || data.recentEvents[0] is map) &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Connection check document (read-only ping)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Admin registry lookup
+    match /admins/{userId} {
+      allow get: if isSignedIn() && request.auth.uid == userId;
+      allow list, write: if false;
+    }
+
+    // Public Storefront Catalog (non-draft listings readable publicly; only verified admin writes)
+    match /public_games/{gameId} {
+      allow get: if isValidId(gameId) && (existing().status != 'draft' || isAdmin());
+      allow list: if existing().status != 'draft' || isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(gameId) &&
+        isValidPublicGame(incoming(), gameId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(gameId) &&
+        isValidPublicGame(incoming(), gameId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'slug', 'title', 'tagline', 'category', 'status', 'featured',
+          'vaultExclusive', 'editorialBadge', 'description', 'coverImage', 'heroImage',
+          'screenshots', 'trailerUrl', 'trailerPoster', 'pricePlaceholder',
+          'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
+          'supportedDevices', 'payhipCheckoutUrl', 'hasPayhipConfig', 'hasDownloadPackage',
+          'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
+          'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(gameId);
+    }
+
+    // Owner Studio Private Game Catalog (strictly admin-only)
+    match /studio_games/{gameId} {
+      allow get: if isAdmin() && isValidId(gameId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(gameId) &&
+        isValidStudioGame(incoming(), gameId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(gameId) &&
+        isValidStudioGame(incoming(), gameId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'slug', 'title', 'tagline', 'category', 'status', 'featured',
+          'vaultExclusive', 'editorialBadge', 'description', 'coverImage', 'heroImage',
+          'screenshots', 'trailerUrl', 'trailerPoster', 'pricePlaceholder',
+          'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
+          'supportedDevices', 'payhipProductId', 'payhipCheckoutUrl', 'hasPayhipConfig',
+          'hasDownloadPackage', 'externalStoragePath', 'downloadPackageUrl',
+          'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
+          'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(gameId);
+    }
+
+    // Owner Studio Customer Purchases Ledger (PII strictly admin-only)
+    match /studio_purchases/{purchaseId} {
+      allow get: if isAdmin() && isValidId(purchaseId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(purchaseId) &&
+        isValidPurchaseLedger(incoming(), purchaseId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(purchaseId) &&
+        isValidPurchaseLedger(incoming(), purchaseId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerEmail', 'gameId', 'gameTitle', 'payhipProductId',
+          'payhipTransactionId', 'status', 'source', 'recordedAt', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(purchaseId);
+    }
+
+    // Persistent Cloud Analytics Snapshots (strictly admin-only)
+    match /analytics_snapshots/{snapshotId} {
+      allow get: if isAdmin() && isValidId(snapshotId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(snapshotId) &&
+        isValidAnalyticsSnapshot(incoming(), snapshotId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(snapshotId) &&
+        isValidAnalyticsSnapshot(incoming(), snapshotId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'startedAt', 'lastUpdatedAt', 'totals', 'byRoute', 'byDevice',
+          'perGame', 'daily', 'recentEvents', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(snapshotId);
+    }
+  }
+}

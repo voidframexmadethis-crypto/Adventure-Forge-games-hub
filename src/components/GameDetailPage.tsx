@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type {PublicGameListing} from '../../shared/types.ts';
+import {reportAnalyticsEvent} from '../lib/analytics.ts';
 import {DeviceInstallGuide} from './DeviceInstallGuide.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
 
@@ -52,6 +53,11 @@ export function GameDetailPage({
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [notice, setNotice] = useState<ActionNoticeState | null>(null);
   const [checkingDownload, setCheckingDownload] = useState(false);
+  const trailerTrackedRef = useRef(false);
+
+  useEffect(() => {
+    trailerTrackedRef.current = false;
+  }, [game.id]);
 
   const screenshots = game.screenshots.length > 0 ? game.screenshots : [game.heroImage];
   const downloadPlatforms =
@@ -195,6 +201,13 @@ export function GameDetailPage({
                 href={safeCheckoutUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={() =>
+                  reportAnalyticsEvent({
+                    type: 'checkout_click',
+                    route: 'game',
+                    gameId: game.id,
+                  })
+                }
                 className="w-full min-h-[52px] flex items-center justify-between gap-3 rounded-xl border border-amber-400/60 bg-gradient-to-r from-amber-400 via-amber-300 to-amber-400 hover:brightness-105 px-5 py-3 text-[#07080A] shadow-lg transition-all"
               >
                 <span className="inline-flex items-center gap-2 text-sm font-bold">
@@ -354,6 +367,16 @@ export function GameDetailPage({
               poster={game.trailerPoster || game.heroImage}
               controls
               playsInline
+              onPlay={() => {
+                if (!trailerTrackedRef.current) {
+                  trailerTrackedRef.current = true;
+                  reportAnalyticsEvent({
+                    type: 'trailer_play',
+                    route: 'game',
+                    gameId: game.id,
+                  });
+                }
+              }}
               className="w-full h-full object-contain"
             />
           </div>

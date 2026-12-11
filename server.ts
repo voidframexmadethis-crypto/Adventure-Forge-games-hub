@@ -8,7 +8,12 @@ import express from 'express';
 import type {Request, Response, NextFunction} from 'express';
 import {createServer as createViteServer} from 'vite';
 import type {
+  AnalyticsDailyBucket,
+  AnalyticsEventType,
+  AnalyticsGameMetrics,
+  AnalyticsRecentEvent,
   IntegrationReadiness,
+  LiveAnalyticsSummary,
   PublicGameListing,
   PurchaseLedgerRecord,
   PwaBundleInfo,
@@ -24,9 +29,6 @@ const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, '.data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-
-// Runtime-only HMAC signing key for short-lived owner studio bearer sessions & fallback download tokens
-const SESSION_SIGNING_KEY = crypto.randomBytes(32);
 
 const TARGET_PLATFORM_KEYS: ReadonlyArray<TargetPlatformKey> = [
   'iPhone',
@@ -46,13 +48,153 @@ interface StoredPasskeyMeta {
   transports: string[];
 }
 
+interface StoredGameAnalytics {
+  gameViews: number;
+  checkoutClicks: number;
+  trailerPlays: number;
+  authorizedDownloads: number;
+  lastActivityAt: string | null;
+}
+
+interface StoreAnalyticsState {
+  startedAt: string;
+  lastUpdatedAt: string | null;
+  totals: {
+    pageViews: number;
+    gameViews: number;
+    checkoutClicks: number;
+    trailerPlays: number;
+    authorizedDownloads: number;
+  };
+  visitorHashes: string[];
+  byRoute: Record<string, number>;
+  byDevice: Record<string, number>;
+  byGame: Record<string, StoredGameAnalytics>;
+  daily: Record<string, Omit<AnalyticsDailyBucket, 'date'>>;
+  recentEvents: AnalyticsRecentEvent[];
+}
+
+function createEmptyAnalyticsState(): StoreAnalyticsState {
+  return {
+    startedAt: new Date().toISOString(),
+    lastUpdatedAt: null,
+    totals: {
+      pageViews: 0,
+      gameViews: 0,
+      checkoutClicks: 0,
+      trailerPlays: 0,
+      authorizedDownloads: 0,
+    },
+    visitorHashes: [],
+    byRoute: {},
+    byDevice: {},
+    byGame: {},
+    daily: {},
+    recentEvents: [],
+  };
+}
+
+function sanitizeAnalyticsState(raw: unknown): StoreAnalyticsState {
+  const empty = createEmptyAnalyticsState();
+  if (!raw || typeof raw !== 'object') return empty;
+  const parsed = raw as Partial<StoreAnalyticsState>;
+  const totals = parsed.totals && typeof parsed.totals === 'object' ? parsed.totals : {};
+  const byRoute: Record<string, number> = {};
+  if (parsed.byRoute && typeof parsed.byRoute === 'object') {
+    for (const [k, v] of Object.entries(parsed.byRoute)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        byRoute[k] = v;
+      }
+    }
+  }
+  const byDevice: Record<string, number> = {};
+  if (parsed.byDevice && typeof parsed.byDevice === 'object') {
+    for (const [k, v] of Object.entries(parsed.byDevice)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        byDevice[k] = v;
+      }
+    }
+  }
+  const byGame: Record<string, StoredGameAnalytics> = {};
+  if (parsed.byGame && typeof parsed.byGame === 'object') {
+    for (const [k, v] of Object.entries(parsed.byGame)) {
+      if (v && typeof v === 'object') {
+        const g = v as Partial<StoredGameAnalytics>;
+        byGame[k] = {
+          gameViews: typeof g.gameViews === 'number' ? g.gameViews : 0,
+          checkoutClicks: typeof g.checkoutClicks === 'number' ? g.checkoutClicks : 0,
+          trailerPlays: typeof g.trailerPlays === 'number' ? g.trailerPlays : 0,
+          authorizedDownloads:
+            typeof g.authorizedDownloads === 'number' ? g.authorizedDownloads : 0,
+          lastActivityAt: typeof g.lastActivityAt === 'string' ? g.lastActivityAt : null,
+        };
+      }
+    }
+  }
+  const daily: Record<string, Omit<AnalyticsDailyBucket, 'date'>> = {};
+  if (parsed.daily && typeof parsed.daily === 'object') {
+    for (const [dateKey, v] of Object.entries(parsed.daily)) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dateKey) && v && typeof v === 'object') {
+        const b = v as Partial<AnalyticsDailyBucket>;
+        daily[dateKey] = {
+          pageViews: typeof b.pageViews === 'number' ? b.pageViews : 0,
+          gameViews: typeof b.gameViews === 'number' ? b.gameViews : 0,
+          checkoutClicks: typeof b.checkoutClicks === 'number' ? b.checkoutClicks : 0,
+          trailerPlays: typeof b.trailerPlays === 'number' ? b.trailerPlays : 0,
+          authorizedDownloads:
+            typeof b.authorizedDownloads === 'number' ? b.authorizedDownloads : 0,
+        };
+      }
+    }
+  }
+  return {
+    startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : empty.startedAt,
+    lastUpdatedAt: typeof parsed.lastUpdatedAt === 'string' ? parsed.lastUpdatedAt : null,
+    totals: {
+      pageViews:
+        typeof (totals as Record<string, unknown>).pageViews === 'number'
+          ? ((totals as Record<string, unknown>).pageViews as number)
+          : 0,
+      gameViews:
+        typeof (totals as Record<string, unknown>).gameViews === 'number'
+          ? ((totals as Record<string, unknown>).gameViews as number)
+          : 0,
+      checkoutClicks:
+        typeof (totals as Record<string, unknown>).checkoutClicks === 'number'
+          ? ((totals as Record<string, unknown>).checkoutClicks as number)
+          : 0,
+      trailerPlays:
+        typeof (totals as Record<string, unknown>).trailerPlays === 'number'
+          ? ((totals as Record<string, unknown>).trailerPlays as number)
+          : 0,
+      authorizedDownloads:
+        typeof (totals as Record<string, unknown>).authorizedDownloads === 'number'
+          ? ((totals as Record<string, unknown>).authorizedDownloads as number)
+          : 0,
+    },
+    visitorHashes: Array.isArray(parsed.visitorHashes)
+      ? parsed.visitorHashes.filter((h): h is string => typeof h === 'string').slice(-5000)
+      : [],
+    byRoute,
+    byDevice,
+    byGame,
+    daily,
+    recentEvents: Array.isArray(parsed.recentEvents)
+      ? parsed.recentEvents.slice(0, 50)
+      : [],
+  };
+}
+
 interface StoreState {
   games: StudioGameRecord[];
   purchases: PurchaseLedgerRecord[];
   studioCredentialHash: string | null;
   studioSessionVersion: number;
+  sessionSigningSecret?: string;
+  revokedSessionIds?: string[];
   passkeys: StoredPasskeyMeta[];
   webhookTestStatus: WebhookTestStatus;
+  analytics?: StoreAnalyticsState;
 }
 
 const DEFAULT_WEBHOOK_TEST_STATUS: WebhookTestStatus = {
@@ -82,8 +224,11 @@ function loadStore(): StoreState {
       purchases: [],
       studioCredentialHash: null,
       studioSessionVersion: 1,
+      sessionSigningSecret: crypto.randomBytes(32).toString('hex'),
+      revokedSessionIds: [],
       passkeys: [],
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
+      analytics: createEmptyAnalyticsState(),
     };
     fs.writeFileSync(STORE_FILE, JSON.stringify(initial, null, 2));
     return initial;
@@ -116,8 +261,16 @@ function loadStore(): StoreState {
         typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
           ? parsed.studioSessionVersion
           : 1,
+      sessionSigningSecret:
+        typeof parsed.sessionSigningSecret === 'string' && parsed.sessionSigningSecret.length >= 32
+          ? parsed.sessionSigningSecret
+          : undefined,
+      revokedSessionIds: Array.isArray(parsed.revokedSessionIds)
+        ? parsed.revokedSessionIds.filter((s): s is string => typeof s === 'string')
+        : [],
       passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
       webhookTestStatus,
+      analytics: sanitizeAnalyticsState(parsed.analytics),
     };
   } catch {
     return {
@@ -125,10 +278,25 @@ function loadStore(): StoreState {
       purchases: [],
       studioCredentialHash: null,
       studioSessionVersion: 1,
+      revokedSessionIds: [],
       passkeys: [],
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
+      analytics: createEmptyAnalyticsState(),
     };
   }
+}
+
+function getSessionSigningKey(): string {
+  const envSecret = process.env.STUDIO_SESSION_SECRET?.trim();
+  if (envSecret) return envSecret;
+  const store = loadStore();
+  if (store.sessionSigningSecret && store.sessionSigningSecret.length >= 32) {
+    return store.sessionSigningSecret;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  store.sessionSigningSecret = generated;
+  saveStore(store);
+  return generated;
 }
 
 function saveStore(state: StoreState) {
@@ -261,7 +429,7 @@ function resolveExternalStorageDownloadTarget(record: StudioGameRecord): {
 
 function getDownloadSigningKey(): Buffer | string {
   const configured = process.env.OWNER_STORAGE_SIGNING_SECRET?.trim();
-  return configured ? configured : SESSION_SIGNING_KEY;
+  return configured ? configured : getSessionSigningKey();
 }
 
 function createAuthorizedDownloadToken(gameId: string, customerEmail: string): string {
@@ -369,7 +537,11 @@ function sanitizeSafeUrl(input: unknown): string {
   if (typeof input !== 'string') return '';
   const trimmed = input.trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/uploads/')) {
+  if (
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/uploads/')
+  ) {
     return trimmed;
   }
   try {
@@ -400,12 +572,20 @@ function verifyPasscode(passcode: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(expected, actual);
 }
 
-const STUDIO_SESSION_ABSOLUTE_TTL_MS = 1000 * 60 * 60 * 2; // 2 hours absolute session lifetime
-const STUDIO_SESSION_IDLE_TTL_MS = 1000 * 60 * 30; // 30 minutes automatic idle expiration
+const STUDIO_SESSION_ABSOLUTE_TTL_MS = 1000 * 60 * 60 * 2; // 2 hours standard session lifetime
+const STUDIO_SESSION_REMEMBERED_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days trusted-device session lifetime
+const STUDIO_SESSION_IDLE_TTL_MS = 1000 * 60 * 30; // 30 minutes idle expiration for standard sessions
 
 const activeStudioSessions = new Map<
   string,
-  {createdAt: number; expiresAt: number; idleExpiresAt: number; sessionVersion: number}
+  {
+    createdAt: number;
+    expiresAt: number;
+    idleExpiresAt: number;
+    idleTimeoutMs: number;
+    sessionVersion: number;
+    rememberMe: boolean;
+  }
 >();
 
 const studioAuthAttempts = new Map<string, {failures: number; resetAt: number}>();
@@ -450,21 +630,29 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(digestA, digestB);
 }
 
-function createStudioSession(sessionVersion: number): {
+function createStudioSession(
+  sessionVersion: number,
+  rememberMe = true,
+): {
   token: string;
   expiresAt: number;
   idleExpiresAt: number;
   idleTimeoutMs: number;
+  rememberMe: boolean;
 } {
   const now = Date.now();
   const sid = crypto.randomBytes(16).toString('hex');
-  const expiresAt = now + STUDIO_SESSION_ABSOLUTE_TTL_MS;
-  const idleExpiresAt = now + STUDIO_SESSION_IDLE_TTL_MS;
+  const ttlMs = rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS;
+  const idleTimeoutMs = rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_IDLE_TTL_MS;
+  const expiresAt = now + ttlMs;
+  const idleExpiresAt = now + idleTimeoutMs;
   activeStudioSessions.set(sid, {
     createdAt: now,
     expiresAt,
     idleExpiresAt,
+    idleTimeoutMs,
     sessionVersion,
+    rememberMe,
   });
 
   const payload = Buffer.from(
@@ -473,15 +661,20 @@ function createStudioSession(sessionVersion: number): {
       sid,
       ver: sessionVersion,
       exp: expiresAt,
+      rem: rememberMe,
       nonce: crypto.randomBytes(12).toString('hex'),
     }),
   ).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
   return {
     token: `${payload}.${sig}`,
     expiresAt,
     idleExpiresAt,
-    idleTimeoutMs: STUDIO_SESSION_IDLE_TTL_MS,
+    idleTimeoutMs,
+    rememberMe,
   };
 }
 
@@ -490,13 +683,18 @@ function verifyAndTouchStudioToken(token: string | undefined): {
   sid?: string;
   expiresAt?: number;
   idleExpiresAt?: number;
+  idleTimeoutMs?: number;
+  rememberMe?: boolean;
 } {
   if (!token) return {valid: false};
   const parts = token.split('.');
   if (parts.length !== 2) return {valid: false};
   const [payload, sig] = parts;
   if (!payload || !sig) return {valid: false};
-  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -508,6 +706,7 @@ function verifyAndTouchStudioToken(token: string | undefined): {
       sid?: string;
       ver?: number;
       exp?: number;
+      rem?: boolean;
     };
     const now = Date.now();
     if (
@@ -519,22 +718,50 @@ function verifyAndTouchStudioToken(token: string | undefined): {
     ) {
       return {valid: false};
     }
-    const session = activeStudioSessions.get(decoded.sid);
-    if (!session || session.expiresAt <= now || session.idleExpiresAt <= now) {
-      activeStudioSessions.delete(decoded.sid);
-      return {valid: false};
-    }
     const store = loadStore();
-    if (decoded.ver !== store.studioSessionVersion || session.sessionVersion !== store.studioSessionVersion) {
+    if (decoded.ver !== store.studioSessionVersion) {
       activeStudioSessions.delete(decoded.sid);
       return {valid: false};
     }
-    session.idleExpiresAt = Math.min(session.expiresAt, now + STUDIO_SESSION_IDLE_TTL_MS);
+    if (store.revokedSessionIds?.includes(decoded.sid)) {
+      activeStudioSessions.delete(decoded.sid);
+      return {valid: false};
+    }
+
+    const rememberMe = Boolean(decoded.rem);
+    const idleTimeoutMs = rememberMe
+      ? STUDIO_SESSION_REMEMBERED_TTL_MS
+      : STUDIO_SESSION_IDLE_TTL_MS;
+    let session = activeStudioSessions.get(decoded.sid);
+    if (!session) {
+      // Re-hydrate valid signed token after server restart
+      session = {
+        createdAt: now,
+        expiresAt: decoded.exp,
+        idleExpiresAt: Math.min(decoded.exp, now + idleTimeoutMs),
+        idleTimeoutMs,
+        sessionVersion: decoded.ver,
+        rememberMe,
+      };
+      activeStudioSessions.set(decoded.sid, session);
+    }
+
+    if (
+      session.expiresAt <= now ||
+      session.idleExpiresAt <= now ||
+      session.sessionVersion !== store.studioSessionVersion
+    ) {
+      activeStudioSessions.delete(decoded.sid);
+      return {valid: false};
+    }
+    session.idleExpiresAt = Math.min(session.expiresAt, now + session.idleTimeoutMs);
     return {
       valid: true,
       sid: decoded.sid,
       expiresAt: session.expiresAt,
       idleExpiresAt: session.idleExpiresAt,
+      idleTimeoutMs: session.idleTimeoutMs,
+      rememberMe: session.rememberMe,
     };
   } catch {
     return {valid: false};
@@ -546,7 +773,10 @@ function revokeStudioToken(token: string | undefined) {
   const parts = token.split('.');
   if (parts.length !== 2) return;
   const [payload, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payload).digest('base64url');
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -556,6 +786,12 @@ function revokeStudioToken(token: string | undefined) {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {sid?: string};
     if (decoded.sid) {
       activeStudioSessions.delete(decoded.sid);
+      const store = loadStore();
+      const existing = store.revokedSessionIds || [];
+      if (!existing.includes(decoded.sid)) {
+        store.revokedSessionIds = [decoded.sid, ...existing].slice(0, 200);
+        saveStore(store);
+      }
     }
   } catch {
     // Ignore malformed payload
@@ -567,6 +803,8 @@ interface StudioAuthedRequest extends Request {
     sid: string;
     expiresAt: number;
     idleExpiresAt: number;
+    idleTimeoutMs: number;
+    rememberMe: boolean;
   };
 }
 
@@ -574,7 +812,13 @@ function requireStudioAuth(req: Request, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
   const verified = verifyAndTouchStudioToken(token);
-  if (!verified.valid || !verified.sid || !verified.expiresAt || !verified.idleExpiresAt) {
+  if (
+    !verified.valid ||
+    !verified.sid ||
+    !verified.expiresAt ||
+    !verified.idleExpiresAt ||
+    !verified.idleTimeoutMs
+  ) {
     res.status(401).json({
       error: 'Owner Studio authorization required or session expired.',
       code: 'STUDIO_AUTH_REQUIRED',
@@ -585,6 +829,8 @@ function requireStudioAuth(req: Request, res: Response, next: NextFunction) {
     sid: verified.sid,
     expiresAt: verified.expiresAt,
     idleExpiresAt: verified.idleExpiresAt,
+    idleTimeoutMs: verified.idleTimeoutMs,
+    rememberMe: Boolean(verified.rememberMe),
   };
   next();
 }
@@ -653,6 +899,9 @@ async function startServer() {
       ),
       customerAuthConfigured: false,
       studioEnvOverride: Boolean(process.env.STUDIO_OWNER_PASSCODE?.trim()),
+      studioPasswordConfigured: Boolean(
+        process.env.STUDIO_OWNER_PASSCODE?.trim() || store.studioCredentialHash,
+      ),
     };
     res.json(status);
   });
@@ -796,6 +1045,11 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     if (target.mode === 'external' && target.targetUrl) {
+      recordServerAnalyticsEvent(req, {
+        type: 'download_authorized',
+        gameId: game.id,
+        gameTitle: game.title,
+      });
       const url = new URL(target.targetUrl);
       const signingSecret = process.env.OWNER_STORAGE_SIGNING_SECRET?.trim();
       if (signingSecret) {
@@ -815,6 +1069,11 @@ async function startServer() {
       const filename = path.basename(target.targetUrl);
       const resolved = path.resolve(UPLOADS_DIR, filename);
       if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+        recordServerAnalyticsEvent(req, {
+          type: 'download_authorized',
+          gameId: game.id,
+          gameTitle: game.title,
+        });
         const downloadName = path.basename(game.downloadPackageName || `${game.slug}.zip`);
         res.download(resolved, downloadName);
         return;
@@ -1146,11 +1405,47 @@ async function startServer() {
     res.status(200).json({webhookTestStatus: status});
   });
 
-  // Private Owner Studio Authentication (Strictly separated from customer accounts; public owner registration disabled)
+  // Private Owner Studio Authentication (Strictly separated from customer accounts)
   app.post('/api/studio/claim', (_req, res) => {
     res.status(403).json({
-      error: 'Public owner registration is disabled. Sign in with your owner credentials or configure STUDIO_OWNER_PASSCODE in server secrets.',
+      error: 'Public owner registration is disabled. Use first-time setup or sign in with your owner credentials.',
       code: 'PUBLIC_OWNER_REGISTRATION_DISABLED',
+    });
+  });
+
+  // First-time Owner Studio password initialization (allowed ONLY when no passcode or hash exists yet)
+  app.post('/api/studio/setup', (req, res) => {
+    const envPasscode = process.env.STUDIO_OWNER_PASSCODE?.trim();
+    const store = loadStore();
+    if (envPasscode || store.studioCredentialHash) {
+      res.status(409).json({
+        error: 'An Owner Studio password is already configured. Sign in with your password instead.',
+        code: 'OWNER_PASSWORD_ALREADY_SET',
+      });
+      return;
+    }
+
+    const rawPassword =
+      typeof req.body?.password === 'string'
+        ? req.body.password
+        : typeof req.body?.passcode === 'string'
+          ? req.body.passcode
+          : '';
+    const password = rawPassword.trim();
+    const rememberMe = req.body?.rememberMe !== false;
+
+    if (password.length < 6) {
+      res.status(400).json({error: 'Choose an owner password of at least 6 characters.'});
+      return;
+    }
+
+    store.studioCredentialHash = hashPasscode(password);
+    saveStore(store);
+    clearAuthFailures(req);
+
+    res.status(201).json({
+      setupComplete: true,
+      ...createStudioSession(store.studioSessionVersion, rememberMe),
     });
   });
 
@@ -1167,6 +1462,7 @@ async function startServer() {
         : typeof req.body?.passcode === 'string'
           ? req.body.passcode
           : '';
+    const rememberMe = req.body?.rememberMe !== false;
     if (!password) {
       res.status(400).json({error: 'Owner password is required.'});
       return;
@@ -1176,31 +1472,38 @@ async function startServer() {
     const store = loadStore();
 
     if (envPasscode) {
-      if (!timingSafeEqualString(password, envPasscode)) {
+      const matched =
+        timingSafeEqualString(password, envPasscode) ||
+        timingSafeEqualString(password.trim(), envPasscode);
+      if (!matched) {
         recordAuthFailure(req);
-        res.status(401).json({error: 'Invalid owner credentials.'});
+        res.status(401).json({error: 'Owner password did not match. Check your spelling or STUDIO_OWNER_PASSCODE secret.'});
         return;
       }
       clearAuthFailures(req);
-      res.json(createStudioSession(store.studioSessionVersion));
+      res.json(createStudioSession(store.studioSessionVersion, rememberMe));
       return;
     }
 
     if (!store.studioCredentialHash) {
       res.status(503).json({
-        error: 'Owner login secret is not initialized on this server. Set STUDIO_OWNER_PASSCODE in server Secrets.',
+        code: 'OWNER_PASSWORD_NOT_SET',
+        error: 'No owner password has been set yet. Set your password below to enter Owner Studio.',
       });
       return;
     }
 
-    if (!verifyPasscode(password, store.studioCredentialHash)) {
+    const matched =
+      verifyPasscode(password, store.studioCredentialHash) ||
+      verifyPasscode(password.trim(), store.studioCredentialHash);
+    if (!matched) {
       recordAuthFailure(req);
-      res.status(401).json({error: 'Invalid owner credentials.'});
+      res.status(401).json({error: 'Owner password did not match. Try again or use Recover Password.'});
       return;
     }
 
     clearAuthFailures(req);
-    res.json(createStudioSession(store.studioSessionVersion));
+    res.json(createStudioSession(store.studioSessionVersion, rememberMe));
   });
 
   app.get('/api/studio/session', requireStudioAuth, (req, res) => {
@@ -1209,7 +1512,8 @@ async function startServer() {
       authenticated: true,
       expiresAt: sess.expiresAt,
       idleExpiresAt: sess.idleExpiresAt,
-      idleTimeoutMs: STUDIO_SESSION_IDLE_TTL_MS,
+      idleTimeoutMs: sess.idleTimeoutMs,
+      rememberMe: sess.rememberMe,
     });
   });
 
@@ -1254,12 +1558,12 @@ async function startServer() {
       typeof req.body?.ownerEmail === 'string' ? req.body.ownerEmail.trim().toLowerCase() : '';
     const recoveryKey =
       typeof req.body?.recoveryKey === 'string' ? req.body.recoveryKey.trim() : '';
-    const newPassword =
-      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const rawNewPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
 
-    if (!ownerEmail || !recoveryKey || newPassword.length < 8) {
+    if (!ownerEmail || !recoveryKey || rawNewPassword.length < 6) {
       res.status(400).json({
-        error: 'Owner email, server recovery key, and a new password (minimum 8 characters) are required.',
+        error: 'Owner email, server recovery key, and a new password (minimum 6 characters) are required.',
       });
       return;
     }
@@ -1274,7 +1578,7 @@ async function startServer() {
 
     clearAuthFailures(req);
     const store = loadStore();
-    store.studioCredentialHash = hashPasscode(newPassword);
+    store.studioCredentialHash = hashPasscode(rawNewPassword);
     store.studioSessionVersion += 1;
     activeStudioSessions.clear();
     saveStore(store);
@@ -1295,17 +1599,22 @@ async function startServer() {
     }
     const currentPassword =
       typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const newPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
 
-    if (!currentPassword || newPassword.length < 8) {
+    if (!currentPassword || newPassword.length < 6) {
       res.status(400).json({
-        error: 'Current password and a new password (minimum 8 characters) are required.',
+        error: 'Current password and a new password (minimum 6 characters) are required.',
       });
       return;
     }
 
     const store = loadStore();
-    if (!store.studioCredentialHash || !verifyPasscode(currentPassword, store.studioCredentialHash)) {
+    const currentValid =
+      store.studioCredentialHash &&
+      (verifyPasscode(currentPassword, store.studioCredentialHash) ||
+        verifyPasscode(currentPassword.trim(), store.studioCredentialHash));
+    if (!currentValid) {
       res.status(401).json({error: 'Current owner password is incorrect.'});
       return;
     }
@@ -1315,7 +1624,8 @@ async function startServer() {
     activeStudioSessions.clear();
     saveStore(store);
 
-    const nextSession = createStudioSession(store.studioSessionVersion);
+    const sess = (req as StudioAuthedRequest).studioSession;
+    const nextSession = createStudioSession(store.studioSessionVersion, sess?.rememberMe ?? true);
     res.json({
       changed: true,
       ...nextSession,
@@ -1793,6 +2103,131 @@ async function startServer() {
     res.json({game: updated});
   });
 
+  app.delete('/api/studio/games/:id', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const before = store.games.length;
+    store.games = store.games.filter((g) => g.id !== req.params.id);
+    if (store.games.length === before) {
+      res.status(404).json({error: 'Game not found.'});
+      return;
+    }
+    saveStore(store);
+    res.json({deleted: true, id: req.params.id});
+  });
+
+  // Hydrate Owner Studio games & purchases recovered from Cloud Firestore into local runtime store
+  app.post('/api/studio/sync-from-cloud', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const incomingGames = Array.isArray(req.body?.games) ? req.body.games : [];
+    const incomingPurchases = Array.isArray(req.body?.purchases) ? req.body.purchases : [];
+
+    const existingIds = new Set(store.games.map((g) => g.id));
+    let mergedGamesCount = 0;
+    for (const raw of incomingGames) {
+      if (!raw || typeof raw !== 'object') continue;
+      const g = raw as Partial<StudioGameRecord>;
+      if (typeof g.id !== 'string' || !g.id || typeof g.title !== 'string' || !g.title) continue;
+      if (!existingIds.has(g.id)) {
+        store.games.push({
+          id: g.id,
+          slug: typeof g.slug === 'string' && g.slug ? g.slug : g.id,
+          title: g.title,
+          tagline: typeof g.tagline === 'string' ? g.tagline : '',
+          category:
+            g.category === 'Simulation' ||
+            g.category === 'Survival Adventure' ||
+            g.category === 'Upcoming Release' ||
+            g.category === 'Exclusive Vault'
+              ? g.category
+              : 'Simulation',
+          status:
+            g.status === 'published' || g.status === 'upcoming' || g.status === 'draft'
+              ? g.status
+              : 'draft',
+          featured: Boolean(g.featured),
+          vaultExclusive: Boolean(g.vaultExclusive),
+          editorialBadge: g.editorialBadge || 'none',
+          description: typeof g.description === 'string' ? g.description : '',
+          coverImage: sanitizeSafeUrl(g.coverImage),
+          heroImage: sanitizeSafeUrl(g.heroImage),
+          screenshots: Array.isArray(g.screenshots)
+            ? g.screenshots.map(sanitizeSafeUrl).filter(Boolean)
+            : [],
+          trailerUrl: sanitizeSafeUrl(g.trailerUrl),
+          trailerPoster: sanitizeSafeUrl(g.trailerPoster),
+          pricePlaceholder: typeof g.pricePlaceholder === 'string' ? g.pricePlaceholder : '',
+          availabilityPlaceholder:
+            typeof g.availabilityPlaceholder === 'string' ? g.availabilityPlaceholder : '',
+          versionPlaceholder: typeof g.versionPlaceholder === 'string' ? g.versionPlaceholder : '',
+          releasePlaceholder: typeof g.releasePlaceholder === 'string' ? g.releasePlaceholder : '',
+          supportedDevices: Array.isArray(g.supportedDevices) ? g.supportedDevices : [],
+          payhipProductId: typeof g.payhipProductId === 'string' ? g.payhipProductId : '',
+          payhipCheckoutUrl: sanitizeSafeUrl(g.payhipCheckoutUrl),
+          externalStoragePath: sanitizeExternalStoragePath(g.externalStoragePath),
+          storageProviderLabel:
+            typeof g.storageProviderLabel === 'string' ? g.storageProviderLabel : '',
+          downloadPackageUrl: sanitizeSafeUrl(g.downloadPackageUrl),
+          downloadPackageName:
+            typeof g.downloadPackageName === 'string' ? g.downloadPackageName : '',
+          downloadPlatforms: Array.isArray(g.downloadPlatforms) ? g.downloadPlatforms : [],
+          testedInstallPlatforms: sanitizeTestedInstallPlatforms(g.testedInstallPlatforms),
+          downloadFormatLabel:
+            typeof g.downloadFormatLabel === 'string' ? g.downloadFormatLabel : '',
+          pwaBundle: g.pwaBundle ?? null,
+          hasPayhipConfig: Boolean(g.payhipCheckoutUrl && g.payhipProductId),
+          hasDownloadPackage: Boolean(g.externalStoragePath || g.downloadPackageUrl),
+          updatedAt: typeof g.updatedAt === 'string' ? g.updatedAt : new Date().toISOString(),
+        });
+        existingIds.add(g.id);
+        mergedGamesCount += 1;
+      }
+    }
+
+    const existingPurchaseIds = new Set(store.purchases.map((p) => p.id));
+    let mergedPurchasesCount = 0;
+    for (const raw of incomingPurchases) {
+      if (!raw || typeof raw !== 'object') continue;
+      const p = raw as Partial<PurchaseLedgerRecord>;
+      if (
+        typeof p.id !== 'string' ||
+        !p.id ||
+        typeof p.customerEmail !== 'string' ||
+        typeof p.gameId !== 'string'
+      ) {
+        continue;
+      }
+      if (!existingPurchaseIds.has(p.id)) {
+        store.purchases.push({
+          id: p.id,
+          customerEmail: p.customerEmail,
+          gameId: p.gameId,
+          gameTitle: typeof p.gameTitle === 'string' ? p.gameTitle : p.gameId,
+          payhipProductId: typeof p.payhipProductId === 'string' ? p.payhipProductId : '',
+          payhipTransactionId:
+            typeof p.payhipTransactionId === 'string' ? p.payhipTransactionId : '',
+          status:
+            p.status === 'verified' || p.status === 'refunded'
+              ? p.status
+              : 'pending_verification',
+          source: p.source === 'payhip_webhook' ? 'payhip_webhook' : 'studio_manual',
+          recordedAt: typeof p.recordedAt === 'string' ? p.recordedAt : new Date().toISOString(),
+        });
+        existingPurchaseIds.add(p.id);
+        mergedPurchasesCount += 1;
+      }
+    }
+
+    if (mergedGamesCount > 0 || mergedPurchasesCount > 0) {
+      saveStore(store);
+    }
+    res.json({
+      games: store.games,
+      purchases: store.purchases,
+      mergedGamesCount,
+      mergedPurchasesCount,
+    });
+  });
+
   app.post('/api/studio/upload', requireStudioAuth, (req, res) => {
     const filenameRaw = typeof req.body?.filename === 'string' ? req.body.filename : '';
     const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
@@ -2090,6 +2525,344 @@ async function startServer() {
     store.purchases[idx] = {...store.purchases[idx], status: nextStatus};
     saveStore(store);
     res.json({purchase: store.purchases[idx]});
+  });
+
+  // Live Storefront Analytics (Zero placeholders — every metric reflects recorded real events & server ledger)
+  function detectDeviceLabel(userAgent: string | undefined, explicitDevice?: unknown): string {
+    if (typeof explicitDevice === 'string' && explicitDevice.trim()) {
+      return explicitDevice.trim().slice(0, 32);
+    }
+    const ua = (userAgent || '').toLowerCase();
+    if (ua.includes('xbox')) return 'Xbox';
+    if (ua.includes('iphone')) return 'iPhone';
+    if (ua.includes('ipad')) return 'iPad';
+    if (ua.includes('android')) return 'Android';
+    if (ua.includes('macintosh') || ua.includes('mac os')) return 'Mac';
+    if (ua.includes('windows')) return 'Windows';
+    if (ua.includes('linux')) return 'Linux';
+    return 'Web Browser';
+  }
+
+  function recordServerAnalyticsEvent(
+    req: Request,
+    input: {
+      type: AnalyticsEventType;
+      route?: string;
+      gameId?: string;
+      gameTitle?: string;
+      device?: string;
+    },
+  ) {
+    const store = loadStore();
+    const analytics = store.analytics ?? createEmptyAnalyticsState();
+    const nowIso = new Date().toISOString();
+    const dateKey = nowIso.slice(0, 10);
+
+    // Anonymous daily/overall visitor fingerprint hash (never stores IP or PII)
+    const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+    const visitorHash = crypto
+      .createHmac('sha256', getSessionSigningKey())
+      .update(`${getClientKey(req)}:${ua}`)
+      .digest('hex')
+      .slice(0, 20);
+    if (!analytics.visitorHashes.includes(visitorHash)) {
+      analytics.visitorHashes.push(visitorHash);
+      if (analytics.visitorHashes.length > 5000) {
+        analytics.visitorHashes = analytics.visitorHashes.slice(-5000);
+      }
+    }
+
+    const daily = analytics.daily[dateKey] ?? {
+      pageViews: 0,
+      gameViews: 0,
+      checkoutClicks: 0,
+      trailerPlays: 0,
+      authorizedDownloads: 0,
+    };
+
+    let resolvedGameTitle = input.gameTitle;
+    if (input.gameId && !resolvedGameTitle) {
+      resolvedGameTitle = store.games.find((g) => g.id === input.gameId)?.title;
+    }
+
+    if (input.type === 'page_view') {
+      analytics.totals.pageViews += 1;
+      daily.pageViews += 1;
+      const routeKey = (input.route || 'home').slice(0, 40);
+      analytics.byRoute[routeKey] = (analytics.byRoute[routeKey] || 0) + 1;
+    } else if (input.type === 'game_view') {
+      analytics.totals.gameViews += 1;
+      daily.gameViews += 1;
+    } else if (input.type === 'checkout_click') {
+      analytics.totals.checkoutClicks += 1;
+      daily.checkoutClicks += 1;
+    } else if (input.type === 'trailer_play') {
+      analytics.totals.trailerPlays += 1;
+      daily.trailerPlays += 1;
+    } else if (input.type === 'download_authorized') {
+      analytics.totals.authorizedDownloads += 1;
+      daily.authorizedDownloads += 1;
+    }
+
+    if (input.gameId) {
+      const gm = analytics.byGame[input.gameId] ?? {
+        gameViews: 0,
+        checkoutClicks: 0,
+        trailerPlays: 0,
+        authorizedDownloads: 0,
+        lastActivityAt: null,
+      };
+      if (input.type === 'game_view') gm.gameViews += 1;
+      if (input.type === 'checkout_click') gm.checkoutClicks += 1;
+      if (input.type === 'trailer_play') gm.trailerPlays += 1;
+      if (input.type === 'download_authorized') gm.authorizedDownloads += 1;
+      gm.lastActivityAt = nowIso;
+      analytics.byGame[input.gameId] = gm;
+    }
+
+    analytics.daily[dateKey] = daily;
+    // Keep last 60 days
+    const sortedDates = Object.keys(analytics.daily).sort();
+    if (sortedDates.length > 60) {
+      for (const oldDate of sortedDates.slice(0, sortedDates.length - 60)) {
+        delete analytics.daily[oldDate];
+      }
+    }
+
+    analytics.lastUpdatedAt = nowIso;
+    const deviceLabel = detectDeviceLabel(ua, input.device);
+    analytics.byDevice[deviceLabel] = (analytics.byDevice[deviceLabel] || 0) + 1;
+
+    analytics.recentEvents.unshift({
+      id: `evt_${crypto.randomBytes(6).toString('hex')}`,
+      type: input.type,
+      ...(input.route ? {route: input.route} : {}),
+      ...(input.gameId ? {gameId: input.gameId} : {}),
+      ...(resolvedGameTitle ? {gameTitle: resolvedGameTitle} : {}),
+      device: deviceLabel,
+      timestamp: nowIso,
+    });
+    analytics.recentEvents = analytics.recentEvents.slice(0, 50);
+
+    store.analytics = analytics;
+    saveStore(store);
+  }
+
+  function buildLiveAnalyticsSummary(store: StoreState): LiveAnalyticsSummary {
+    const analytics = store.analytics ?? createEmptyAnalyticsState();
+
+    const verifiedPurchases = store.purchases.filter((p) => p.status === 'verified').length;
+    const pendingPurchases = store.purchases.filter((p) => p.status === 'pending_verification').length;
+    const refundedPurchases = store.purchases.filter((p) => p.status === 'refunded').length;
+
+    const byRoute = Object.entries(analytics.byRoute)
+      .map(([route, views]) => ({route, views}))
+      .sort((a, b) => b.views - a.views);
+
+    const byDevice = Object.entries(analytics.byDevice)
+      .map(([device, events]) => ({device, events}))
+      .sort((a, b) => b.events - a.events);
+
+    const seenGameIds = new Set<string>();
+    const perGame: AnalyticsGameMetrics[] = store.games.map((g) => {
+      seenGameIds.add(g.id);
+      const gm = analytics.byGame[g.id];
+      const gamePurchases = store.purchases.filter((p) => p.gameId === g.id);
+      return {
+        gameId: g.id,
+        gameTitle: g.title,
+        status: g.status,
+        gameViews: gm?.gameViews ?? 0,
+        checkoutClicks: gm?.checkoutClicks ?? 0,
+        trailerPlays: gm?.trailerPlays ?? 0,
+        authorizedDownloads: gm?.authorizedDownloads ?? 0,
+        verifiedPurchases: gamePurchases.filter((p) => p.status === 'verified').length,
+        refundedPurchases: gamePurchases.filter((p) => p.status === 'refunded').length,
+        lastActivityAt: gm?.lastActivityAt ?? null,
+      };
+    });
+
+    for (const [gameId, gm] of Object.entries(analytics.byGame)) {
+      if (!seenGameIds.has(gameId)) {
+        const gamePurchases = store.purchases.filter((p) => p.gameId === gameId);
+        perGame.push({
+          gameId,
+          gameTitle: gameId,
+          status: 'draft',
+          gameViews: gm.gameViews,
+          checkoutClicks: gm.checkoutClicks,
+          trailerPlays: gm.trailerPlays,
+          authorizedDownloads: gm.authorizedDownloads,
+          verifiedPurchases: gamePurchases.filter((p) => p.status === 'verified').length,
+          refundedPurchases: gamePurchases.filter((p) => p.status === 'refunded').length,
+          lastActivityAt: gm.lastActivityAt,
+        });
+      }
+    }
+
+    const daily: AnalyticsDailyBucket[] = Object.entries(analytics.daily)
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 30)
+      .map(([date, bucket]) => ({
+        date,
+        ...bucket,
+      }));
+
+    return {
+      startedAt: analytics.startedAt,
+      lastUpdatedAt: analytics.lastUpdatedAt,
+      totals: {
+        pageViews: analytics.totals.pageViews,
+        uniqueVisitors: analytics.visitorHashes.length,
+        gameViews: analytics.totals.gameViews,
+        checkoutClicks: analytics.totals.checkoutClicks,
+        trailerPlays: analytics.totals.trailerPlays,
+        authorizedDownloads: analytics.totals.authorizedDownloads,
+        verifiedPurchases,
+        pendingPurchases,
+        refundedPurchases,
+        totalGames: store.games.length,
+        publishedGames: store.games.filter((g) => g.status === 'published').length,
+        draftGames: store.games.filter((g) => g.status === 'draft').length,
+      },
+      byRoute,
+      byDevice,
+      perGame,
+      daily,
+      recentEvents: analytics.recentEvents,
+    };
+  }
+
+  const ALLOWED_PUBLIC_ROUTES = new Set([
+    'home',
+    'discover',
+    'trailers',
+    'library',
+    'vault',
+    'about',
+    'account',
+    'game',
+  ]);
+
+  app.post('/api/analytics/event', (req, res) => {
+    const type = req.body?.type;
+    if (
+      type !== 'page_view' &&
+      type !== 'game_view' &&
+      type !== 'checkout_click' &&
+      type !== 'trailer_play'
+    ) {
+      res.status(400).json({error: 'Unsupported analytics event type.'});
+      return;
+    }
+    const route =
+      typeof req.body?.route === 'string' && ALLOWED_PUBLIC_ROUTES.has(req.body.route)
+        ? req.body.route
+        : undefined;
+    const gameId =
+      typeof req.body?.gameId === 'string' && req.body.gameId.trim()
+        ? req.body.gameId.trim().slice(0, 120)
+        : undefined;
+    const device = typeof req.body?.device === 'string' ? req.body.device : undefined;
+
+    if (type === 'page_view' && !route) {
+      res.status(400).json({error: 'Valid public storefront route required for page_view.'});
+      return;
+    }
+    if ((type === 'game_view' || type === 'checkout_click' || type === 'trailer_play') && !gameId) {
+      res.status(400).json({error: 'gameId is required for game interaction events.'});
+      return;
+    }
+
+    recordServerAnalyticsEvent(req, {type, route, gameId, device});
+    res.status(204).end();
+  });
+
+  app.get('/api/studio/analytics', requireStudioAuth, (_req, res) => {
+    const store = loadStore();
+    res.json({analytics: buildLiveAnalyticsSummary(store)});
+  });
+
+  app.post('/api/studio/analytics/reset', requireStudioAuth, (_req, res) => {
+    const store = loadStore();
+    store.analytics = createEmptyAnalyticsState();
+    saveStore(store);
+    res.json({analytics: buildLiveAnalyticsSummary(store)});
+  });
+
+  // Restore analytics snapshot from Cloud Firestore if local container restarted with empty counters
+  app.post('/api/studio/analytics/restore', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const current = store.analytics ?? createEmptyAnalyticsState();
+    const localEmpty =
+      current.totals.pageViews === 0 &&
+      current.totals.gameViews === 0 &&
+      current.totals.checkoutClicks === 0 &&
+      current.totals.trailerPlays === 0 &&
+      current.totals.authorizedDownloads === 0 &&
+      current.recentEvents.length === 0;
+
+    const snapshot = req.body?.analytics as Partial<LiveAnalyticsSummary> | undefined;
+    if (localEmpty && snapshot && typeof snapshot === 'object' && snapshot.totals) {
+      const next = createEmptyAnalyticsState();
+      next.startedAt = typeof snapshot.startedAt === 'string' ? snapshot.startedAt : next.startedAt;
+      next.lastUpdatedAt =
+        typeof snapshot.lastUpdatedAt === 'string' ? snapshot.lastUpdatedAt : null;
+      next.totals = {
+        pageViews: Number(snapshot.totals.pageViews) || 0,
+        gameViews: Number(snapshot.totals.gameViews) || 0,
+        checkoutClicks: Number(snapshot.totals.checkoutClicks) || 0,
+        trailerPlays: Number(snapshot.totals.trailerPlays) || 0,
+        authorizedDownloads: Number(snapshot.totals.authorizedDownloads) || 0,
+      };
+      if (Array.isArray(snapshot.byRoute)) {
+        for (const r of snapshot.byRoute) {
+          if (r && typeof r.route === 'string' && typeof r.views === 'number') {
+            next.byRoute[r.route] = r.views;
+          }
+        }
+      }
+      if (Array.isArray(snapshot.byDevice)) {
+        for (const d of snapshot.byDevice) {
+          if (d && typeof d.device === 'string' && typeof d.events === 'number') {
+            next.byDevice[d.device] = d.events;
+          }
+        }
+      }
+      if (Array.isArray(snapshot.perGame)) {
+        for (const g of snapshot.perGame) {
+          if (g && typeof g.gameId === 'string') {
+            next.byGame[g.gameId] = {
+              gameViews: Number(g.gameViews) || 0,
+              checkoutClicks: Number(g.checkoutClicks) || 0,
+              trailerPlays: Number(g.trailerPlays) || 0,
+              authorizedDownloads: Number(g.authorizedDownloads) || 0,
+              lastActivityAt: typeof g.lastActivityAt === 'string' ? g.lastActivityAt : null,
+            };
+          }
+        }
+      }
+      if (Array.isArray(snapshot.daily)) {
+        for (const b of snapshot.daily) {
+          if (b && typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date)) {
+            next.daily[b.date] = {
+              pageViews: Number(b.pageViews) || 0,
+              gameViews: Number(b.gameViews) || 0,
+              checkoutClicks: Number(b.checkoutClicks) || 0,
+              trailerPlays: Number(b.trailerPlays) || 0,
+              authorizedDownloads: Number(b.authorizedDownloads) || 0,
+            };
+          }
+        }
+      }
+      if (Array.isArray(snapshot.recentEvents)) {
+        next.recentEvents = snapshot.recentEvents.slice(0, 50);
+      }
+      store.analytics = next;
+      saveStore(store);
+    }
+
+    res.json({analytics: buildLiveAnalyticsSummary(store)});
   });
 
   const httpServer = http.createServer(app);

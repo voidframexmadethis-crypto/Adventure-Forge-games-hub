@@ -17,6 +17,8 @@ import {TrailersPage} from './components/TrailersPage.tsx';
 import {VaultPage} from './components/VaultPage.tsx';
 import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator, PWAInstallButton} from './hooks/usePWAInstall.tsx';
+import {reportAnalyticsEvent} from './lib/analytics.ts';
+import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -74,6 +76,46 @@ function parseAppLocation(): {route: AppRoute; gameId: string | null} {
   return {route: 'home', gameId: null};
 }
 
+const OWNER_SESSION_STORAGE_KEY = 'af_owner_studio_session';
+
+function loadSavedStudioSession(): StudioSessionPayload | null {
+  try {
+    const raw = window.localStorage.getItem(OWNER_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StudioSessionPayload>;
+    if (
+      typeof parsed.token !== 'string' ||
+      !parsed.token ||
+      typeof parsed.expiresAt !== 'number' ||
+      parsed.expiresAt <= Date.now()
+    ) {
+      window.localStorage.removeItem(OWNER_SESSION_STORAGE_KEY);
+      return null;
+    }
+    return {
+      token: parsed.token,
+      expiresAt: parsed.expiresAt,
+      idleExpiresAt: parsed.idleExpiresAt ?? parsed.expiresAt,
+      idleTimeoutMs: parsed.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+      rememberMe: parsed.rememberMe !== false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveStudioSession(sess: StudioSessionPayload | null) {
+  try {
+    if (!sess || sess.rememberMe === false) {
+      window.localStorage.removeItem(OWNER_SESSION_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(OWNER_SESSION_STORAGE_KEY, JSON.stringify(sess));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
 export default function App() {
   const initial = parseAppLocation();
   const [route, setRoute] = useState<AppRoute>(initial.route);
@@ -84,21 +126,31 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
 
-  // Kept strictly in React memory (never persisted in localStorage or sessionStorage)
-  const [studioSession, setStudioSession] = useState<StudioSessionPayload | null>(null);
+  const [studioSession, setStudioSession] = useState<StudioSessionPayload | null>(() =>
+    loadSavedStudioSession(),
+  );
   const [ownerSessionNotice, setOwnerSessionNotice] = useState<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
   const loadStorefront = useCallback(async () => {
     try {
       setError(null);
-      const [catRes, intRes] = await Promise.all([
+      const [catRes, intRes, cloudGames] = await Promise.all([
         fetch('/api/catalog'),
         fetch('/api/integrations/status'),
+        fetchPublicGamesFromCloud(),
       ]);
       if (!catRes.ok) throw new Error('Catalog request failed');
       const catData = (await catRes.json()) as {games?: PublicGameListing[]};
-      setGames(Array.isArray(catData.games) ? catData.games : []);
+      const serverGames = Array.isArray(catData.games) ? catData.games : [];
+      const mergedById = new Map<string, PublicGameListing>();
+      for (const cg of cloudGames) {
+        if (cg.status !== 'draft') mergedById.set(cg.id, cg);
+      }
+      for (const sg of serverGames) {
+        mergedById.set(sg.id, sg);
+      }
+      setGames(Array.from(mergedById.values()));
       if (intRes.ok) {
         setIntegrations((await intRes.json()) as IntegrationReadiness);
       }
@@ -112,6 +164,47 @@ export default function App() {
   useEffect(() => {
     void loadStorefront();
   }, [loadStorefront]);
+
+  // Silently verify any restored studio session against the server on startup
+  useEffect(() => {
+    if (!studioSession?.token) return;
+    let cancelled = false;
+    void fetch('/api/studio/session', {
+      headers: {Authorization: `Bearer ${studioSession.token}`},
+    })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res.status === 401) {
+          saveStudioSession(null);
+          setStudioSession(null);
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as {
+            expiresAt?: number;
+            idleExpiresAt?: number;
+            idleTimeoutMs?: number;
+            rememberMe?: boolean;
+          };
+          if (typeof data.expiresAt === 'number') {
+            const refreshed: StudioSessionPayload = {
+              token: studioSession.token,
+              expiresAt: data.expiresAt,
+              idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
+              idleTimeoutMs: data.idleTimeoutMs ?? studioSession.idleTimeoutMs,
+              rememberMe: data.rememberMe ?? studioSession.rememberMe,
+            };
+            saveStudioSession(refreshed);
+            setStudioSession(refreshed);
+          }
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // Verify only on initial mount or when token changes
+  }, [studioSession?.token]);
 
   const navigate = useCallback((nextRoute: AppRoute, gameId?: string) => {
     if (nextRoute === 'game' && gameId) {
@@ -143,6 +236,7 @@ export default function App() {
   const handleStudioLogout = useCallback(
     (reason?: string) => {
       const currentToken = studioSession?.token;
+      saveStudioSession(null);
       setStudioSession(null);
       setOwnerSessionNotice(reason || 'You have signed out of Owner Studio.');
       if (currentToken) {
@@ -172,7 +266,7 @@ export default function App() {
     };
   }, []);
 
-  // Automatic Owner Session Expiration (30 min idle timeout & 2 hr absolute max lifetime)
+  // Automatic Owner Session Expiration (respects Keep Me Signed In 30-day sessions vs 30m idle standard sessions)
   useEffect(() => {
     if (!studioSession) return;
     lastActivityRef.current = Date.now();
@@ -192,11 +286,14 @@ export default function App() {
       const now = Date.now();
       if (now >= studioSession.expiresAt) {
         handleStudioLogout(
-          'Your Owner Studio session reached its 2-hour maximum limit and expired automatically.',
+          'Your Owner Studio session expired. Sign in again to continue.',
         );
         return;
       }
-      if (now - lastActivityRef.current >= studioSession.idleTimeoutMs) {
+      if (
+        studioSession.rememberMe === false &&
+        now - lastActivityRef.current >= studioSession.idleTimeoutMs
+      ) {
         handleStudioLogout(
           'Your Owner Studio session expired automatically due to 30 minutes of inactivity.',
         );
@@ -248,6 +345,26 @@ export default function App() {
   }, [gamepadNav.gamepadActive]);
 
   const isOwnerRoute = route === 'owner-login' || route === 'studio';
+  const lastTrackedVisitRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (loading || error) return;
+    if (route === 'owner-login' || route === 'studio') return;
+
+    if (route === 'game') {
+      if (!selectedGame) return;
+      const visitKey = `game:${selectedGame.id}`;
+      if (lastTrackedVisitRef.current === visitKey) return;
+      lastTrackedVisitRef.current = visitKey;
+      reportAnalyticsEvent({type: 'game_view', route: 'game', gameId: selectedGame.id});
+      return;
+    }
+
+    const visitKey = `page:${route}`;
+    if (lastTrackedVisitRef.current === visitKey) return;
+    lastTrackedVisitRef.current = visitKey;
+    reportAnalyticsEvent({type: 'page_view', route});
+  }, [loading, error, route, selectedGame]);
   const sessionValid =
     Boolean(studioSession?.token) && Boolean(studioSession && Date.now() < studioSession.expiresAt);
 
@@ -334,6 +451,7 @@ export default function App() {
                   sessionExpiresAt={studioSession.expiresAt}
                   onSessionUpdated={(next) => {
                     lastActivityRef.current = Date.now();
+                    saveStudioSession(next);
                     setStudioSession(next);
                   }}
                   onLogout={handleStudioLogout}
@@ -347,6 +465,7 @@ export default function App() {
                   onLoginSuccess={async (sess) => {
                     lastActivityRef.current = Date.now();
                     setOwnerSessionNotice(null);
+                    saveStudioSession(sess);
                     setStudioSession(sess);
                     await loadStorefront();
                     navigate('studio');
