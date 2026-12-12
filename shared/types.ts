@@ -64,7 +64,14 @@ export function resolveDeliveryType(game: {
   return 'browser';
 }
 
-export type TargetPlatformKey = 'iPhone' | 'iPad' | 'Android' | 'Windows' | 'Mac' | 'Xbox';
+export type TargetPlatformKey =
+  | 'iPhone'
+  | 'iPad'
+  | 'Android'
+  | 'Windows'
+  | 'Mac'
+  | 'Linux'
+  | 'Xbox';
 
 export interface GameDeviceSupport {
   platform: string;

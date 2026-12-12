@@ -8,6 +8,7 @@ import {
   Share,
   Smartphone,
   Tablet,
+  Terminal,
 } from 'lucide-react';
 import type {PublicGameListing, TargetPlatformKey} from '../../shared/types.ts';
 import {useDeviceCompatibility} from '../hooks/useDeviceCompatibility.ts';
@@ -93,15 +94,31 @@ const PLATFORM_SPECS: PlatformInstructionSpec[] = [
       'For tested web/PWA builds in macOS Safari, choose File → Add to Dock; in Chrome/Edge, select Install App.',
   },
   {
+    key: 'Linux',
+    label: 'Linux',
+    browserHint: 'Linux Desktop (Chrome, Chromium, Edge, Firefox)',
+    downloadStep:
+      'Sign in after verified Payhip checkout and click Download Game to fetch the authorized archive from owner-managed storage.',
+    installSteps: [
+      'Open your file manager Downloads folder and extract the downloaded .zip archive, or run unzip on the file in a terminal.',
+      'Follow the included Linux launch instructions (AppImage, .deb, or folder script) for this release.',
+    ],
+    pwaStep:
+      'For tested PWA builds in Chrome, Chromium, or Edge on Linux, use the Install App icon in the address bar.',
+  },
+  {
     key: 'Xbox',
     label: 'Xbox',
-    browserHint: 'Xbox Console (Microsoft Edge)',
+    browserHint: 'Xbox One, One S, One X, Series S, Series X (Microsoft Edge)',
     downloadStep:
-      'Sign in with the same customer account used during Payhip checkout to verify your entitlement across devices.',
+      'Open Adventure Forge in Microsoft Edge on your Xbox console and choose the same release you bought with Payhip.',
     installSteps: [
-      'Verify on your Xbox console that the tested release package or compatible build for this title is supported in your region.',
-      'Connect an Xbox Wireless Controller and follow the release-specific Xbox installation instructions provided by Adventure Forge.',
+      'Confirm this title lists your Xbox model as a tested platform before you buy.',
+      'Connect an Xbox Wireless Controller: use D-pad or Left Stick to move, A to select, B to go back, and LB/RB to change section.',
+      'Start the release from its authorized page, or follow the release-specific Xbox steps from Adventure Forge.',
     ],
+    pwaStep:
+      'Xbox Edge keeps the store as a normal Edge page in Console Mode. Add it to your favorites from the Edge menu for fast launch.',
   },
 ];
 
@@ -116,6 +133,8 @@ function getPlatformIcon(key: TargetPlatformKey) {
       return Monitor;
     case 'Mac':
       return Laptop;
+    case 'Linux':
+      return Terminal;
     case 'Xbox':
       return Gamepad2;
   }
@@ -132,6 +151,7 @@ function detectInitialTab(
   if (lower.includes('android')) return 'Android';
   if (lower.includes('mac')) return 'Mac';
   if (lower.includes('windows')) return 'Windows';
+  if (lower.includes('linux')) return 'Linux';
   if (tested.length > 0) return tested[0];
   return 'iPhone';
 }
@@ -173,7 +193,7 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
           </h3>
         </div>
         <span className="text-xs font-mono text-zinc-400 tabular-nums">
-          Tested on {testedPlatforms.length} of 6 platforms
+          Tested on {testedPlatforms.length} of {PLATFORM_SPECS.length} platforms
         </span>
       </div>
 

@@ -81,6 +81,7 @@ const TESTED_TARGETS: TargetPlatformKey[] = [
   'Android',
   'Windows',
   'Mac',
+  'Linux',
   'Xbox',
 ];
 
@@ -89,6 +90,7 @@ const PACKAGE_PLATFORMS = [
   'Android Browser',
   'Windows',
   'macOS',
+  'Linux',
   'Xbox Edge Browser',
 ];
 

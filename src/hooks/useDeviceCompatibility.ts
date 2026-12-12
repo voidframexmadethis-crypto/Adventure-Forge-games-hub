@@ -46,6 +46,7 @@ function readProfile(): DeviceCompatibilityProfile {
   const isAndroid = /android/i.test(ua);
   const isWindows = /windows/i.test(ua) && !isXbox;
   const isMac = /macintosh|mac os x/i.test(ua) && !isIOS;
+  const isLinux = /linux|x11|cros/i.test(ua) && !isAndroid && !isXbox && !isMac;
 
   let platformLabel = 'Web Browser';
   if (isXbox) platformLabel = 'Xbox Console Browser';
@@ -53,6 +54,7 @@ function readProfile(): DeviceCompatibilityProfile {
   else if (isAndroid) platformLabel = 'Android Mobile / Tablet';
   else if (isMac) platformLabel = 'Mac Desktop';
   else if (isWindows) platformLabel = 'Windows PC';
+  else if (isLinux) platformLabel = 'Linux PC';
 
   let browserFamily = 'Standard Browser';
   if (lowerUa.includes('edg')) browserFamily = 'Microsoft Edge';

@@ -21,6 +21,10 @@ export default defineConfig(() => {
           theme_color: '#07080A',
           background_color: '#07080A',
           display: 'standalone',
+          orientation: 'any',
+          lang: 'en',
+          categories: ['games', 'entertainment', 'shopping'],
+          prefer_related_applications: false,
           start_url: '/',
           scope: '/',
           icons: [

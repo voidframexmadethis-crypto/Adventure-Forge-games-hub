@@ -309,6 +309,7 @@ const TARGET_PLATFORM_KEYS: ReadonlyArray<TargetPlatformKey> = [
   'Android',
   'Windows',
   'Mac',
+  'Linux',
   'Xbox',
 ];
 

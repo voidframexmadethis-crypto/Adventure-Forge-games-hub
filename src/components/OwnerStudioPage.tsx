@@ -142,6 +142,7 @@ const PLATFORM_PACKAGE_OPTIONS = [
   'Android Browser',
   'Windows',
   'macOS',
+  'Linux',
   'Xbox Edge Browser',
 ];
 
@@ -154,6 +155,7 @@ const TESTED_INSTALL_TARGET_OPTIONS: ReadonlyArray<{
   {key: 'Android', label: 'Android'},
   {key: 'Windows', label: 'Windows'},
   {key: 'Mac', label: 'Mac'},
+  {key: 'Linux', label: 'Linux'},
   {key: 'Xbox', label: 'Xbox'},
 ];
 
