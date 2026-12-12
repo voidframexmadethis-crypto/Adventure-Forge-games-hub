@@ -1,5 +1,5 @@
 import {collection, getDocs, limit, query, Timestamp, where} from 'firebase/firestore';
-import type {PublicGameListing} from '../../shared/types.ts';
+import {normalizeGameCategory, type PublicGameListing} from '../../shared/types.ts';
 import {db} from '../firebase.ts';
 
 function timestampToIso(val: unknown): string {
@@ -26,7 +26,7 @@ export async function fetchPublicGamesFromCloud(): Promise<PublicGameListing[]> 
         slug: String(data.slug || d.id),
         title: String(data.title || 'Untitled Game'),
         tagline: String(data.tagline || ''),
-        category: data.category || 'Simulation',
+        category: normalizeGameCategory(data.category),
         status: data.status === 'upcoming' ? 'upcoming' : 'published',
         featured: Boolean(data.featured),
         vaultExclusive: Boolean(data.vaultExclusive),
@@ -53,6 +53,8 @@ export async function fetchPublicGamesFromCloud(): Promise<PublicGameListing[]> 
         downloadFormatLabel: String(data.downloadFormatLabel || ''),
         storageProviderLabel: String(data.storageProviderLabel || ''),
         pwaBundle: data.pwaBundle ?? null,
+        deliveryType: data.deliveryType ?? undefined,
+        installNotes: String(data.installNotes || ''),
         updatedAt: timestampToIso(data.updatedAt),
       } as PublicGameListing;
     });

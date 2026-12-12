@@ -14,6 +14,7 @@ export interface PasskeyMeta {
 export interface StudioSessionPayload {
   token: string;
   role?: 'owner_studio';
+  ownerName?: string;
   expiresAt: number;
   idleExpiresAt: number;
   idleTimeoutMs: number;
@@ -117,6 +118,7 @@ export async function fetchOwnerSession(
   if (!res.ok) return null;
   const data = (await res.json()) as {
     authenticated?: boolean;
+    ownerName?: string;
     expiresAt?: number;
     idleExpiresAt?: number;
     idleTimeoutMs?: number;
@@ -126,6 +128,7 @@ export async function fetchOwnerSession(
   return {
     token: token || 'cookie_session',
     role: 'owner_studio',
+    ownerName: data.ownerName,
     expiresAt: data.expiresAt,
     idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
     idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 30,
@@ -165,6 +168,31 @@ export async function setupOwnerPasscode(
     ...(typeof data.generatedRecoveryCode === 'string'
       ? {generatedRecoveryCode: data.generatedRecoveryCode}
       : {}),
+  };
+}
+
+export async function openOwnerStudioWithName(name: string): Promise<StudioSessionPayload> {
+  const res = await fetch('/api/studio/name-access', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    credentials: 'include',
+    body: JSON.stringify({name}),
+  });
+  if (!res.ok) {
+    throw await parseError(res, 'Could not open Owner Studio.');
+  }
+  const data = (await res.json()) as Partial<StudioSessionPayload>;
+  if (!data.token || typeof data.expiresAt !== 'number') {
+    throw new Error('Server did not return a valid Owner Studio session.');
+  }
+  return {
+    token: data.token,
+    role: 'owner_studio',
+    ownerName: data.ownerName,
+    expiresAt: data.expiresAt,
+    idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
+    idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+    rememberMe: true,
   };
 }
 

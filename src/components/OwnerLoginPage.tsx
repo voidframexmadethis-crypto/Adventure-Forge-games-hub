@@ -18,6 +18,7 @@ import {
   isWebAuthnSupported,
   loginOwnerWithPasscode,
   loginOwnerWithPasskey,
+  openOwnerStudioWithName,
   recoverOwnerPasscode,
   setupOwnerPasscode,
   type StudioSessionPayload,
@@ -48,6 +49,8 @@ export function OwnerLoginPage({
   const [mode, setMode] = useState<'login' | 'setup' | 'recover'>(() =>
     needsInitialSetup ? 'setup' : 'login',
   );
+  const [ownerName, setOwnerName] = useState('');
+  const [showPasscodeForm, setShowPasscodeForm] = useState(false);
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
@@ -64,6 +67,25 @@ export function OwnerLoginPage({
 
   const webAuthnAvailable = isWebAuthnSupported();
   const effectiveMode = needsInitialSetup && mode === 'login' ? 'setup' : mode;
+
+  const handleNameSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccessNotice(null);
+    if (!ownerName.trim()) {
+      setError('Enter your name to open Owner Studio.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const session = await openOwnerStudioWithName(ownerName.trim());
+      await onLoginSuccess(session);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open Owner Studio.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handlePasscodeSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -172,18 +194,22 @@ export function OwnerLoginPage({
           <span>Owner Studio Portal</span>
         </div>
         <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
-          {effectiveMode === 'setup'
-            ? 'Configure Owner Passcode'
-            : effectiveMode === 'recover'
-              ? 'Recover Owner Access'
-              : 'Owner Studio Sign In'}
+          {!showPasscodeForm
+            ? 'Owner Studio'
+            : effectiveMode === 'setup'
+              ? 'Configure Owner Passcode'
+              : effectiveMode === 'recover'
+                ? 'Recover Owner Access'
+                : 'Owner Studio Sign In'}
         </h1>
         <p className="mt-2 text-sm text-zinc-400 leading-relaxed">
-          {effectiveMode === 'setup'
-            ? 'Create your Owner Studio passcode directly here—no server setup or API variables required.'
-            : effectiveMode === 'recover'
-              ? 'Enter your Owner recovery passphrase or backup key to set a new Owner passcode and revoke older sessions.'
-              : 'Sign in with your Owner Passcode or iPhone Face ID / Touch ID Passkey.'}
+          {!showPasscodeForm
+            ? 'Type your name and open your studio. No email and no password.'
+            : effectiveMode === 'setup'
+              ? 'Create your Owner Studio passcode directly here—no server setup or API variables required.'
+              : effectiveMode === 'recover'
+                ? 'Enter your Owner recovery passphrase or backup key to set a new Owner passcode and revoke older sessions.'
+                : 'Sign in with your Owner Passcode or iPhone Face ID / Touch ID Passkey.'}
         </p>
       </div>
 
@@ -216,7 +242,60 @@ export function OwnerLoginPage({
         </div>
       )}
 
-      {effectiveMode !== 'recover' ? (
+      {!showPasscodeForm && (
+        <section className="obsidian-surface rounded-3xl border border-amber-400/30 p-6 space-y-5">
+          <div className="flex items-center gap-2">
+            <Lock className="w-4 h-4 text-amber-300 shrink-0" />
+            <h2 className="font-display text-lg font-bold text-white">Your name</h2>
+          </div>
+
+          <form onSubmit={handleNameSubmit} className="space-y-4">
+            <div>
+              <label htmlFor="owner-name" className="block text-xs font-medium text-zinc-300 mb-1">
+                Owner name
+              </label>
+              <input
+                id="owner-name"
+                type="text"
+                required
+                maxLength={60}
+                autoComplete="name"
+                value={ownerName}
+                onChange={(e) => setOwnerName(e.target.value)}
+                placeholder="Your name"
+                className="w-full min-h-[46px] rounded-xl border border-amber-400/40 bg-[#07080A] px-4 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full min-h-[50px] rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-[#07080A] font-extrabold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-lg"
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span>{busy ? 'Opening...' : 'Enter Owner Studio'}</span>
+            </button>
+          </form>
+
+          <p className="text-[11px] text-zinc-500 leading-relaxed">
+            This opens your studio on this device and keeps you signed in for 30 days.
+            Anyone with this link can enter, so keep it to yourself.
+          </p>
+
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setShowPasscodeForm(true);
+            }}
+            className="text-xs font-medium text-amber-300 hover:text-amber-200 cursor-pointer min-h-[44px]"
+          >
+            Use a passcode instead
+          </button>
+        </section>
+      )}
+
+      {showPasscodeForm && (effectiveMode !== 'recover' ? (
         <section className="obsidian-surface rounded-3xl border border-amber-400/30 p-6 space-y-5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -444,17 +523,31 @@ export function OwnerLoginPage({
             </div>
           </form>
         </section>
+      ))}
+
+      {showPasscodeForm && (
+        <button
+          type="button"
+          onClick={() => {
+            setError(null);
+            setMode('login');
+            setShowPasscodeForm(false);
+          }}
+          className="text-xs font-medium text-zinc-400 hover:text-white cursor-pointer min-h-[44px]"
+        >
+          Back to name entry
+        </button>
       )}
 
       {(onNavigateToAccount || onNavigateToCustomerLibrary) && (
         <div className="text-center text-xs text-zinc-500">
-          Looking for your game purchases?{' '}
+          Bought an app before?{' '}
           <button
             type="button"
             onClick={onNavigateToAccount || onNavigateToCustomerLibrary}
             className="text-amber-300 hover:text-amber-200 underline cursor-pointer"
           >
-            Go to Customer Account
+            Get your purchase
           </button>
         </div>
       )}

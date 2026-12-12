@@ -39,7 +39,15 @@ service cloud.firestore {
     }
 
     function isValidGameCategory(cat) {
-      return cat in ['Simulation', 'Survival Adventure', 'Upcoming Release', 'Exclusive Vault'];
+      return cat in [
+        'Adventure Games', 'Simulation Games', 'Racing Games', 'Survival Games',
+        'Casual Games', 'Productivity Apps', 'Creative Apps', 'Other Applications',
+        'Simulation', 'Survival Adventure', 'Upcoming Release', 'Exclusive Vault'
+      ];
+    }
+
+    function isValidDeliveryType(dt) {
+      return dt in ['pwa', 'browser', 'download'];
     }
 
     function isValidGameStatus(st) {
@@ -63,6 +71,7 @@ service cloud.firestore {
           'supportedDevices', 'payhipCheckoutUrl', 'hasPayhipConfig', 'hasDownloadPackage',
           'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
           'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle',
+          'deliveryType', 'launchUrl', 'installNotes',
           'ownerId', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == gameId && data.id.size() <= 128 &&
@@ -110,6 +119,9 @@ service cloud.firestore {
         (!('downloadFormatLabel' in data) || (data.downloadFormatLabel is string && data.downloadFormatLabel.size() <= 120)) &&
         (!('storageProviderLabel' in data) || (data.storageProviderLabel is string && data.storageProviderLabel.size() <= 120)) &&
         (!('pwaBundle' in data) || data.pwaBundle == null || data.pwaBundle is map) &&
+        (!('deliveryType' in data) || isValidDeliveryType(data.deliveryType)) &&
+        (!('launchUrl' in data) || (data.launchUrl is string && data.launchUrl.size() <= 1024)) &&
+        (!('installNotes' in data) || (data.installNotes is string && data.installNotes.size() <= 2000)) &&
         data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -130,6 +142,7 @@ service cloud.firestore {
           'gcsObjectKey', 'packageSha256',
           'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
           'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle',
+          'deliveryType', 'launchUrl', 'installNotes',
           'ownerId', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == gameId && data.id.size() <= 128 &&

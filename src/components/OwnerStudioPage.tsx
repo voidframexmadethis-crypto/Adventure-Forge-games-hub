@@ -50,13 +50,13 @@ import {
   base64UrlToBuffer,
   bufferToBase64Url,
   revokeAllOwnerSessions,
-  updateOwnerName,
   updateOwnerRecoveryCode,
 } from '../lib/localAuth.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
+import {APP_CATEGORIES, type AppDeliveryType} from '../../shared/types.ts';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
 import {StudioReviewsManager} from './StudioReviewsManager.tsx';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
@@ -108,7 +108,7 @@ const EMPTY_FORM: UploaderFormState = {
   id: '',
   title: '',
   tagline: '',
-  category: 'Simulation',
+  category: 'Other Applications',
   status: 'draft',
   featured: false,
   vaultExclusive: false,
@@ -132,6 +132,9 @@ const EMPTY_FORM: UploaderFormState = {
   downloadPlatforms: [],
   testedInstallPlatforms: [],
   downloadFormatLabel: '',
+  deliveryType: 'browser',
+  launchUrl: '',
+  installNotes: '',
   editorialBadge: 'none',
 };
 
@@ -157,6 +160,7 @@ const TESTED_INSTALL_TARGET_OPTIONS: ReadonlyArray<{
 
 export function OwnerStudioPage({
   studioToken,
+  ownerName,
   sessionExpiresAt,
   initialTab = 'listings',
   onTabChange,
@@ -852,6 +856,18 @@ export function OwnerStudioPage({
         ? game.testedInstallPlatforms
         : [],
       downloadFormatLabel: game.downloadFormatLabel || '',
+      deliveryType:
+        game.deliveryType === 'pwa' ||
+        game.deliveryType === 'browser' ||
+        game.deliveryType === 'download'
+          ? game.deliveryType
+          : game.pwaBundle
+            ? 'pwa'
+            : game.hasDownloadPackage
+              ? 'download'
+              : 'browser',
+      launchUrl: game.launchUrl || '',
+      installNotes: game.installNotes || '',
       editorialBadge: game.editorialBadge || 'none',
     });
     setFormPwaBundle(game.pwaBundle ?? null);
@@ -1107,6 +1123,9 @@ export function OwnerStudioPage({
       downloadPlatforms: form.downloadPlatforms,
       testedInstallPlatforms: form.testedInstallPlatforms,
       downloadFormatLabel: form.downloadFormatLabel,
+      deliveryType: form.deliveryType,
+      launchUrl: form.launchUrl,
+      installNotes: form.installNotes,
       editorialBadge: form.editorialBadge,
     };
 
@@ -1215,7 +1234,7 @@ export function OwnerStudioPage({
         <div>
           <p className="text-xs font-semibold text-amber-300 flex flex-wrap items-center gap-2">
             <Crown className="w-4 h-4 shrink-0" />
-            <span>Authenticated Owner Workspace</span>
+            <span>{ownerName ? `Owner Studio · ${ownerName}` : 'Authenticated Owner Workspace'}</span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-zinc-400 font-mono tabular-nums">
               <Clock className="w-3.5 h-3.5 text-amber-300" />
@@ -1564,7 +1583,7 @@ export function OwnerStudioPage({
       {/* TAB: Library Link & Payhip Delivery URLs */}
       {tab === 'library_urls' && (() => {
         const productionOrigin = window.location.origin;
-        const mainLibraryUrl = `${productionOrigin}/#/library`;
+        const mainLibraryUrl = `${productionOrigin}/#/access`;
         const isMainCopied = copiedGameId === '__main_library__';
 
         const copyText = async (text: string, idKey: string, label: string) => {
@@ -1598,10 +1617,10 @@ export function OwnerStudioPage({
                 </div>
                 <div>
                   <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">
-                    Library Link &amp; Payhip Delivery URLs
+                    Purchase Access Links &amp; Payhip Delivery URLs
                   </h2>
                   <p className="mt-1.5 text-sm sm:text-base text-zinc-300 leading-relaxed">
-                    Use these large, permanent production Library URLs in Payhip&apos;s Beta Content Editor or customer delivery messages. Payhip handles payment processing while Adventure Forge delivers verified game files from your owner-managed storage.
+                    Use these permanent production links in Payhip&apos;s Beta Content Editor or delivery messages. Customers open the link, enter their checkout email and Payhip transaction ID, and get their launch link or download. Payhip handles payment processing.
                   </p>
                 </div>
               </div>
@@ -1679,7 +1698,7 @@ export function OwnerStudioPage({
                 ) : (
                   <div className="space-y-4">
                     {games.map((game) => {
-                      const libraryUrl = `${productionOrigin}/#/library?game=${encodeURIComponent(game.id)}`;
+                      const libraryUrl = `${productionOrigin}/#/access`;
                       const isCopied = copiedGameId === game.id;
 
                       return (
@@ -2117,10 +2136,14 @@ export function OwnerStudioPage({
                 onChange={(e) => setForm({...form, category: e.target.value as GameCategory})}
                 className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
               >
-                <option value="Simulation">Simulation</option>
-                <option value="Survival Adventure">Survival Adventure</option>
-                <option value="Upcoming Release">Upcoming Release</option>
-                <option value="Exclusive Vault">Exclusive Vault</option>
+                {!APP_CATEGORIES.includes(form.category) && (
+                  <option value={form.category}>{form.category} (legacy)</option>
+                )}
+                {APP_CATEGORIES.map((category) => (
+                  <option key={category} value={category}>
+                    {category}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -2135,6 +2158,51 @@ export function OwnerStudioPage({
                 <option value="upcoming">Upcoming Release</option>
                 <option value="draft">Draft (Hidden from Public)</option>
               </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Delivery Type
+              </label>
+              <select
+                value={form.deliveryType}
+                onChange={(e) =>
+                  setForm({...form, deliveryType: e.target.value as AppDeliveryType})
+                }
+                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+              >
+                <option value="pwa">Installable PWA</option>
+                <option value="browser">Browser app</option>
+                <option value="download">Downloadable package</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                App Launch URL
+              </label>
+              <input
+                type="url"
+                value={form.launchUrl}
+                onChange={(e) => setForm({...form, launchUrl: e.target.value})}
+                placeholder="https://yourapp.example.com"
+                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Install / Delivery Notes
+              </label>
+              <textarea
+                rows={2}
+                value={form.installNotes}
+                onChange={(e) => setForm({...form, installNotes: e.target.value})}
+                placeholder="Steps shown to the customer after purchase."
+                className="w-full rounded-xl border border-white/10 bg-[#07080A] p-3 text-xs text-white focus:outline-none focus:border-amber-400"
+              />
             </div>
           </div>
 

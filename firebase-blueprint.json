@@ -11,7 +11,7 @@
         "tagline": { "type": "string", "maxLength": 400 },
         "category": {
           "type": "string",
-          "enum": ["Simulation", "Survival Adventure", "Upcoming Release", "Exclusive Vault"]
+          "enum": ["Adventure Games", "Simulation Games", "Racing Games", "Survival Games", "Casual Games", "Productivity Apps", "Creative Apps", "Other Applications"]
         },
         "status": {
           "type": "string",
@@ -23,6 +23,9 @@
           "type": "string",
           "enum": ["none", "game_of_the_week", "game_of_the_month", "game_of_the_year"]
         },
+        "deliveryType": { "type": "string", "enum": ["pwa", "browser", "download"] },
+        "launchUrl": { "type": "string", "maxLength": 1024 },
+        "installNotes": { "type": "string", "maxLength": 2000 },
         "description": { "type": "string", "maxLength": 8000 },
         "coverImage": { "type": "string", "maxLength": 1024 },
         "heroImage": { "type": "string", "maxLength": 1024 },
@@ -60,7 +63,7 @@
         "tagline": { "type": "string", "maxLength": 400 },
         "category": {
           "type": "string",
-          "enum": ["Simulation", "Survival Adventure", "Upcoming Release", "Exclusive Vault"]
+          "enum": ["Adventure Games", "Simulation Games", "Racing Games", "Survival Games", "Casual Games", "Productivity Apps", "Creative Apps", "Other Applications"]
         },
         "status": {
           "type": "string",
@@ -72,6 +75,9 @@
           "type": "string",
           "enum": ["none", "game_of_the_week", "game_of_the_month", "game_of_the_year"]
         },
+        "deliveryType": { "type": "string", "enum": ["pwa", "browser", "download"] },
+        "launchUrl": { "type": "string", "maxLength": 1024 },
+        "installNotes": { "type": "string", "maxLength": 2000 },
         "description": { "type": "string", "maxLength": 8000 },
         "coverImage": { "type": "string", "maxLength": 1024 },
         "heroImage": { "type": "string", "maxLength": 1024 },

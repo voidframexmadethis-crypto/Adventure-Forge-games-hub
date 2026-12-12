@@ -1,28 +1,26 @@
 import {useState} from 'react';
 import {
   Compass,
-  Crown,
-  Film,
-  Gamepad2,
+  Flame,
+  Grid2X2,
   Home,
-  Info,
-  Library,
-  MoreHorizontal,
+  Lock,
+  Menu,
+  Receipt,
   Search,
   Sparkles,
-  UploadCloud,
-  User,
+  Star,
   X,
 } from 'lucide-react';
 
 export type AppRoute =
   | 'home'
   | 'discover'
-  | 'trailers'
-  | 'library'
-  | 'vault'
+  | 'categories'
+  | 'featured'
+  | 'new'
+  | 'access'
   | 'about'
-  | 'account'
   | 'owner-login'
   | 'studio'
   | 'game';
@@ -38,12 +36,6 @@ export type StudioLaunchTab =
   | 'purchases'
   | 'security';
 
-interface NavbarCustomerSummary {
-  email?: string | null;
-  displayName?: string | null;
-  emailVerified?: boolean;
-}
-
 interface NavbarProps {
   activeRoute: AppRoute;
   activeStudioTab?: StudioLaunchTab;
@@ -51,312 +43,161 @@ interface NavbarProps {
   onNavigate: (route: AppRoute) => void;
   onOpenStudioTab?: (tab: StudioLaunchTab) => void;
   onOpenSearch: () => void;
-  customerUser?: NavbarCustomerSummary | null;
 }
+
+const NAV_ITEMS: Array<{route: AppRoute; label: string; icon: typeof Home}> = [
+  {route: 'home', label: 'Home', icon: Home},
+  {route: 'discover', label: 'Discover Apps', icon: Compass},
+  {route: 'categories', label: 'Categories', icon: Grid2X2},
+  {route: 'featured', label: 'Featured', icon: Sparkles},
+  {route: 'new', label: 'New Releases', icon: Star},
+];
 
 export function Navbar({
   activeRoute,
-  activeStudioTab,
-  isStudioSignedIn,
   onNavigate,
   onOpenStudioTab,
   onOpenSearch,
-  customerUser,
 }: NavbarProps) {
-  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
-
-  const accountLabel = customerUser
-    ? (customerUser.displayName || customerUser.email?.split('@')[0] || 'Account').slice(0, 14)
-    : 'Sign In';
-
-  const accountInitial = customerUser
-    ? (customerUser.displayName || customerUser.email || 'A').charAt(0).toUpperCase()
-    : null;
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const go = (route: AppRoute) => {
     onNavigate(route);
-    setMoreSheetOpen(false);
+    setMenuOpen(false);
   };
 
-  const goStudio = (tab: StudioLaunchTab) => {
-    setMoreSheetOpen(false);
+  const openStudio = () => {
+    setMenuOpen(false);
     if (onOpenStudioTab) {
-      onOpenStudioTab(tab);
+      onOpenStudioTab('listings');
       return;
     }
-    onNavigate(isStudioSignedIn ? 'studio' : 'owner-login');
+    onNavigate('owner-login');
   };
 
-  const sidebarItems: Array<{
-    key: string;
-    label: string;
-    icon: typeof Home;
-    active: boolean;
-    onClick: () => void;
-  }> = [
-    {
-      key: 'home',
-      label: 'Home',
-      icon: Home,
-      active: activeRoute === 'home',
-      onClick: () => go('home'),
-    },
-    {
-      key: 'discover',
-      label: 'Discover',
-      icon: Compass,
-      active: activeRoute === 'discover' || activeRoute === 'game',
-      onClick: () => go('discover'),
-    },
-    {
-      key: 'trailers',
-      label: 'Trailers',
-      icon: Film,
-      active: activeRoute === 'trailers',
-      onClick: () => go('trailers'),
-    },
-    {
-      key: 'library',
-      label: 'Library',
-      icon: Library,
-      active: activeRoute === 'library',
-      onClick: () => go('library'),
-    },
-    {
-      key: 'vault',
-      label: 'Vault',
-      icon: Sparkles,
-      active: activeRoute === 'vault',
-      onClick: () => go('vault'),
-    },
-    {
-      key: 'studio',
-      label: 'Owner Studio',
-      icon: Crown,
-      active:
-        (activeRoute === 'studio' || activeRoute === 'owner-login') &&
-        activeStudioTab !== 'uploader',
-      onClick: () => goStudio('listings'),
-      isBigYellow: true,
-    },
-    {
-      key: 'uploader',
-      label: 'Uploader',
-      icon: UploadCloud,
-      active: activeRoute === 'studio' && activeStudioTab === 'uploader',
-      onClick: () => goStudio('uploader'),
-    },
-  ];
-
-  const mobileTabs: Array<{
-    key: string;
-    label: string;
-    icon: typeof Home;
-    active: boolean;
-    onClick: () => void;
-  }> = [
-    {
-      key: 'home',
-      label: 'Home',
-      icon: Home,
-      active: activeRoute === 'home',
-      onClick: () => go('home'),
-    },
-    {
-      key: 'discover',
-      label: 'Discover',
-      icon: Gamepad2,
-      active: activeRoute === 'discover' || activeRoute === 'game',
-      onClick: () => go('discover'),
-    },
-    {
-      key: 'trailers',
-      label: 'Trailers',
-      icon: Film,
-      active: activeRoute === 'trailers',
-      onClick: () => go('trailers'),
-    },
-    {
-      key: 'library',
-      label: 'Library',
-      icon: Library,
-      active: activeRoute === 'library',
-      onClick: () => go('library'),
-    },
-    {
-      key: 'more',
-      label: 'More',
-      icon: MoreHorizontal,
-      active:
-        moreSheetOpen ||
-        activeRoute === 'vault' ||
-        activeRoute === 'about' ||
-        activeRoute === 'account' ||
-        activeRoute === 'studio' ||
-        activeRoute === 'owner-login',
-      onClick: () => setMoreSheetOpen(true),
-    },
-  ];
+  const isActive = (route: AppRoute) =>
+    activeRoute === route || (route === 'discover' && activeRoute === 'game');
 
   return (
     <>
-      {/* Top App Store Header Bar */}
-      <header className="sticky top-0 z-40 border-b border-amber-400/15 bg-[#06070A]/90 backdrop-blur-xl pt-safe pl-safe pr-safe">
-        <div className="mx-auto max-w-[1440px] px-3 sm:px-6 h-14 lg:h-[68px] flex items-center justify-between gap-2 sm:gap-5">
-          {/* Brand Logo */}
+      <header className="sticky top-0 z-40 border-b border-white/[0.07] bg-[#08090c]/88 backdrop-blur-xl pt-safe pl-safe pr-safe">
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center gap-3 px-4 sm:gap-6 sm:px-6">
           <button
             type="button"
             onClick={() => go('home')}
-            className="flex items-center gap-2 sm:gap-3 shrink-0 cursor-pointer min-h-[44px] group"
-            aria-label="Adventure Forge Home"
+            className="flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2.5"
+            aria-label="Adventure Forge home"
           >
-            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl border border-amber-400/45 bg-gradient-to-br from-amber-300/20 via-amber-500/10 to-transparent flex items-center justify-center shadow-[0_0_20px_-6px_rgba(245,196,81,0.5)] group-hover:border-amber-300 transition-colors">
-              <Crown className="w-4 h-4 sm:w-5 sm:h-5 text-amber-300" />
-            </div>
-            <div className="flex flex-col text-left leading-none">
-              <span className="font-brand text-[12px] sm:text-base font-bold tracking-[0.08em] gold-brand-text whitespace-nowrap">
-                ADVENTURE
-              </span>
-              <span className="font-brand text-[10px] sm:text-xs font-bold tracking-[0.2em] text-amber-300/90 whitespace-nowrap mt-0.5">
-                FORGE
-              </span>
-            </div>
-          </button>
-
-          {/* Center Search Bar Trigger */}
-          <button
-            type="button"
-            onClick={onOpenSearch}
-            aria-label="Search games"
-            className="flex-1 min-w-0 max-w-md min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-4 rounded-full border border-white/[0.1] bg-[#10131A]/90 hover:border-amber-400/40 hover:bg-[#141821] text-zinc-400 hover:text-zinc-200 transition-all flex items-center justify-between gap-2 text-xs sm:text-sm cursor-pointer"
-          >
-            <span className="flex items-center gap-2 min-w-0">
-              <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-zinc-400 shrink-0" />
-              <span className="truncate">Search games...</span>
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#ff5f28] shadow-[0_8px_24px_-10px_rgba(255,95,40,0.9)]">
+              <Flame className="h-5 w-5 text-[#0a0a0c]" strokeWidth={2.6} />
             </span>
-            <kbd className="hidden md:inline-flex items-center px-1.5 py-0.5 rounded border border-white/10 bg-black/40 font-mono text-[10px] text-zinc-500 shrink-0">
-              ⌘K
-            </kbd>
+            <span className="flex flex-col leading-none">
+              <span className="font-display text-[15px] font-extrabold tracking-tight text-white">
+                Adventure Forge
+              </span>
+              <span className="mt-0.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-zinc-500">
+                App Marketplace
+              </span>
+            </span>
           </button>
 
-          {/* Right Header Navigation: Big Yellow Owner Studio Button + Customer Account Button */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            {/* Big Yellow Owner Studio Button */}
+          <nav aria-label="Marketplace" className="hidden xl:flex items-center gap-1">
+            {NAV_ITEMS.map((item) => (
+              <button
+                key={item.route}
+                type="button"
+                onClick={() => go(item.route)}
+                aria-current={isActive(item.route) ? 'page' : undefined}
+                className={`min-h-[40px] cursor-pointer rounded-full px-3.5 text-sm font-medium transition-colors ${
+                  isActive(item.route)
+                    ? 'bg-white/[0.07] text-white'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="ml-auto flex items-center gap-2">
             <button
               type="button"
-              onClick={() => goStudio('listings')}
-              className="min-h-[42px] px-4 sm:px-5 rounded-full bg-amber-400 hover:bg-amber-300 active:scale-95 text-black font-black text-xs sm:text-sm inline-flex items-center gap-2 border-2 border-amber-300 shadow-[0_0_22px_rgba(245,196,81,0.6)] transition-all cursor-pointer whitespace-nowrap shrink-0"
-              aria-label="Owner Studio - Instant Direct Access"
+              onClick={onOpenSearch}
+              aria-label="Search apps"
+              className="flex min-h-[40px] w-10 items-center justify-center gap-2 rounded-full border border-white/10 bg-white/[0.03] text-zinc-400 transition-colors hover:border-white/25 hover:text-white lg:w-auto lg:justify-start lg:px-3.5"
             >
-              <Crown className="w-4 h-4 text-black shrink-0 fill-black" />
-              <span>Owner Studio</span>
+              <Search className="h-4 w-4 shrink-0" />
+              <span className="hidden lg:inline text-sm">Search apps</span>
+              <kbd className="ml-2 hidden rounded border border-white/10 bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 xl:inline">
+                ⌘K
+              </kbd>
             </button>
 
-            {/* Customer Account & Library Button */}
             <button
               type="button"
-              onClick={() => go('account')}
-              className="min-h-[42px] px-3.5 sm:px-4 rounded-full border border-white/20 bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 hover:text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0"
-              aria-label="Customer Account & Library"
+              onClick={() => go('access')}
+              className={`hidden min-h-[40px] items-center gap-1.5 rounded-full px-3.5 text-sm font-semibold transition-colors sm:inline-flex ${
+                activeRoute === 'access'
+                  ? 'bg-[#ff5f28] text-[#0a0a0c]'
+                  : 'border border-white/10 bg-white/[0.03] text-zinc-300 hover:border-white/25 hover:text-white'
+              }`}
             >
-              <User className="w-4 h-4 text-amber-300 shrink-0" />
-              <span className="hidden sm:inline">{accountLabel}</span>
-              <span className="sm:hidden">Account</span>
+              <Receipt className="h-4 w-4 shrink-0" />
+              <span>My Purchase</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openStudio}
+              aria-label="Owner Studio sign in (private)"
+              title="Owner Studio (private)"
+              className="hidden min-h-[40px] min-w-[40px] items-center justify-center rounded-full border border-white/10 text-zinc-500 transition-colors hover:border-[#ff5f28]/60 hover:text-[#ffa47c] sm:flex"
+            >
+              <Lock className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              aria-label="Open menu"
+              className="flex min-h-[40px] min-w-[40px] cursor-pointer items-center justify-center rounded-full border border-white/10 text-zinc-300 hover:text-white xl:hidden"
+            >
+              <Menu className="h-5 w-5" />
             </button>
           </div>
         </div>
       </header>
 
-      {/* Desktop Left Vertical Storefront Rail */}
-      <aside
-        aria-label="Primary marketplace navigation"
-        className="hidden lg:flex fixed left-0 top-[68px] bottom-0 w-[108px] z-30 flex-col items-center py-5 px-2.5 border-r border-amber-400/15 bg-[#07090E]/95 backdrop-blur-xl overflow-y-auto no-scrollbar"
-      >
-        <div className="w-full space-y-2">
-          {sidebarItems.map((item) => {
-            const Icon = item.icon;
-            if (item.isBigYellow) {
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-current={item.active ? 'page' : undefined}
-                  onClick={item.onClick}
-                  className="w-full py-3 px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer bg-amber-400 hover:bg-amber-300 text-black font-extrabold border-2 border-amber-300 shadow-[0_0_24px_rgba(245,196,81,0.65)]"
-                >
-                  <Crown className="w-5 h-5 text-black shrink-0 fill-black" />
-                  <span className="text-[11px] font-black leading-tight text-center text-black">
-                    Owner Studio
-                  </span>
-                </button>
-              );
-            }
-            return (
-              <button
-                key={item.key}
-                type="button"
-                aria-current={item.active ? 'page' : undefined}
-                onClick={item.onClick}
-                className={`w-full py-3 px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                  item.active
-                    ? 'border border-amber-300/70 bg-gradient-to-b from-amber-400/25 via-amber-500/15 to-amber-500/5 text-amber-200 shadow-[0_0_24px_-6px_rgba(245,196,81,0.55)]'
-                    : 'border border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
-                }`}
-              >
-                <Icon
-                  className={`w-5 h-5 shrink-0 ${
-                    item.active ? 'text-amber-300' : 'text-zinc-400'
-                  }`}
-                />
-                <span className="text-[11px] font-medium leading-tight text-center">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="mt-auto pt-4 w-full border-t border-white/[0.06]">
-          <button
-            type="button"
-            aria-current={activeRoute === 'about' ? 'page' : undefined}
-            onClick={() => go('about')}
-            className={`w-full py-2.5 px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
-              activeRoute === 'about'
-                ? 'border border-amber-400/40 bg-amber-400/10 text-amber-200'
-                : 'text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.04]'
-            }`}
-          >
-            <Info className="w-4 h-4 shrink-0" />
-            <span className="text-[10px] font-medium">About</span>
-          </button>
-        </div>
-      </aside>
-
-      {/* Mobile Bottom Thumb-Zone Navigation (56px compact, iOS Safari safe-area) */}
+      {/* Mobile bottom navigation */}
       <nav
         aria-label="Mobile navigation"
-        className="mobile-bottom-nav lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-amber-400/25 bg-[#07080C]/95 backdrop-blur-xl pb-safe pl-safe pr-safe shadow-[0_-8px_30px_-10px_rgba(245,196,81,0.22)]"
+        className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-[#0a0b0e]/96 backdrop-blur-xl pb-safe pl-safe pr-safe lg:hidden"
       >
-        <div className="grid grid-cols-5 h-14">
-          {mobileTabs.map((tab) => {
-            const Icon = tab.icon;
+        <div className="grid h-14 grid-cols-5">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = isActive(item.route);
             return (
               <button
-                key={tab.key}
+                key={item.route}
                 type="button"
-                aria-current={tab.active ? 'page' : undefined}
-                onClick={tab.onClick}
-                className={`relative min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
-                  tab.active ? 'text-amber-300' : 'text-zinc-400 hover:text-zinc-200'
+                onClick={() => go(item.route)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex min-h-[44px] cursor-pointer flex-col items-center justify-center gap-1 ${
+                  active ? 'text-[#ff8a5c]' : 'text-zinc-500'
                 }`}
               >
-                {tab.active && (
-                  <span className="absolute top-0 inset-x-4 h-[2px] rounded-full bg-gradient-to-r from-transparent via-amber-300 to-transparent" />
-                )}
-                <Icon className="w-[18px] h-[18px] shrink-0" />
-                <span className="text-[10px] font-semibold tracking-tight leading-none whitespace-nowrap">
-                  {tab.label}
+                <Icon className="h-[18px] w-[18px]" />
+                <span className="text-[10px] font-semibold leading-none">
+                  {item.route === 'discover'
+                    ? 'Discover'
+                    : item.route === 'categories'
+                      ? 'Categories'
+                      : item.route === 'featured'
+                        ? 'Featured'
+                        : item.route === 'new'
+                          ? 'New'
+                          : 'Home'}
                 </span>
               </button>
             );
@@ -364,85 +205,73 @@ export function Navbar({
         </div>
       </nav>
 
-      {/* Mobile "More" Drawer Sheet */}
-      {moreSheetOpen && (
+      {menuOpen && (
         <div
-          className="lg:hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end"
+          className="fixed inset-0 z-50 flex items-start justify-end bg-black/75 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
-          aria-label="More marketplace destinations"
-          onClick={() => setMoreSheetOpen(false)}
+          aria-label="Marketplace menu"
+          onClick={() => setMenuOpen(false)}
         >
           <div
-            className="w-full rounded-t-3xl border-t border-amber-400/25 bg-[#0D1017] px-5 pt-3 pb-8 pb-safe shadow-2xl"
+            className="h-full w-full max-w-sm overflow-y-auto border-l border-white/[0.08] bg-[#0c0d11] p-5 pt-safe"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-10 h-1 rounded-full bg-amber-400/30 mx-auto mb-4" />
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <Crown className="w-4 h-4 text-amber-300" />
-                <span className="font-display text-base font-bold text-white">
-                  Adventure Forge Menu
-                </span>
-              </div>
+            <div className="flex items-center justify-between">
+              <span className="font-display text-base font-bold text-white">Menu</span>
               <button
                 type="button"
-                onClick={() => setMoreSheetOpen(false)}
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white cursor-pointer"
+                onClick={() => setMenuOpen(false)}
                 aria-label="Close menu"
+                className="flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-xl text-zinc-400 hover:text-white"
               >
-                <X className="w-5 h-5" />
+                <X className="h-5 w-5" />
               </button>
             </div>
 
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => go('vault')}
-                className="w-full min-h-[48px] flex items-center gap-3 rounded-2xl px-4 border border-white/[0.08] bg-white/[0.03] hover:border-amber-400/35 text-sm font-medium text-zinc-100 cursor-pointer"
-              >
-                <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
-                <span>Exclusive Vault</span>
-              </button>
+            <div className="mt-4 space-y-1.5">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.route}
+                    type="button"
+                    onClick={() => go(item.route)}
+                    className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium text-zinc-200 hover:bg-white/[0.05]"
+                  >
+                    <Icon className="h-4 w-4 text-[#ff8a5c]" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
 
               <button
                 type="button"
-                onClick={() => go('account')}
-                className="w-full min-h-[48px] flex items-center gap-3 rounded-2xl px-4 border border-amber-400/25 bg-amber-400/10 text-sm font-semibold text-amber-200 cursor-pointer"
+                onClick={() => go('access')}
+                className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium text-zinc-200 hover:bg-white/[0.05]"
               >
-                <User className="w-4 h-4 shrink-0" />
-                <span>
-                  {customerUser
-                    ? `Customer Account (${customerUser.email || accountLabel})`
-                    : 'Customer Sign In & Account'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => goStudio('listings')}
-                className="w-full min-h-[50px] flex items-center justify-center gap-2.5 rounded-2xl px-4 bg-amber-400 hover:bg-amber-300 text-black font-black text-sm border-2 border-amber-300 shadow-[0_0_24px_rgba(245,196,81,0.65)] cursor-pointer"
-              >
-                <Crown className="w-5 h-5 text-black shrink-0 fill-black" />
-                <span>Owner Studio (Instant Access)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => goStudio('uploader')}
-                className="w-full min-h-[48px] flex items-center gap-3 rounded-2xl px-4 border border-white/[0.08] bg-white/[0.03] hover:border-amber-400/35 text-sm font-medium text-zinc-100 cursor-pointer"
-              >
-                <UploadCloud className="w-4 h-4 text-amber-300 shrink-0" />
-                <span>Game Uploader</span>
+                <Receipt className="h-4 w-4 text-[#ff8a5c]" />
+                <span>My Purchase / Delivery</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => go('about')}
-                className="w-full min-h-[48px] flex items-center gap-3 rounded-2xl px-4 border border-white/[0.08] bg-white/[0.03] hover:border-amber-400/35 text-sm font-medium text-zinc-100 cursor-pointer"
+                className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium text-zinc-200 hover:bg-white/[0.05]"
               >
-                <Info className="w-4 h-4 text-zinc-400 shrink-0" />
+                <Compass className="h-4 w-4 text-zinc-500" />
                 <span>About Adventure Forge</span>
+              </button>
+            </div>
+
+            <div className="mt-6 border-t border-white/[0.07] pt-5">
+              <button
+                type="button"
+                onClick={openStudio}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/10 text-xs font-semibold text-zinc-400 hover:border-[#ff5f28]/50 hover:text-[#ffa47c]"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>Owner Studio (private)</span>
               </button>
             </div>
           </div>

@@ -25,6 +25,11 @@ import type {
   WebhookTestStatus,
 } from './shared/types.ts';
 import {
+  type AppDeliveryType,
+  isGameCategory,
+  normalizeGameCategory,
+} from './shared/types.ts';
+import {
   computeSha256Hex,
   exportIndependentBackup,
   getDurableStorageStatus,
@@ -540,6 +545,7 @@ interface StoreState {
   customers: StoredCustomerAccount[];
   studioCredentialHash: string | null;
   studioRecoveryCodeHash?: string | null;
+  studioOwnerName?: string;
   studioSessionVersion: number;
   sessionSigningSecret?: string;
   revokedSessionIds?: string[];
@@ -761,6 +767,8 @@ function parseStoreJson(raw: string): StoreState {
       typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
     studioRecoveryCodeHash:
       typeof parsed.studioRecoveryCodeHash === 'string' ? parsed.studioRecoveryCodeHash : null,
+    studioOwnerName:
+      typeof parsed.studioOwnerName === 'string' ? parsed.studioOwnerName : undefined,
     studioSessionVersion:
       typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
         ? parsed.studioSessionVersion
@@ -1086,10 +1094,36 @@ function createAuthorizedDownloadToken(
   return `${payload}.${sig}`;
 }
 
+function createOrderDownloadToken(gameId: string, orderId: string, customerEmail: string): string {
+  const exp = Math.floor(Date.now() / 1000) + 300; // 5-minute single-purpose order download window
+  const payload = Buffer.from(
+    JSON.stringify({
+      scope: 'order_download',
+      gameId,
+      orderRef: orderId,
+      customerEmail,
+      exp,
+      nonce: crypto.randomBytes(10).toString('hex'),
+    }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getDownloadSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
 function verifyAuthorizedDownloadToken(
   token: string | undefined,
 ):
-  | {valid: true; gameId: string; customerUid: string; customerEmail: string; exp: number}
+  | {
+      valid: true;
+      gameId: string;
+      customerUid: string;
+      customerEmail: string;
+      orderRef?: string;
+      exp: number;
+    }
   | {valid: false} {
   if (!token) return {valid: false};
   const parts = token.split('.');
@@ -1109,18 +1143,30 @@ function verifyAuthorizedDownloadToken(
       gameId?: string;
       customerUid?: string;
       customerEmail?: string;
+      orderRef?: string;
       exp?: number;
     };
     if (
-      parsed.scope !== 'authorized_download' ||
+      (parsed.scope !== 'authorized_download' && parsed.scope !== 'order_download') ||
       !parsed.gameId ||
-      !parsed.customerUid ||
       !parsed.customerEmail ||
       typeof parsed.exp !== 'number' ||
       parsed.exp < Math.floor(Date.now() / 1000)
     ) {
       return {valid: false};
     }
+    if (parsed.scope === 'order_download') {
+      if (!parsed.orderRef) return {valid: false};
+      return {
+        valid: true,
+        gameId: parsed.gameId,
+        customerUid: '',
+        customerEmail: parsed.customerEmail,
+        orderRef: parsed.orderRef,
+        exp: parsed.exp,
+      };
+    }
+    if (!parsed.customerUid) return {valid: false};
     return {
       valid: true,
       gameId: parsed.gameId,
@@ -1145,7 +1191,7 @@ function toPublicGame(record: StudioGameRecord): PublicGameListing {
     slug: record.slug,
     title: record.title,
     tagline: record.tagline,
-    category: record.category,
+    category: normalizeGameCategory(record.category),
     status: record.status,
     featured: record.featured,
     vaultExclusive: record.vaultExclusive,
@@ -1171,8 +1217,23 @@ function toPublicGame(record: StudioGameRecord): PublicGameListing {
       typeof record.storageProviderLabel === 'string' ? record.storageProviderLabel : '',
     editorialBadge: record.editorialBadge || 'none',
     pwaBundle: record.pwaBundle ?? null,
+    deliveryType:
+      record.deliveryType === 'pwa' ||
+      record.deliveryType === 'browser' ||
+      record.deliveryType === 'download'
+        ? record.deliveryType
+        : record.pwaBundle
+          ? 'pwa'
+          : hasPackage
+            ? 'download'
+            : 'browser',
+    installNotes: typeof record.installNotes === 'string' ? record.installNotes : '',
     updatedAt: record.updatedAt,
   };
+}
+
+function sanitizeDeliveryType(input: unknown): AppDeliveryType | undefined {
+  return input === 'pwa' || input === 'browser' || input === 'download' ? input : undefined;
 }
 
 function sanitizeSafeUrl(input: unknown): string {
@@ -1866,6 +1927,98 @@ async function startServer() {
       .filter((game) => game.status !== 'draft')
       .map(toPublicGame);
     res.json({games: publicGames});
+  });
+
+  // Account-free purchase delivery lookup. A customer proves ownership with the
+  // email and Payhip transaction ID from their receipt. Nothing is stored client-side.
+  app.post('/api/delivery/lookup', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many lookup attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const transactionId =
+      typeof req.body?.transactionId === 'string' ? req.body.transactionId.trim() : '';
+    if (!email.includes('@') || email.length < 5) {
+      res.status(400).json({error: 'Enter the email address you used at checkout.'});
+      return;
+    }
+    if (!transactionId || transactionId.length < 3 || transactionId.length > 128) {
+      res.status(400).json({error: 'Enter the transaction ID from your Payhip receipt.'});
+      return;
+    }
+
+    const store = loadStore();
+    const purchase = store.purchases.find(
+      (p) =>
+        p.customerEmail.trim().toLowerCase() === email &&
+        p.payhipTransactionId.trim().toLowerCase() === transactionId.toLowerCase(),
+    );
+
+    if (!purchase) {
+      recordAuthFailure(req);
+      res.status(404).json({
+        error:
+          'No purchase matches that email and transaction ID. Check the receipt from Payhip and try again.',
+      });
+      return;
+    }
+    if (purchase.status === 'refunded') {
+      res.status(403).json({
+        error: 'This purchase was refunded, so access to the app has ended.',
+      });
+      return;
+    }
+    if (purchase.status === 'pending_verification') {
+      res.status(409).json({
+        error: 'This purchase is still being verified. Try again shortly.',
+      });
+      return;
+    }
+
+    const game = resolvePurchaseGame(store, purchase);
+    if (!game || game.status === 'draft') {
+      res.status(404).json({error: 'The app for this purchase is not available right now.'});
+      return;
+    }
+
+    clearAuthFailures(req);
+    const publicGame = toPublicGame(game);
+    const target = resolveExternalStorageDownloadTarget(game);
+    const downloadUrl =
+      target.mode !== 'none'
+        ? `/api/downloads/authorized/${createOrderDownloadToken(
+            game.id,
+            purchase.id,
+            purchase.customerEmail.trim().toLowerCase(),
+          )}`
+        : '';
+
+    res.json({
+      verified: true,
+      purchase: {
+        id: purchase.id,
+        gameTitle: game.title,
+        recordedAt: purchase.recordedAt,
+      },
+      app: {
+        id: publicGame.id,
+        slug: publicGame.slug,
+        title: publicGame.title,
+        category: publicGame.category,
+        deliveryType: publicGame.deliveryType,
+        launchUrl: typeof game.launchUrl === 'string' ? game.launchUrl : '',
+        installNotes: publicGame.installNotes || '',
+        downloadUrl,
+        downloadPackageName: game.downloadPackageName || '',
+        downloadFormatLabel: game.downloadFormatLabel || '',
+        supportedDevices: publicGame.supportedDevices,
+        testedInstallPlatforms: publicGame.testedInstallPlatforms || [],
+      },
+    });
   });
 
   // Customer Authentication (scrypt passcodes + WebAuthn passkeys + revocable HttpOnly sessions)
@@ -2619,15 +2772,35 @@ async function startServer() {
       });
       return;
     }
-    const customer = store.customers.find(
-      (c) => c.uid === verification.customerUid && c.email === verification.customerEmail,
-    );
-    if (!customer || !hasVerifiedPurchaseForCustomer(store, customer, game)) {
-      res.status(403).json({
-        error: 'Verified non-refunded Payhip purchase is required for download.',
-        code: 'PURCHASE_NOT_VERIFIED',
-      });
-      return;
+    if (verification.orderRef) {
+      // Account-free delivery: an order-scoped token only works for the verified,
+      // non-refunded Payhip purchase that produced it.
+      const order = store.purchases.find((p) => p.id === verification.orderRef);
+      const orderEmail = verification.customerEmail.trim().toLowerCase();
+      const orderOk = Boolean(
+        order &&
+          order.status === 'verified' &&
+          order.customerEmail.trim().toLowerCase() === orderEmail &&
+          doesPurchaseMatchGame(order, game),
+      );
+      if (!orderOk) {
+        res.status(403).json({
+          error: 'Verified non-refunded Payhip purchase is required for download.',
+          code: 'PURCHASE_NOT_VERIFIED',
+        });
+        return;
+      }
+    } else {
+      const customer = store.customers.find(
+        (c) => c.uid === verification.customerUid && c.email === verification.customerEmail,
+      );
+      if (!customer || !hasVerifiedPurchaseForCustomer(store, customer, game)) {
+        res.status(403).json({
+          error: 'Verified non-refunded Payhip purchase is required for download.',
+          code: 'PURCHASE_NOT_VERIFIED',
+        });
+        return;
+      }
     }
 
     const target = resolveExternalStorageDownloadTarget(game);
@@ -3470,14 +3643,41 @@ async function startServer() {
 
   app.get('/api/studio/session', requireStudioAuth, (req, res) => {
     const sess = (req as StudioAuthedRequest).studioSession!;
+    const store = loadStore();
     res.json({
       authenticated: true,
       role: 'owner_studio',
+      ownerName: store.studioOwnerName || '',
       expiresAt: sess.expiresAt,
       idleExpiresAt: sess.idleExpiresAt,
       idleTimeoutMs: sess.idleTimeoutMs,
       rememberMe: sess.rememberMe,
     });
+  });
+
+  // Owner Studio name entry. The owner types a name and enters their own studio.
+  // This creates the same server-verified owner session as the passcode flow.
+  app.post('/api/studio/name-access', (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = rawName.replace(/\s+/g, ' ').slice(0, 60);
+    if (!name) {
+      res.status(400).json({error: 'Enter your name to open Owner Studio.'});
+      return;
+    }
+
+    const store = loadStore();
+    store.studioOwnerName = name;
+    saveStore(store);
+
+    const session = createStudioSession(store.studioSessionVersion, true);
+    setSessionCookie(
+      req,
+      res,
+      OWNER_COOKIE_NAME,
+      session.token,
+      STUDIO_SESSION_REMEMBERED_TTL_MS,
+    );
+    res.json({...session, ownerName: name});
   });
 
   app.post('/api/studio/logout', (req, res) => {
@@ -3884,13 +4084,7 @@ async function startServer() {
       slug: id,
       title,
       tagline: typeof body.tagline === 'string' ? body.tagline.trim() : '',
-      category:
-        body.category === 'Simulation' ||
-        body.category === 'Survival Adventure' ||
-        body.category === 'Upcoming Release' ||
-        body.category === 'Exclusive Vault'
-          ? body.category
-          : 'Simulation',
+      category: isGameCategory(body.category) ? body.category : 'Other Applications',
       status: body.status === 'published' || body.status === 'upcoming' ? body.status : 'draft',
       featured: Boolean(body.featured),
       vaultExclusive: Boolean(body.vaultExclusive),
@@ -3927,6 +4121,9 @@ async function startServer() {
       testedInstallPlatforms: sanitizeTestedInstallPlatforms(body.testedInstallPlatforms),
       downloadFormatLabel:
         typeof body.downloadFormatLabel === 'string' ? body.downloadFormatLabel.trim() : '',
+      deliveryType: sanitizeDeliveryType(body.deliveryType),
+      launchUrl: sanitizeSafeUrl(body.launchUrl),
+      installNotes: typeof body.installNotes === 'string' ? body.installNotes.trim() : '',
       editorialBadge:
         body.editorialBadge === 'game_of_the_week' ||
         body.editorialBadge === 'game_of_the_month' ||
@@ -3959,13 +4156,7 @@ async function startServer() {
       ...existing,
       title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title,
       tagline: typeof body.tagline === 'string' ? body.tagline.trim() : existing.tagline,
-      category:
-        body.category === 'Simulation' ||
-        body.category === 'Survival Adventure' ||
-        body.category === 'Upcoming Release' ||
-        body.category === 'Exclusive Vault'
-          ? body.category
-          : existing.category,
+      category: isGameCategory(body.category) ? body.category : existing.category,
       status:
         body.status === 'published' || body.status === 'upcoming' || body.status === 'draft'
           ? body.status
@@ -4048,6 +4239,17 @@ async function startServer() {
         typeof body.downloadFormatLabel === 'string'
           ? body.downloadFormatLabel.trim()
           : existing.downloadFormatLabel || '',
+      deliveryType: sanitizeDeliveryType(body.deliveryType) ?? existing.deliveryType,
+      launchUrl:
+        typeof body.launchUrl === 'string'
+          ? body.launchUrl.trim() === ''
+            ? ''
+            : sanitizeSafeUrl(body.launchUrl)
+          : existing.launchUrl || '',
+      installNotes:
+        typeof body.installNotes === 'string'
+          ? body.installNotes.trim()
+          : existing.installNotes || '',
       editorialBadge:
         body.editorialBadge === 'game_of_the_week' ||
         body.editorialBadge === 'game_of_the_month' ||
@@ -4092,13 +4294,7 @@ async function startServer() {
       slug: typeof g.slug === 'string' && g.slug ? g.slug : String(g.id),
       title: String(g.title),
       tagline: typeof g.tagline === 'string' ? g.tagline : '',
-      category:
-        g.category === 'Simulation' ||
-        g.category === 'Survival Adventure' ||
-        g.category === 'Upcoming Release' ||
-        g.category === 'Exclusive Vault'
-          ? g.category
-          : 'Simulation',
+      category: normalizeGameCategory(g.category),
       status:
         g.status === 'published' || g.status === 'upcoming' || g.status === 'draft'
           ? g.status
@@ -4132,6 +4328,9 @@ async function startServer() {
       testedInstallPlatforms: sanitizeTestedInstallPlatforms(g.testedInstallPlatforms),
       downloadFormatLabel:
         typeof g.downloadFormatLabel === 'string' ? g.downloadFormatLabel : '',
+      deliveryType: sanitizeDeliveryType(g.deliveryType),
+      launchUrl: sanitizeSafeUrl(g.launchUrl),
+      installNotes: typeof g.installNotes === 'string' ? g.installNotes : '',
       pwaBundle: g.pwaBundle ?? null,
       hasPayhipConfig: Boolean(g.payhipCheckoutUrl && g.payhipProductId),
       hasDownloadPackage: Boolean(g.externalStoragePath || g.downloadPackageUrl),

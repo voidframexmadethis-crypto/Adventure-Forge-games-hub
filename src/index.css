@@ -2,25 +2,34 @@
 
 @theme {
   --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-brand: "Cinzel", "Outfit", ui-serif, Georgia, serif;
+  --font-brand: "Outfit", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Adventure Forge ember accent: replaces the old gold scale site-wide */
+  --color-amber-100: #ffe6d8;
+  --color-amber-200: #ffc9ae;
+  --color-amber-300: #ffa47c;
+  --color-amber-400: #ff6b35;
+  --color-amber-500: #f04e18;
+  --color-amber-600: #c93c10;
+  --color-amber-700: #9d2f0d;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: #06070A;
-    color: #F5F7FA;
+    background-color: #08090c;
+    color: #f4f5f7;
     color-scheme: dark;
     -webkit-tap-highlight-color: transparent;
   }
 
   body {
-    background-color: #06070A;
+    background-color: #08090c;
     background-image:
-      radial-gradient(ellipse 80% 45% at 50% -10%, rgba(245, 196, 81, 0.08), transparent 65%),
-      radial-gradient(ellipse 60% 40% at 10% 35%, rgba(212, 175, 55, 0.04), transparent 60%);
+      radial-gradient(ellipse 70% 40% at 50% -8%, rgba(255, 107, 53, 0.1), transparent 65%),
+      radial-gradient(ellipse 50% 30% at 100% 0%, rgba(255, 107, 53, 0.05), transparent 60%);
   }
 
   h1, h2, h3, .font-display {
@@ -36,60 +45,129 @@
   }
 
   :is(button, a, input, select, textarea, [tabindex="0"]):focus-visible {
-    outline: 2px solid #F5C451;
+    outline: 2px solid #ff8a5c;
     outline-offset: 2px;
   }
 
   [data-gamepad-mode="true"] :is(button, a, input, select, textarea, [tabindex="0"]):focus {
-    outline: 3px solid #F5C451;
+    outline: 3px solid #ff8a5c;
     outline-offset: 3px;
-    box-shadow: 0 0 0 6px rgba(245, 196, 81, 0.22);
+    box-shadow: 0 0 0 6px rgba(255, 107, 53, 0.22);
   }
 }
 
+/* Legacy class names, re-skinned for the new brand */
 .gold-brand-text {
-  background: linear-gradient(180deg, #FFF3C4 0%, #F5C451 45%, #C69320 100%);
+  background: linear-gradient(180deg, #ffffff 0%, #ffd9c6 55%, #ff8a5c 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
 }
 
 .gold-pill-button {
-  background: linear-gradient(180deg, #FFE082 0%, #E8B43C 55%, #C58C1A 100%);
+  background: linear-gradient(180deg, #ff8a5c 0%, #ff5f28 55%, #e8480f 100%);
+  color: #0a0a0c;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.45),
-    0 8px 24px -6px rgba(232, 180, 60, 0.45);
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 10px 26px -10px rgba(255, 92, 40, 0.7);
 }
 
 .gold-pill-button:hover {
-  filter: brightness(1.06);
+  filter: brightness(1.07);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.55),
-    0 12px 28px -6px rgba(245, 196, 81, 0.55);
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 14px 30px -10px rgba(255, 107, 53, 0.8);
 }
 
 .obsidian-surface {
-  background: linear-gradient(180deg, rgba(18, 21, 29, 0.96) 0%, rgba(11, 13, 18, 0.98) 100%);
+  background: linear-gradient(180deg, rgba(20, 21, 26, 0.95) 0%, rgba(11, 12, 15, 0.98) 100%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 16px 40px -18px rgba(0, 0, 0, 0.85);
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 18px 44px -22px rgba(0, 0, 0, 0.9);
 }
 
 .obsidian-card-depth {
-  background: linear-gradient(180deg, #12151E 0%, #0B0D13 100%);
+  background: linear-gradient(180deg, #14151a 0%, #0b0c10 100%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 14px 30px -14px rgba(0, 0, 0, 0.8);
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 14px 30px -16px rgba(0, 0, 0, 0.85);
   transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 240ms ease, box-shadow 240ms ease;
 }
 
 .obsidian-card-depth:hover {
   transform: translateY(-4px);
-  border-color: rgba(245, 196, 81, 0.42);
+  border-color: rgba(255, 107, 53, 0.45);
   box-shadow:
-    inset 0 1px 0 rgba(255, 240, 194, 0.16),
-    0 20px 38px -14px rgba(245, 196, 81, 0.16),
+    inset 0 1px 0 rgba(255, 220, 205, 0.14),
+    0 22px 40px -18px rgba(255, 107, 53, 0.22),
     0 16px 32px -12px rgba(0, 0, 0, 0.9);
+}
+
+/* New marketplace primitives */
+.af-surface {
+  background: #0e0f13;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.af-panel {
+  background: linear-gradient(180deg, #14151a 0%, #0b0c10 100%);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.af-primary {
+  background: #ff5f28;
+  color: #0a0a0c;
+  transition: background-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.af-primary:hover {
+  background: #ff7a45;
+  box-shadow: 0 10px 26px -12px rgba(255, 107, 53, 0.85);
+}
+
+.af-primary:active {
+  transform: scale(0.985);
+}
+
+.af-outline {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.03);
+  color: #f4f5f7;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.af-outline:hover {
+  border-color: rgba(255, 107, 53, 0.55);
+  background: rgba(255, 107, 53, 0.08);
+}
+
+.af-chip {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #101116;
+  color: #a7abb5;
+  transition: color 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+
+.af-chip:hover {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.af-chip[aria-pressed="true"] {
+  border-color: #ff5f28;
+  background: rgba(255, 95, 40, 0.14);
+  color: #ffd0ba;
+}
+
+.af-hero-scrim {
+  background:
+    linear-gradient(to top, #08090c 4%, rgba(8, 9, 12, 0.72) 40%, rgba(8, 9, 12, 0.1) 100%),
+    linear-gradient(to right, rgba(8, 9, 12, 0.94) 0%, rgba(8, 9, 12, 0.55) 50%, rgba(8, 9, 12, 0.1) 100%);
+}
+
+.af-rail {
+  background: #0a0b0e;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -113,7 +191,6 @@
   padding-right: env(safe-area-inset-right, 0px);
 }
 
-/* Keep landscape smartphone viewports spacious and strictly below 15% sticky height */
 @media (max-height: 480px) and (orientation: landscape) {
   .mobile-bottom-nav {
     display: none;

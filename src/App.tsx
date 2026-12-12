@@ -1,15 +1,9 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {Gamepad2, KeyRound} from 'lucide-react';
-import type {
-  CustomerAccountRecord,
-  CustomerPurchaseMatch,
-  GameCategory,
-  IntegrationReadiness,
-  PublicGameListing,
-} from '../shared/types.ts';
+import {Gamepad2, Lock} from 'lucide-react';
+import type {GameCategory, IntegrationReadiness, PublicGameListing} from '../shared/types.ts';
+import {AccessPage} from './components/AccessPage.tsx';
 import {AboutPage} from './components/AboutPage.tsx';
-import {CustomerAccountPage} from './components/CustomerAccountPage.tsx';
-import {CustomerLibraryPage} from './components/CustomerLibraryPage.tsx';
+import {CategoriesPage} from './components/CategoriesPage.tsx';
 import {DiscoverPage} from './components/DiscoverPage.tsx';
 import {GameDetailPage} from './components/GameDetailPage.tsx';
 import {Navbar} from './components/Navbar.tsx';
@@ -19,26 +13,27 @@ import type {StudioSessionPayload} from './components/OwnerLoginPage.tsx';
 import {OwnerStudioPage} from './components/OwnerStudioPage.tsx';
 import {SearchOverlay} from './components/SearchOverlay.tsx';
 import {StorefrontHome} from './components/StorefrontHome.tsx';
-import {TrailersPage} from './components/TrailersPage.tsx';
-import {VaultPage} from './components/VaultPage.tsx';
 import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
-import {OfflineIndicator, PWAInstallButton} from './hooks/usePWAInstall.tsx';
+import {OfflineIndicator} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
 import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
-import {
-  fetchCustomerPurchasesFromServer,
-  fetchCustomerSession,
-  fetchOwnerSession,
-  logoutOwnerSession,
-  type PasskeyMeta,
-} from './lib/localAuth.ts';
+import {fetchOwnerSession, logoutOwnerSession} from './lib/localAuth.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
   'discover',
-  'trailers',
-  'library',
-  'vault',
+  'categories',
+  'featured',
+  'new',
+];
+
+const PUBLIC_ROUTES: AppRoute[] = [
+  'home',
+  'discover',
+  'categories',
+  'featured',
+  'new',
+  'access',
   'about',
 ];
 
@@ -62,28 +57,12 @@ function parseAppLocation(): {route: AppRoute; gameId: string | null} {
   if (rawHash.startsWith('game/')) {
     return {route: 'game', gameId: decodeURIComponent(rawHash.slice(5))};
   }
-  if (rawHash === 'library' || rawHash.startsWith('library')) {
-    const qIdx = rawHash.indexOf('?');
-    let targetGameId = null;
-    if (qIdx !== -1) {
-      const searchParams = new URLSearchParams(rawHash.slice(qIdx + 1));
-      targetGameId = searchParams.get('game') || searchParams.get('gameId');
-    }
-    return {route: 'library', gameId: targetGameId};
+  // Legacy customer-library links (for example from older Payhip delivery
+  // messages) now land on the account-free purchase page.
+  if (rawHash === 'library' || rawHash.startsWith('library?')) {
+    return {route: 'access', gameId: null};
   }
-
-  const valid: AppRoute[] = [
-    'home',
-    'discover',
-    'trailers',
-    'library',
-    'vault',
-    'about',
-    'account',
-    'owner-login',
-    'studio',
-  ];
-  if (valid.includes(rawHash as AppRoute)) {
+  if (PUBLIC_ROUTES.includes(rawHash as AppRoute)) {
     return {route: rawHash as AppRoute, gameId: null};
   }
   return {route: 'home', gameId: null};
@@ -99,7 +78,6 @@ export default function App() {
   const [games, setGames] = useState<PublicGameListing[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationReadiness | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
 
   // Strictly server-verified Owner Studio state (zero localStorage secrets/tokens)
@@ -108,17 +86,8 @@ export default function App() {
   const [generatedRecoveryCode, setGeneratedRecoveryCode] = useState<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
-  // Strictly server-verified Customer Session & Purchase Entitlements (zero localStorage secrets)
-  const [customerUser, setCustomerUser] = useState<CustomerAccountRecord | null>(null);
-  const [customerToken, setCustomerToken] = useState<string | null>(null);
-  const [customerPasskeys, setCustomerPasskeys] = useState<PasskeyMeta[]>([]);
-  const [customerPurchases, setCustomerPurchases] = useState<CustomerPurchaseMatch[]>([]);
-  const [unlockedGames, setUnlockedGames] = useState<PublicGameListing[]>([]);
-  const [purchasesLoading, setPurchasesLoading] = useState(false);
-
   const loadStorefront = useCallback(async () => {
     try {
-      setError(null);
       const [catRes, intRes, cloudGames] = await Promise.all([
         fetch('/api/catalog').catch(() => null),
         fetch('/api/integrations/status').catch(() => null),
@@ -148,52 +117,9 @@ export default function App() {
     }
   }, []);
 
-  const refreshCustomerEntitlements = useCallback(
-    async (overrideToken?: string) => {
-      const effectiveToken = overrideToken ?? customerToken;
-      setPurchasesLoading(true);
-      try {
-        const [sessionState, purchaseData] = await Promise.all([
-          fetchCustomerSession(effectiveToken),
-          fetchCustomerPurchasesFromServer(effectiveToken),
-        ]);
-        if (!sessionState || !sessionState.authenticated || !sessionState.customer) {
-          setCustomerUser(null);
-          setCustomerToken(null);
-          setCustomerPasskeys([]);
-          setCustomerPurchases([]);
-          setUnlockedGames([]);
-          return;
-        }
-        setCustomerUser(sessionState.customer);
-        setCustomerPasskeys(sessionState.passkeys);
-        if (overrideToken) {
-          setCustomerToken(overrideToken);
-        }
-        if (purchaseData.authenticated) {
-          setCustomerPurchases(purchaseData.purchases || []);
-          setUnlockedGames(purchaseData.unlockedGames || []);
-          if (purchaseData.customer) {
-            setCustomerUser(purchaseData.customer);
-          }
-        } else {
-          setCustomerPurchases([]);
-          setUnlockedGames([]);
-        }
-      } catch {
-        // Keep existing state gracefully on transient network hiccups
-      } finally {
-        setPurchasesLoading(false);
-      }
-    },
-    [customerToken],
-  );
-
-  // Restore server-issued HttpOnly cookie sessions & storefront catalog on startup
   useEffect(() => {
     let cancelled = false;
     void loadStorefront();
-
     void fetchOwnerSession()
       .then((sess) => {
         if (!cancelled && sess) {
@@ -202,9 +128,6 @@ export default function App() {
         }
       })
       .catch(() => undefined);
-
-    void refreshCustomerEntitlements();
-
     return () => {
       cancelled = true;
     };
@@ -267,7 +190,7 @@ export default function App() {
     };
   }, []);
 
-  // Automatic Owner Session Expiration (respects 30-day persistent cookie sessions vs 30m idle standard sessions)
+  // Owner session expiration (respects 30-day trusted sessions vs 30m idle standard sessions)
   useEffect(() => {
     if (!studioSession) return;
     lastActivityRef.current = Date.now();
@@ -275,20 +198,13 @@ export default function App() {
     const markActive = () => {
       lastActivityRef.current = Date.now();
     };
-    const events: Array<keyof WindowEventMap> = [
-      'pointerdown',
-      'keydown',
-      'touchstart',
-      'scroll',
-    ];
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'touchstart', 'scroll'];
     events.forEach((ev) => window.addEventListener(ev, markActive, {passive: true}));
 
     const timer = window.setInterval(() => {
       const now = Date.now();
       if (now >= studioSession.expiresAt) {
-        handleStudioLogout(
-          'Your Owner Studio session expired. Sign in again to continue.',
-        );
+        handleStudioLogout('Your Owner Studio session expired. Sign in again to continue.');
         return;
       }
       if (
@@ -349,8 +265,8 @@ export default function App() {
   const lastTrackedVisitRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (loading || error) return;
-    if (route === 'owner-login' || route === 'studio') return;
+    if (loading) return;
+    if (isOwnerRoute) return;
 
     if (route === 'game') {
       if (!selectedGame) return;
@@ -365,7 +281,7 @@ export default function App() {
     if (lastTrackedVisitRef.current === visitKey) return;
     lastTrackedVisitRef.current = visitKey;
     reportAnalyticsEvent({type: 'page_view', route});
-  }, [loading, error, route, selectedGame]);
+  }, [loading, route, selectedGame, isOwnerRoute]);
 
   const sessionValid =
     Boolean(studioSession?.token) && Boolean(studioSession && Date.now() < studioSession.expiresAt);
@@ -384,7 +300,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#06070A] text-[#F5F7FA]">
+    <div className="flex min-h-screen flex-col bg-[#08090c] text-[#f4f5f7]">
       <Navbar
         activeRoute={route}
         activeStudioTab={studioLaunchTab}
@@ -392,260 +308,197 @@ export default function App() {
         onNavigate={(next) => navigate(next)}
         onOpenStudioTab={handleOpenStudioTab}
         onOpenSearch={() => setSearchOpen(true)}
-        customerUser={
-          customerUser
-            ? {
-                email: customerUser.email,
-                displayName: customerUser.displayName,
-                emailVerified: Boolean(customerUser.emailVerified),
-              }
-            : null
-        }
       />
 
-      <div className="lg:pl-[108px] flex-1 flex flex-col min-w-0">
-        <main className="flex-1 mx-auto w-full max-w-[1340px] px-4 sm:px-6 lg:px-8 pl-safe pr-safe pt-5 sm:pt-8 pb-24 lg:pb-16">
-          {loading ? (
-            <div className="space-y-8" aria-busy="true" aria-label="Loading storefront">
-              <div className="h-80 sm:h-[440px] rounded-3xl bg-[#0D1017] border border-amber-400/15 animate-pulse" />
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {[0, 1, 2].map((i) => (
-                  <div
-                    key={i}
-                    className="h-72 rounded-2xl bg-[#0D1017] border border-white/[0.06] animate-pulse"
-                  />
-                ))}
-              </div>
-            </div>
-          ) : error ? (
-            <div className="obsidian-surface rounded-3xl border border-rose-500/30 p-8 text-center">
-              <p className="text-base font-semibold text-white">{error}</p>
-              <button
-                type="button"
-                onClick={() => void loadStorefront()}
-                className="gold-pill-button mt-4 min-h-[44px] px-6 rounded-full text-sm font-extrabold text-[#07080A] cursor-pointer"
-              >
-                Retry
-              </button>
-            </div>
-          ) : (
-            <>
-              {route === 'home' && (
-                <StorefrontHome
-                  games={games}
-                  onSelectGame={openGame}
-                  onNavigate={(next) => {
-                    if (next === 'discover') {
-                      setDiscoverCategory('All');
-                    }
-                    navigate(next);
-                  }}
-                  onBrowseCategory={(category) => {
-                    setDiscoverCategory(category);
-                    navigate('discover');
-                  }}
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-24 pt-6 sm:px-6 sm:pt-8 lg:pb-16">
+        {loading ? (
+          <div className="space-y-6" aria-busy="true" aria-label="Loading storefront">
+            <div className="h-[320px] animate-pulse rounded-3xl border border-white/[0.06] bg-[#0e0f13]" />
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {[0, 1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className="h-56 animate-pulse rounded-2xl border border-white/[0.06] bg-[#0e0f13]"
                 />
-              )}
-
-              {route === 'discover' && (
-                <DiscoverPage
-                  games={games}
-                  initialCategory={discoverCategory}
-                  onSelectGame={openGame}
-                />
-              )}
-
-              {route === 'trailers' && (
-                <TrailersPage games={games} onSelectGame={openGame} />
-              )}
-
-              {route === 'library' && (
-                <CustomerLibraryPage
-                  unlockedGames={unlockedGames}
-                  customerPurchases={customerPurchases}
-                  customerUser={customerUser}
-                  customerToken={customerToken}
-                  purchasesLoading={purchasesLoading}
-                  initialGameId={selectedGameId}
-                  onRefreshCustomer={refreshCustomerEntitlements}
-                  onSelectGame={openGame}
-                  onOpenAccount={() => navigate('account')}
-                  onBrowseDiscover={() => navigate('discover')}
-                />
-              )}
-
-              {route === 'vault' && (
-                <VaultPage games={games} onSelectGame={openGame} />
-              )}
-
-              {route === 'about' && (
-                <AboutPage onBrowseCatalog={() => navigate('discover')} />
-              )}
-
-              {route === 'account' && (
-                <CustomerAccountPage
-                  integrations={integrations}
-                  customerUser={customerUser}
-                  customerToken={customerToken}
-                  customerPasskeys={customerPasskeys}
-                  customerPurchases={customerPurchases}
-                  unlockedGames={unlockedGames}
-                  purchasesLoading={purchasesLoading}
-                  cloudProfileSynced={true}
-                  onRefreshCustomer={refreshCustomerEntitlements}
-                  onCustomerAuthenticated={async (payload) => {
-                    setCustomerUser(payload.customer);
-                    setCustomerToken(payload.token ?? null);
-                    setCustomerPasskeys(payload.passkeys);
-                    await refreshCustomerEntitlements(payload.token);
-                  }}
-                  onCustomerSignedOut={() => {
-                    setCustomerUser(null);
-                    setCustomerToken(null);
-                    setCustomerPasskeys([]);
-                    setCustomerPurchases([]);
-                    setUnlockedGames([]);
-                  }}
-                  onPasskeysUpdated={(nextPasskeys, updatedCustomer) => {
-                    setCustomerPasskeys(nextPasskeys);
-                    if (updatedCustomer) {
-                      setCustomerUser(updatedCustomer);
-                    }
-                  }}
-                  onOpenLibrary={() => navigate('library')}
-                  onSelectGame={openGame}
-                />
-              )}
-
-              {/* Dedicated Owner-Only Route Gate: direct URL entry never bypasses server login */}
-              {isOwnerRoute &&
-                (sessionValid && studioSession ? (
-                  <OwnerStudioPage
-                    studioToken={studioSession.token}
-                    sessionExpiresAt={studioSession.expiresAt}
-                    initialTab={studioLaunchTab}
-                    onTabChange={setStudioLaunchTab}
-                    onSessionUpdated={(next) => {
-                      lastActivityRef.current = Date.now();
-                      setStudioSession(next);
-                    }}
-                    onLogout={handleStudioLogout}
-                    integrations={integrations}
-                    onRefreshCatalog={loadStorefront}
-                    generatedRecoveryCode={generatedRecoveryCode}
-                    onDismissRecoveryCode={() => setGeneratedRecoveryCode(null)}
-                  />
-                ) : (
-                  <OwnerLoginPage
-                    integrations={integrations}
-                    sessionNotice={ownerSessionNotice}
-                    onLoginSuccess={async (sess) => {
-                      lastActivityRef.current = Date.now();
-                      setOwnerSessionNotice(null);
-                      const {generatedRecoveryCode: nextRecoveryCode, ...cleanSession} = sess;
-                      setGeneratedRecoveryCode(nextRecoveryCode ?? null);
-                      setStudioSession(cleanSession);
-                      if (pendingStudioTab) {
-                        setStudioLaunchTab(pendingStudioTab);
-                        setPendingStudioTab(null);
-                      }
-                      await loadStorefront();
-                      navigate('studio');
-                    }}
-                    onBackToStorefront={() => navigate('home')}
-                    onNavigateToCustomerLibrary={() => navigate('library')}
-                    onNavigateToAccount={() => navigate('account')}
-                  />
-                ))}
-
-              {route === 'game' &&
-                (selectedGame ? (
-                  <GameDetailPage
-                    game={selectedGame}
-                    onBack={() => navigate('discover')}
-                    onNavigateAccount={() => navigate('account')}
-                    customerToken={customerToken}
-                    customerEmail={customerUser?.email}
-                    customerDisplayName={customerUser?.displayName}
-                    customerEmailVerified={Boolean(customerUser?.emailVerified)}
-                  />
-                ) : (
-                  <div className="obsidian-surface rounded-3xl border border-white/[0.08] p-8 text-center">
-                    <h1 className="font-display text-2xl font-bold text-white">Title Not Found</h1>
-                    <p className="mt-2 text-sm text-zinc-400">
-                      This release is currently unavailable in the public catalog.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => navigate('discover')}
-                      className="gold-pill-button mt-5 min-h-[44px] px-6 rounded-full text-sm font-extrabold text-[#07080A] cursor-pointer"
-                    >
-                      Return to Discover Games
-                    </button>
-                  </div>
-                ))}
-            </>
-          )}
-        </main>
-
-        {/* Obsidian & Gold Marketplace Footer */}
-        <footer className="border-t border-amber-400/15 bg-[#06070A] pb-20 lg:pb-8 pl-safe pr-safe">
-          <div className="mx-auto max-w-[1340px] px-4 sm:px-6 lg:px-8 py-7 flex flex-col sm:flex-row sm:items-center justify-between gap-6">
-            <div className="flex flex-wrap items-center gap-4">
-              <div>
-                <p className="font-brand text-sm font-bold tracking-[0.06em] gold-brand-text">
-                  ADVENTURE FORGE
-                </p>
-                <p className="mt-1 text-xs text-zinc-500">
-                  © {new Date().getFullYear()} Adventure Forge. Direct Storefront &amp; Universal Web Hub.
-                </p>
-                {gamepadNav.connectedCount > 0 && (
-                  <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-emerald-400">
-                    <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      Controller Active ({gamepadNav.controllerName || 'Gamepad'}) · D-Pad Navigate · A Select · B Back · LB/RB Switch Tabs
-                    </span>
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => handleOpenStudioTab('listings')}
-                className="min-h-[44px] px-4 py-2 rounded-full border border-amber-400/45 bg-amber-400/10 hover:bg-amber-400/20 text-amber-200 text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer"
-                aria-label="Owner Studio Private Portal"
-              >
-                <KeyRound className="w-4 h-4 text-amber-300 shrink-0" />
-                <span>Owner Studio Access (Private)</span>
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-400">
-              <button
-                type="button"
-                onClick={() => navigate('discover')}
-                className="hover:text-amber-200 transition-colors cursor-pointer min-h-[44px] px-1"
-              >
-                Discover Games
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('library')}
-                className="hover:text-amber-200 transition-colors cursor-pointer min-h-[44px] px-1"
-              >
-                My Library
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('about')}
-                className="hover:text-amber-200 transition-colors cursor-pointer min-h-[44px] px-1"
-              >
-                About Adventure Forge
-              </button>
-              <PWAInstallButton compact />
+              ))}
             </div>
           </div>
-        </footer>
-      </div>
+        ) : (
+          <>
+            {route === 'home' && (
+              <StorefrontHome
+                games={games}
+                onSelectGame={openGame}
+                onNavigate={(next) => {
+                  if (next === 'discover') setDiscoverCategory('All');
+                  navigate(next);
+                }}
+                onBrowseCategory={(category) => {
+                  setDiscoverCategory(category);
+                  navigate('discover');
+                }}
+              />
+            )}
+
+            {route === 'discover' && (
+              <DiscoverPage
+                games={games}
+                initialCategory={discoverCategory}
+                onSelectGame={openGame}
+                onBrowseCategory={setDiscoverCategory}
+              />
+            )}
+
+            {route === 'categories' && (
+              <CategoriesPage
+                games={games}
+                onBrowseCategory={(category) => {
+                  setDiscoverCategory(category);
+                  navigate('discover');
+                }}
+                onSelectGame={openGame}
+              />
+            )}
+
+            {route === 'featured' && (
+              <DiscoverPage games={games} mode="featured" onSelectGame={openGame} />
+            )}
+
+            {route === 'new' && (
+              <DiscoverPage games={games} mode="new" onSelectGame={openGame} />
+            )}
+
+            {route === 'access' && <AccessPage onSelectGame={openGame} />}
+
+            {route === 'about' && (
+              <AboutPage onBrowseCatalog={() => navigate('discover')} />
+            )}
+
+            {/* Dedicated Owner-Only Route Gate: direct URL entry never bypasses server login */}
+            {isOwnerRoute &&
+              (sessionValid && studioSession ? (
+                <OwnerStudioPage
+                  studioToken={studioSession.token}
+                  ownerName={studioSession.ownerName}
+                  sessionExpiresAt={studioSession.expiresAt}
+                  initialTab={studioLaunchTab}
+                  onTabChange={setStudioLaunchTab}
+                  onSessionUpdated={(next) => {
+                    lastActivityRef.current = Date.now();
+                    setStudioSession(next);
+                  }}
+                  onLogout={handleStudioLogout}
+                  integrations={integrations}
+                  onRefreshCatalog={loadStorefront}
+                  generatedRecoveryCode={generatedRecoveryCode}
+                  onDismissRecoveryCode={() => setGeneratedRecoveryCode(null)}
+                />
+              ) : (
+                <OwnerLoginPage
+                  integrations={integrations}
+                  sessionNotice={ownerSessionNotice}
+                  onLoginSuccess={async (sess) => {
+                    lastActivityRef.current = Date.now();
+                    setOwnerSessionNotice(null);
+                    const {generatedRecoveryCode: nextRecoveryCode, ...cleanSession} = sess;
+                    setGeneratedRecoveryCode(nextRecoveryCode ?? null);
+                    setStudioSession(cleanSession);
+                    if (pendingStudioTab) {
+                      setStudioLaunchTab(pendingStudioTab);
+                      setPendingStudioTab(null);
+                    }
+                    await loadStorefront();
+                    navigate('studio');
+                  }}
+                  onBackToStorefront={() => navigate('home')}
+                  onNavigateToCustomerLibrary={() => navigate('access')}
+                  onNavigateToAccount={() => navigate('access')}
+                />
+              ))}
+
+            {route === 'game' &&
+              (selectedGame ? (
+                <GameDetailPage
+                  game={selectedGame}
+                  onBack={() => navigate('discover')}
+                  onOpenAccess={() => navigate('access')}
+                />
+              ) : (
+                <div className="af-panel rounded-3xl p-10 text-center">
+                  <h1 className="font-display text-2xl font-bold text-white">App not found</h1>
+                  <p className="mt-2 text-sm text-zinc-400">
+                    This app is not in the public catalog right now.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => navigate('discover')}
+                    className="af-primary mt-5 inline-flex min-h-[44px] cursor-pointer items-center rounded-full px-6 text-sm font-bold"
+                  >
+                    Back to catalog
+                  </button>
+                </div>
+              ))}
+          </>
+        )}
+      </main>
+
+      <footer className="border-t border-white/[0.07] bg-[#08090c] pb-20 pl-safe pr-safe lg:pb-0">
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-6 px-4 py-8 sm:px-6 lg:flex-row lg:items-start lg:justify-between">
+          <div className="max-w-sm">
+            <p className="font-display text-sm font-extrabold tracking-tight text-white">
+              Adventure Forge
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-500">
+              A marketplace for browser games, installable PWAs and application tools. Buy
+              once, get your access, and leave. No account needed.
+            </p>
+            {gamepadNav.connectedCount > 0 && (
+              <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-emerald-400">
+                <Gamepad2 className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Controller active ({gamepadNav.controllerName || 'Gamepad'}) · D-Pad navigate ·
+                  A select · B back
+                </span>
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-x-8 gap-y-2 text-xs text-zinc-400">
+            {(
+              [
+                ['home', 'Home'],
+                ['discover', 'Discover apps'],
+                ['categories', 'Categories'],
+                ['access', 'My purchase'],
+                ['about', 'About'],
+              ] as Array<[AppRoute, string]>
+            ).map(([target, label]) => (
+              <button
+                key={target}
+                type="button"
+                onClick={() => navigate(target)}
+                className="min-h-[32px] cursor-pointer transition-colors hover:text-white"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-col items-start gap-2">
+            <button
+              type="button"
+              onClick={() => handleOpenStudioTab('listings')}
+              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-white/10 px-3 text-[11px] font-semibold text-zinc-500 transition-colors hover:border-[#ff5f28]/50 hover:text-[#ffa47c]"
+            >
+              <Lock className="h-3 w-3" />
+              Owner Studio (private)
+            </button>
+            <p className="text-[11px] text-zinc-600">
+              © {new Date().getFullYear()} Adventure Forge
+            </p>
+          </div>
+        </div>
+      </footer>
 
       <SearchOverlay
         open={searchOpen}

@@ -14,12 +14,14 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react';
-import type {
-  GameCategory,
-  GameListingStatus,
-  PwaBundleInfo,
-  StudioGameRecord,
-  TargetPlatformKey,
+import {
+  APP_CATEGORIES,
+  type AppDeliveryType,
+  type GameCategory,
+  type GameListingStatus,
+  type PwaBundleInfo,
+  type StudioGameRecord,
+  type TargetPlatformKey,
 } from '../../shared/types.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
@@ -51,6 +53,9 @@ export interface UploaderFormState {
   downloadPlatforms: string[];
   testedInstallPlatforms: TargetPlatformKey[];
   downloadFormatLabel: string;
+  deliveryType: AppDeliveryType;
+  launchUrl: string;
+  installNotes: string;
   editorialBadge: 'none' | 'game_of_the_week' | 'game_of_the_month' | 'game_of_the_year';
 }
 
@@ -763,10 +768,14 @@ export function StudioUploaderView({
                   onChange={(e) => setForm({...form, category: e.target.value as GameCategory})}
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
                 >
-                  <option value="Simulation">Simulation</option>
-                  <option value="Survival Adventure">Survival Adventure</option>
-                  <option value="Upcoming Release">Upcoming Release</option>
-                  <option value="Exclusive Vault">Exclusive Vault</option>
+                  {!APP_CATEGORIES.includes(form.category) && (
+                    <option value={form.category}>{form.category} (legacy)</option>
+                  )}
+                  {APP_CATEGORIES.map((category) => (
+                    <option key={category} value={category}>
+                      {category}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -838,6 +847,61 @@ export function StudioUploaderView({
                   onChange={(e) => setForm({...form, payhipCheckoutUrl: e.target.value})}
                   placeholder="https://payhip.com/b/..."
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+            </div>
+
+            {/* App delivery */}
+            <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.04] p-4 space-y-4">
+              <div>
+                <p className="text-xs font-bold text-amber-200">Delivery type</p>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  Customers see this on the product page and in their delivery result.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    How the app is delivered
+                  </label>
+                  <select
+                    value={form.deliveryType}
+                    onChange={(e) =>
+                      setForm({...form, deliveryType: e.target.value as AppDeliveryType})
+                    }
+                    className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                  >
+                    <option value="pwa">Installable PWA</option>
+                    <option value="browser">Browser app</option>
+                    <option value="download">Downloadable package</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    App launch URL
+                  </label>
+                  <input
+                    type="url"
+                    value={form.launchUrl}
+                    onChange={(e) => setForm({...form, launchUrl: e.target.value})}
+                    placeholder="https://yourapp.example.com"
+                    className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                  />
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    Shown only after a verified purchase.
+                  </p>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Install or delivery notes (optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={form.installNotes}
+                  onChange={(e) => setForm({...form, installNotes: e.target.value})}
+                  placeholder="Example: Open the link in Safari, then Add to Home Screen."
+                  className="w-full rounded-xl border border-white/10 bg-[#07080A] p-3 text-xs text-white focus:outline-none focus:border-amber-400"
                 />
               </div>
             </div>

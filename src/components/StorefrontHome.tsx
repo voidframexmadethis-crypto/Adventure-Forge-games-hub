@@ -1,57 +1,71 @@
 import {motion} from 'motion/react';
 import {
   ArrowRight,
+  BadgeCheck,
   ChevronRight,
-  Compass,
-  Crown,
-  Gem,
-  Lock,
-  Smartphone,
+  Download,
+  Flame,
+  MonitorSmartphone,
+  Receipt,
+  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
   Star,
-  Trophy,
 } from 'lucide-react';
-import type {GameCategory, PublicGameListing} from '../../shared/types.ts';
-import {PWAInstallButton} from '../hooks/usePWAInstall.tsx';
+import {
+  APP_CATEGORIES,
+  DELIVERY_TYPE_LABELS,
+  resolveDeliveryType,
+  type GameCategory,
+  type PublicGameListing,
+} from '../../shared/types.ts';
 import {computeRatingSummary, useReviewsStore} from '../lib/reviews.ts';
-import {FeaturedCarousel} from './FeaturedCarousel.tsx';
-import {GameCard} from './GameCard.tsx';
+import {GameCard, toSafeCheckoutHref} from './GameCard.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
 
 interface StorefrontHomeProps {
   games: PublicGameListing[];
   onSelectGame: (gameId: string) => void;
   onNavigate: (
-    route: 'discover' | 'trailers' | 'vault' | 'about' | 'account',
+    route: 'discover' | 'categories' | 'featured' | 'new' | 'access' | 'about',
   ) => void;
-  onBrowseCategory?: (category: GameCategory | 'All') => void;
+  onBrowseCategory?: (category: GameCategory) => void;
 }
 
-const COLLECTION_DEFINITIONS: Array<{
-  category: GameCategory;
+function SectionHeader({
+  eyebrow,
+  title,
+  action,
+  onAction,
+}: {
+  eyebrow: string;
   title: string;
-  tagline: string;
-}> = [
-  {
-    category: 'Simulation',
-    title: 'Simulation',
-    tagline: 'Build. Customize. Master.',
-  },
-  {
-    category: 'Survival Adventure',
-    title: 'Adventure',
-    tagline: 'Explore. Survive. Thrive.',
-  },
-  {
-    category: 'Upcoming Release',
-    title: 'Upcoming',
-    tagline: 'In Development. Next Up.',
-  },
-  {
-    category: 'Exclusive Vault',
-    title: 'Exclusive Vault',
-    tagline: 'Collector. Direct. Verified.',
-  },
-];
+  action?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <div className="flex items-end justify-between gap-4">
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#ff8a5c]">
+          {eyebrow}
+        </p>
+        <h2 className="mt-1 font-display text-xl font-bold tracking-tight text-white sm:text-2xl">
+          {title}
+        </h2>
+      </div>
+      {action && onAction && (
+        <button
+          type="button"
+          onClick={onAction}
+          className="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-zinc-400 transition-colors hover:text-[#ffa47c] sm:text-sm"
+        >
+          <span>{action}</span>
+          <ArrowRight className="h-4 w-4" />
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function StorefrontHome({
   games,
@@ -61,36 +75,37 @@ export function StorefrontHome({
 }: StorefrontHomeProps) {
   const {reviews} = useReviewsStore();
 
-  const awardedGame = games.find((g) => g.editorialBadge && g.editorialBadge !== 'none');
+  const featured = games.filter((g) => g.featured);
+  const hero = featured[0] ?? games[0] ?? null;
+  const heroCheckout = hero ? toSafeCheckoutHref(hero.payhipCheckoutUrl) : null;
+  const heroDelivery = hero ? resolveDeliveryType(hero) : 'browser';
 
-  // Top Charts ordered by real average rating + featured priority (no fake scores)
-  const topCharts = [...games]
-    .sort((a, b) => {
-      const aSummary = computeRatingSummary(reviews.filter((r) => r.gameId === a.id));
-      const bSummary = computeRatingSummary(reviews.filter((r) => r.gameId === b.id));
-      if (bSummary.average !== aSummary.average) return bSummary.average - aSummary.average;
-      if (bSummary.count !== aSummary.count) return bSummary.count - aSummary.count;
-      return Number(b.featured) - Number(a.featured);
-    })
-    .slice(0, 5);
+  const featuredApps = (featured.length > 0 ? featured : games).slice(0, 5);
 
   const newReleases = [...games]
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     .slice(0, 4);
 
-  // Only show Featured Collections for categories that actually contain the owner's games
-  const activeCollections = COLLECTION_DEFINITIONS.map((col) => {
-    const categoryGames = games.filter((g) => g.category === col.category);
-    if (categoryGames.length === 0) return null;
-    const leadGame = categoryGames.find((g) => g.heroImage || g.coverImage) || categoryGames[0];
-    return {
-      ...col,
-      count: categoryGames.length,
-      coverSrc: leadGame.heroImage || leadGame.coverImage || '',
-    };
-  }).filter((item): item is NonNullable<typeof item> => item !== null);
+  const popular = [...games]
+    .sort((a, b) => {
+      const aRating = computeRatingSummary(reviews.filter((r) => r.gameId === a.id));
+      const bRating = computeRatingSummary(reviews.filter((r) => r.gameId === b.id));
+      if (bRating.count !== aRating.count) return bRating.count - aRating.count;
+      if (bRating.average !== aRating.average) return bRating.average - aRating.average;
+      return Number(b.featured) - Number(a.featured);
+    })
+    .slice(0, 4);
 
-  const openCategoryCollection = (category: GameCategory) => {
+  const categories = APP_CATEGORIES.map((category) => {
+    const inCategory = games.filter((g) => g.category === category);
+    return {
+      category,
+      count: inCategory.length,
+      cover: (inCategory.find((g) => g.coverImage) ?? inCategory[0])?.coverImage || '',
+    };
+  }).filter((item) => item.count > 0);
+
+  const openCategory = (category: GameCategory) => {
     if (onBrowseCategory) {
       onBrowseCategory(category);
       return;
@@ -98,319 +113,373 @@ export function StorefrontHome({
     onNavigate('discover');
   };
 
+  if (games.length === 0) {
+    return (
+      <motion.div
+        initial={{opacity: 0}}
+        animate={{opacity: 1}}
+        transition={{duration: 0.3}}
+        className="flex min-h-[55vh] items-center justify-center"
+      >
+        <p className="text-sm text-zinc-500">No apps yet.</p>
+      </motion.div>
+    );
+  }
+
   return (
     <motion.div
-      initial={{opacity: 0, y: 8}}
+      initial={{opacity: 0, y: 10}}
       animate={{opacity: 1, y: 0}}
       transition={{duration: 0.35, ease: [0.22, 1, 0.36, 1]}}
-      className="space-y-10 sm:space-y-12"
+      className="space-y-12 sm:space-y-16"
     >
-      {/* 1. Large Featured Game Banner */}
-      {games.length > 0 ? (
-        <FeaturedCarousel
-          games={games}
-          onSelectGame={onSelectGame}
-          onWatchTrailers={() => onNavigate('trailers')}
-        />
-      ) : (
-        <section
-          aria-label="Storefront overview"
-          className="obsidian-surface rounded-3xl border border-amber-400/25 p-7 sm:p-12 lg:p-16"
-        >
-          <div className="max-w-2xl">
-            <p className="text-xs font-semibold text-amber-300 inline-flex items-center gap-1.5">
-              <Crown className="w-3.5 h-3.5" />
-              <span>Adventure Forge Games Marketplace</span>
-            </p>
-            <h1 className="mt-3 font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance] leading-[1.06]">
-              Your official game releases will appear here.
+      {/* Hero */}
+      <section className="overflow-hidden rounded-3xl border border-white/[0.08] bg-[#0c0d11]">
+        <div className="grid lg:grid-cols-[1.05fr_0.95fr]">
+          <div className="flex flex-col justify-center p-6 sm:p-10 lg:p-12">
+            <span className="inline-flex w-fit items-center gap-1.5 rounded-full border border-[#ff5f28]/35 bg-[#ff5f28]/10 px-3 py-1 text-[11px] font-bold uppercase tracking-[0.14em] text-[#ffa47c]">
+              <Flame className="h-3.5 w-3.5" />
+              Adventure Forge Marketplace
+            </span>
+            <h1 className="mt-4 font-display text-3xl font-extrabold leading-[1.05] tracking-tight text-white [text-wrap:balance] sm:text-5xl">
+              Games, PWAs and tools. Built to install and play.
             </h1>
-            <p className="mt-4 text-sm sm:text-base text-zinc-400 leading-relaxed">
-              No games are currently published in the store. Sign in to Owner Studio to upload and publish your games, or sign in with your customer account to access your Library.
+            <p className="mt-4 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
+              Discover hand-picked browser games and installable apps. Buy once, get your
+              launch link or download straight away. No account needed.
             </p>
+
             <div className="mt-7 flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={() => onNavigate('account')}
-                className="gold-pill-button min-h-[44px] inline-flex items-center justify-center rounded-full px-6 py-2.5 text-sm font-bold text-[#07080A] transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => onNavigate('discover')}
+                className="af-primary inline-flex min-h-[46px] cursor-pointer items-center gap-2 rounded-full px-6 text-sm font-bold"
               >
-                Customer Sign In
+                <ShoppingBag className="h-4 w-4" />
+                <span>Browse apps</span>
               </button>
-              <PWAInstallButton />
+              <button
+                type="button"
+                onClick={() => onNavigate('access')}
+                className="af-outline inline-flex min-h-[46px] cursor-pointer items-center gap-2 rounded-full px-5 text-sm font-semibold"
+              >
+                <Receipt className="h-4 w-4 text-[#ff8a5c]" />
+                <span>Get my purchase</span>
+              </button>
             </div>
-          </div>
-        </section>
-      )}
 
-      {/* Optional Awarded Highlight Strip when an Editor Award badge is active */}
-      {awardedGame && (
-        <div className="obsidian-surface rounded-2xl border border-amber-400/40 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-11 h-11 rounded-2xl border border-amber-400/45 bg-amber-400/15 flex items-center justify-center shrink-0 text-amber-300">
-              <Crown className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-[11px] font-bold text-amber-300 uppercase tracking-wider">
-                {awardedGame.editorialBadge === 'game_of_the_year'
-                  ? 'Game of the Year Award'
-                  : awardedGame.editorialBadge === 'game_of_the_month'
-                    ? 'Game of the Month Pick'
-                    : 'Game of the Week Selection'}
-              </p>
-              <h2 className="font-display text-lg sm:text-xl font-bold text-white truncate">
-                {awardedGame.title}
-              </h2>
-              <p className="text-xs text-zinc-400 truncate">{awardedGame.tagline}</p>
-            </div>
+            <dl className="mt-8 grid grid-cols-3 gap-3 border-t border-white/[0.07] pt-5 text-xs">
+              <div>
+                <dt className="flex items-center gap-1.5 font-semibold text-white">
+                  <BadgeCheck className="h-3.5 w-3.5 text-[#ff8a5c]" />
+                  Instant
+                </dt>
+                <dd className="mt-0.5 text-zinc-500">Delivery after payment</dd>
+              </div>
+              <div>
+                <dt className="flex items-center gap-1.5 font-semibold text-white">
+                  <MonitorSmartphone className="h-3.5 w-3.5 text-[#ff8a5c]" />
+                  Installable
+                </dt>
+                <dd className="mt-0.5 text-zinc-500">Phone, tablet, desktop</dd>
+              </div>
+              <div>
+                <dt className="flex items-center gap-1.5 font-semibold text-white">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#ff8a5c]" />
+                  No account
+                </dt>
+                <dd className="mt-0.5 text-zinc-500">Buy and leave</dd>
+              </div>
+            </dl>
           </div>
+
+          {hero ? (
+            <div className="relative min-h-[260px] border-t border-white/[0.07] lg:min-h-[420px] lg:border-l lg:border-t-0">
+              <ResilientImage
+                src={hero.heroImage || hero.coverImage}
+                alt={`${hero.title} key artwork`}
+                fallbackTitle={hero.title}
+                priority
+                className="absolute inset-0 h-full w-full object-cover"
+              />
+              <div className="af-hero-scrim absolute inset-0" />
+              <div className="absolute inset-x-0 bottom-0 p-5 sm:p-7">
+                <p className="flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#ffa47c]">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Featured app
+                  <span className="text-zinc-500">·</span>
+                  <span className="text-zinc-300 normal-case tracking-normal">
+                    {DELIVERY_TYPE_LABELS[heroDelivery]}
+                  </span>
+                </p>
+                <h2 className="mt-2 font-display text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
+                  {hero.title}
+                </h2>
+                <p className="mt-1 line-clamp-2 max-w-lg text-sm text-zinc-300">
+                  {hero.tagline}
+                </p>
+                <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                  {heroCheckout ? (
+                    <a
+                      href={heroCheckout}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="af-primary inline-flex min-h-[42px] items-center gap-2 rounded-full px-5 text-sm font-bold"
+                    >
+                      <ShoppingBag className="h-4 w-4" />
+                      <span>{hero.pricePlaceholder || 'Buy now'}</span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onSelectGame(hero.id)}
+                      className="af-primary inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-full px-5 text-sm font-bold"
+                    >
+                      <ArrowRight className="h-4 w-4" />
+                      <span>View app</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onSelectGame(hero.id)}
+                    className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-full border border-white/20 bg-black/50 px-4 text-sm font-semibold text-white backdrop-blur-md transition-colors hover:border-[#ff5f28]/60"
+                  >
+                    Details
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Category chips */}
+      <section aria-labelledby="browse-categories" className="space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2
+            id="browse-categories"
+            className="font-display text-lg font-bold tracking-tight text-white"
+          >
+            Browse categories
+          </h2>
           <button
             type="button"
-            onClick={() => onSelectGame(awardedGame.id)}
-            className="gold-pill-button min-h-[42px] px-5 rounded-full text-xs font-extrabold text-[#07080A] transition-all cursor-pointer shrink-0 whitespace-nowrap"
+            onClick={() => onNavigate('categories')}
+            className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 text-xs font-semibold text-zinc-400 hover:text-[#ffa47c]"
           >
-            View Awarded Game
+            All categories
+            <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
-      )}
-
-      {/* 2. Top Charts Section */}
-      {topCharts.length > 0 && (
-        <section aria-labelledby="top-charts-heading" className="space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <Trophy className="w-5 h-5 text-amber-300 shrink-0" />
-              <h2
-                id="top-charts-heading"
-                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white"
-              >
-                Top Charts
-              </h2>
-            </div>
-
+        <div className="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0">
+          {categories.map((item) => (
             <button
+              key={item.category}
               type="button"
-              onClick={() => onNavigate('discover')}
-              className="min-h-[40px] inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-zinc-300 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+              onClick={() => openCategory(item.category)}
+              className="af-chip inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-2 rounded-full px-3.5 text-xs font-semibold"
             >
-              <span>See All</span>
-              <ArrowRight className="w-4 h-4" />
+              <span>{item.category}</span>
+              <span className="rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {item.count}
+              </span>
             </button>
-          </div>
+          ))}
+        </div>
+      </section>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-            {topCharts.map((game, idx) => (
-              <GameCard
-                key={game.id}
-                game={game}
-                variant="chart"
-                rank={idx + 1}
-                onSelect={onSelectGame}
-              />
+      {/* Featured apps */}
+      {featuredApps.length > 0 && (
+        <section aria-labelledby="featured-apps" className="space-y-4">
+          <SectionHeader
+            eyebrow="Hand picked"
+            title="Featured apps"
+            action="See all featured"
+            onAction={() => onNavigate('featured')}
+          />
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 sm:gap-4">
+            {featuredApps.map((game) => (
+              <GameCard key={game.id} game={game} onSelect={onSelectGame} variant="tile" />
             ))}
           </div>
         </section>
       )}
 
-      {/* 3. New Releases Section */}
+      {/* New releases */}
       {newReleases.length > 0 && (
-        <section aria-labelledby="new-releases-heading" className="space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <Star className="w-5 h-5 fill-amber-300 text-amber-300 shrink-0" />
-              <h2
-                id="new-releases-heading"
-                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white"
-              >
-                New Releases
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onNavigate('discover')}
-              className="min-h-[40px] inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-zinc-300 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <span>See All</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
+        <section aria-labelledby="new-releases" className="space-y-4">
+          <SectionHeader
+            eyebrow="Just added"
+            title="New releases"
+            action="See all new"
+            onAction={() => onNavigate('new')}
+          />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {newReleases.map((game) => (
-              <GameCard
-                key={game.id}
-                game={game}
-                variant="wide"
-                onSelect={onSelectGame}
-              />
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* 4. Featured Collections / Categories (only categories with real published games) */}
-      {activeCollections.length > 0 && (
-        <section aria-labelledby="featured-collections-heading" className="space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <Gem className="w-5 h-5 text-sky-400 shrink-0" />
-              <h2
-                id="featured-collections-heading"
-                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white"
-              >
-                Featured Collections
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onNavigate('discover')}
-              className="min-h-[40px] inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-zinc-300 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <span>See All</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {activeCollections.map((col) => (
-              <button
-                key={col.category}
-                type="button"
-                onClick={() => openCategoryCollection(col.category)}
-                className="group obsidian-card-depth relative rounded-2xl border border-white/[0.09] overflow-hidden text-left cursor-pointer"
-              >
-                <div className="relative aspect-[16/9] w-full overflow-hidden bg-[#121620]">
-                  <ResilientImage
-                    src={col.coverSrc}
-                    alt={`${col.title} collection artwork`}
-                    fallbackTitle={col.title}
-                    className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.05]"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#06070A] via-[#06070A]/45 to-black/15" />
-
-                  <div className="absolute inset-x-0 bottom-0 p-4 flex items-end justify-between gap-3">
-                    <div className="min-w-0">
-                      <h3 className="font-display text-lg font-bold text-white truncate group-hover:text-amber-200 transition-colors">
-                        {col.title}
-                      </h3>
-                      <p className="text-[11px] text-zinc-300 truncate">
-                        {col.tagline} · {col.count}
-                      </p>
-                    </div>
-                    <span className="w-8 h-8 rounded-full border border-white/25 bg-black/55 backdrop-blur-md flex items-center justify-center text-white group-hover:border-amber-300 group-hover:text-amber-300 transition-colors shrink-0">
-                      <ChevronRight className="w-4 h-4" />
-                    </span>
-                  </div>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* 5. Complete Storefront Catalog Grid */}
-      {games.length > 0 && (
-        <section aria-labelledby="catalog-heading" className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-amber-300">Direct Downloads</p>
-              <h2
-                id="catalog-heading"
-                className="mt-0.5 font-display text-xl sm:text-2xl font-bold tracking-tight text-white"
-              >
-                All Available Games
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onNavigate('discover')}
-              className="min-h-[40px] inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-zinc-300 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
-            >
-              <span>Browse Full Store</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 sm:gap-6">
-            {games.map((game) => (
               <GameCard key={game.id} game={game} onSelect={onSelectGame} />
             ))}
           </div>
         </section>
       )}
 
-      {/* 6. Exclusive Vault & Cross-Device Direct Delivery Split (only shown alongside published games) */}
-      {games.length > 0 && (
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-          <div className="lg:col-span-8 obsidian-surface rounded-3xl border border-white/[0.09] p-6 sm:p-8 flex flex-col justify-between">
-            <div>
-              <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-                <Lock className="w-3.5 h-3.5" />
-                <span>Direct Delivery &amp; Tested Platform Guides</span>
-              </div>
-              <h2 className="mt-2.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-white [text-wrap:balance]">
-                Secure Payhip checkout with instant cross-device Library access.
-              </h2>
-              <p className="mt-2.5 text-sm text-zinc-400 leading-relaxed max-w-2xl">
-                Every Adventure Forge title includes authorized owner-storage downloads across iPhone, iPad, Android, Windows, Mac, and Xbox—unlocked automatically after customer account sign-in and Payhip checkout verification.
-              </p>
-            </div>
-
-            <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4 pt-5 border-t border-white/[0.07]">
-              <div className="flex items-start gap-3">
-                <Smartphone className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-white">Tested Device Install Guides</p>
-                  <p className="mt-0.5 text-xs text-zinc-400 leading-relaxed">
-                    Platform-specific installation steps displayed strictly for verified hardware targets.
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start gap-3">
-                <Compass className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-white">Verified Cloud Entitlements</p>
-                  <p className="mt-0.5 text-xs text-zinc-400 leading-relaxed">
-                    Re-download owned ZIP and PWA archives anytime from your verified customer Library.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-6 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={() => onNavigate('vault')}
-                className="min-h-[44px] inline-flex items-center justify-center rounded-full border border-amber-400/40 bg-amber-400/10 hover:bg-amber-400/20 px-5 py-2 text-xs sm:text-sm font-semibold text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Open Exclusive Vault
-              </button>
-              <PWAInstallButton />
-            </div>
-          </div>
-
-          <div className="lg:col-span-4 obsidian-surface rounded-3xl border border-amber-400/20 p-6 sm:p-8 flex flex-col justify-between">
-            <div>
-              <p className="text-xs font-semibold text-amber-300">Collector Access</p>
-              <h3 className="mt-2 font-display text-2xl font-bold text-white">
-                Exclusive Vault
-              </h3>
-              <p className="mt-2.5 text-sm text-zinc-400 leading-relaxed">
-                Limited collector editions, early release previews, and vault-marked downloads.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-5 border-t border-white/[0.07] flex items-center justify-between text-xs text-zinc-400">
-              <span>Vault &amp; Upcoming Titles</span>
-              <span className="font-mono font-bold text-amber-200 tabular-nums">
-                {games.filter((g) => g.vaultExclusive || g.status === 'upcoming').length} listed
+      {/* Category artwork tiles */}
+      <section aria-labelledby="shop-by-category" className="space-y-4">
+        <SectionHeader
+          eyebrow="Explore"
+          title="Shop by category"
+          action="Browse all"
+          onAction={() => onNavigate('categories')}
+        />
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+          {categories.map((item) => (
+            <button
+              key={item.category}
+              type="button"
+              onClick={() => openCategory(item.category)}
+              className="group relative aspect-[16/9] cursor-pointer overflow-hidden rounded-2xl border border-white/[0.08] bg-[#101116] text-left"
+            >
+              {item.cover ? (
+                <ResilientImage
+                  src={item.cover}
+                  alt=""
+                  className="absolute inset-0 h-full w-full object-cover opacity-70 transition-transform duration-300 group-hover:scale-105"
+                />
+              ) : (
+                <span className="absolute inset-0 bg-[radial-gradient(circle_at_25%_20%,rgba(255,95,40,0.22),transparent_65%)]" />
+              )}
+              <span className="absolute inset-0 bg-gradient-to-t from-[#08090c] via-[#08090c]/55 to-transparent" />
+              <span className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-2 p-3">
+                <span>
+                  <span className="block text-sm font-bold text-white">{item.category}</span>
+                  <span className="block text-[11px] text-zinc-400">
+                    {item.count} {item.count === 1 ? 'app' : 'apps'}
+                  </span>
+                </span>
+                <span className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 text-white transition-colors group-hover:border-[#ff5f28] group-hover:text-[#ffa47c]">
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </span>
               </span>
-            </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Popular */}
+      {popular.length > 0 && (
+        <section aria-labelledby="popular-apps" className="space-y-4">
+          <SectionHeader
+            eyebrow="Most reviewed"
+            title="Popular on Adventure Forge"
+            action="Discover apps"
+            onAction={() => onNavigate('discover')}
+          />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {popular.map((game) => (
+              <GameCard key={game.id} game={game} onSelect={onSelectGame} />
+            ))}
           </div>
         </section>
       )}
+
+      {/* Delivery explainer */}
+      <section className="grid gap-4 lg:grid-cols-[1.15fr_0.85fr]">
+        <div className="af-panel rounded-3xl p-6 sm:p-8">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#ff8a5c]">
+            How delivery works
+          </p>
+          <h2 className="mt-1.5 font-display text-xl font-bold text-white sm:text-2xl">
+            Buy once. Get your app in three steps.
+          </h2>
+          <ol className="mt-5 space-y-4">
+            {[
+              {
+                icon: ShoppingBag,
+                title: 'Pay securely',
+                body: 'Checkout opens on Payhip. Your payment and receipt are handled there.',
+              },
+              {
+                icon: Download,
+                title: 'Receive access',
+                body: 'Payhip emails your receipt. Use the transaction ID on the My Purchase page to get your launch link or download.',
+              },
+              {
+                icon: MonitorSmartphone,
+                title: 'Play or install',
+                body: 'Installable PWAs can be added to your home screen from the browser. Downloads arrive as a package.',
+              },
+            ].map((step, index) => {
+              const Icon = step.icon;
+              return (
+                <li key={step.title} className="flex gap-3.5">
+                  <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#ff5f28]/30 bg-[#ff5f28]/10">
+                    <Icon className="h-4 w-4 text-[#ffa47c]" />
+                  </span>
+                  <div>
+                    <p className="text-sm font-semibold text-white">
+                      <span className="mr-1.5 font-mono text-xs text-[#ff8a5c]">
+                        0{index + 1}
+                      </span>
+                      {step.title}
+                    </p>
+                    <p className="mt-1 text-xs leading-relaxed text-zinc-400">{step.body}</p>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+
+        <div className="af-panel flex flex-col justify-between rounded-3xl p-6 sm:p-8">
+          <div>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.14em] text-zinc-400">
+              <Star className="h-3 w-3 text-[#ff8a5c]" />
+              Delivery types
+            </span>
+            <h3 className="mt-3 font-display text-lg font-bold text-white">
+              Every app says exactly what you get.
+            </h3>
+            <ul className="mt-4 space-y-3 text-xs text-zinc-400">
+              <li>
+                <span className="font-semibold text-white">Installable PWA</span> — opens in
+                the browser and installs to your home screen on iPhone, Android, tablet or
+                desktop.
+              </li>
+              <li>
+                <span className="font-semibold text-white">Browser app</span> — plays right
+                away from a launch link. Nothing to install.
+              </li>
+              <li>
+                <span className="font-semibold text-white">Download package</span> — a
+                verified download link for your device.
+              </li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('access')}
+            className="af-outline mt-6 inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-full px-4 text-sm font-semibold"
+          >
+            <Receipt className="h-4 w-4 text-[#ff8a5c]" />
+            <span>Recover a purchase</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Full catalog */}
+      <section aria-labelledby="all-apps" className="space-y-4">
+        <SectionHeader
+          eyebrow="Everything"
+          title="All apps and games"
+          action="Open discover"
+          onAction={() => onNavigate('discover')}
+        />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {games.map((game) => (
+            <GameCard key={game.id} game={game} onSelect={onSelectGame} />
+          ))}
+        </div>
+      </section>
     </motion.div>
   );
 }

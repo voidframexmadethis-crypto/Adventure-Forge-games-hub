@@ -187,9 +187,18 @@ export async function getDurableStorageStatus(params: {
   );
   let firestoreAdminReachable = false;
   let firestoreBlocker: string | null = null;
+  // Cloud Run provides ambient credentials. A local host without ADC would otherwise
+  // throw from a detached Google auth promise and take the whole server down.
+  const googleAuthAvailable = Boolean(
+    process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim() ||
+      process.env.K_SERVICE ||
+      process.env.GOOGLE_CLOUD_PROJECT,
+  );
 
   if (!firestoreConfigured) {
     firestoreBlocker = 'firebase-applet-config.json is missing projectId or firestoreDatabaseId.';
+  } else if (!googleAuthAvailable) {
+    firestoreBlocker = 'No Google credentials on this host; Firestore Admin probe skipped.';
   } else {
     const db = getFirestoreAdmin(firebaseConfig);
     if (!db) {
@@ -213,7 +222,9 @@ export async function getDurableStorageStatus(params: {
   let gcsBlocker: string | null = null;
   const client = getGcsClient();
 
-  if (!client) {
+  if (!googleAuthAvailable) {
+    gcsBlocker = 'No Google credentials on this host; Cloud Storage probe skipped.';
+  } else if (!client) {
     gcsBlocker = 'Google Cloud Storage client could not initialize.';
   } else if (gcs.candidateBuckets.length === 0) {
     gcsBlocker =

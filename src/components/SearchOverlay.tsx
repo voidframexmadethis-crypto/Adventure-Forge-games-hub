@@ -62,7 +62,7 @@ export function SearchOverlay({open, games, onClose, onSelectGame}: SearchOverla
       className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-start justify-center p-4 sm:pt-16"
       role="dialog"
       aria-modal="true"
-      aria-label="Search Adventure Forge games"
+      aria-label="Search Adventure Forge apps"
       onClick={onClose}
     >
       <div
@@ -76,7 +76,7 @@ export function SearchOverlay({open, games, onClose, onSelectGame}: SearchOverla
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search titles, genres, or supported devices..."
+            placeholder="Search apps, categories or devices..."
             className="w-full bg-transparent text-sm sm:text-base text-white placeholder:text-zinc-500 focus:outline-none min-h-[44px]"
           />
           <button
@@ -94,13 +94,13 @@ export function SearchOverlay({open, games, onClose, onSelectGame}: SearchOverla
             <div className="p-8 text-center">
               <p className="text-sm font-medium text-zinc-300">
                 {games.length === 0
-                  ? 'No games are published yet'
-                  : `No games matched “${query}”`}
+                  ? 'No apps are published yet'
+                  : `No apps matched “${query}”`}
               </p>
               <p className="mt-1 text-xs text-zinc-500">
                 {games.length === 0
-                  ? 'Publish titles from Owner Studio to make them searchable here.'
-                  : 'Try another title, category, or supported platform.'}
+                  ? 'Published apps appear here automatically.'
+                  : 'Try another app name, category, or platform.'}
               </p>
             </div>
           ) : (

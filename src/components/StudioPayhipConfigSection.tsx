@@ -753,8 +753,8 @@ export function StudioPayhipConfigSection({
                   {(() => {
                     const origin =
                       typeof window !== 'undefined' ? window.location.origin : '';
-                    const libraryLink = `${origin}/#/library?game=${encodeURIComponent(game.id)}`;
-                    const betaContentBlock = `Download "${draft.title || game.title}" in your Adventure Forge Customer Library:\n${libraryLink}\n\nSign in with the same email address used at checkout (or enter your Payhip Transaction ID in Customer Account) to unlock and download your verified ZIP release.`;
+                    const libraryLink = `${origin}/#/access`;
+                    const betaContentBlock = `Get "${draft.title || game.title}" on Adventure Forge:\n${libraryLink}\n\nEnter the email address used at checkout and the Payhip transaction ID from your receipt to get your app launch link or download. No account needed.`;
                     return (
                       <div className="rounded-2xl border border-amber-400/20 bg-[#07080A] p-4 space-y-2.5">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
