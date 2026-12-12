@@ -186,17 +186,59 @@ function makeDeterministicPayhipId(transactionId: string): string {
   return `ph_${hash}`;
 }
 
+function extractPayhipCheckoutSlug(urlStr: string | undefined): string {
+  if (!urlStr || typeof urlStr !== 'string') return '';
+  const trimmed = urlStr.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 2 && (parts[0] === 'b' || parts[0] === 'p')) {
+      return parts[1].trim().toLowerCase();
+    }
+    if (parts.length === 1) {
+      return parts[0].trim().toLowerCase();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function findMatchingGameByPayhipCandidates(
+  games: StudioGameRecord[],
+  candidateIds: string[],
+): StudioGameRecord | undefined {
+  const normalizedSet = new Set(
+    candidateIds.map((c) => c.trim().toLowerCase()).filter(Boolean),
+  );
+  if (normalizedSet.size === 0) return undefined;
+  return games.find((g) => {
+    if (g.payhipProductId && normalizedSet.has(g.payhipProductId.trim().toLowerCase())) {
+      return true;
+    }
+    const checkoutSlug = extractPayhipCheckoutSlug(g.payhipCheckoutUrl);
+    if (checkoutSlug && normalizedSet.has(checkoutSlug)) {
+      return true;
+    }
+    return false;
+  });
+}
+
 function doesPurchaseMatchGame(
   purchase: PurchaseLedgerRecord,
   game: StudioGameRecord,
 ): boolean {
   if (purchase.gameId && purchase.gameId === game.id) return true;
-  if (
-    purchase.payhipProductId &&
-    game.payhipProductId &&
-    purchase.payhipProductId.trim().toLowerCase() === game.payhipProductId.trim().toLowerCase()
-  ) {
-    return true;
+  if (purchase.payhipProductId) {
+    const prodLower = purchase.payhipProductId.trim().toLowerCase();
+    if (game.payhipProductId && game.payhipProductId.trim().toLowerCase() === prodLower) {
+      return true;
+    }
+    const checkoutSlug = extractPayhipCheckoutSlug(game.payhipCheckoutUrl);
+    if (checkoutSlug && checkoutSlug === prodLower) {
+      return true;
+    }
   }
   return false;
 }
@@ -208,11 +250,7 @@ function resolvePurchaseGame(
   return (
     store.games.find((g) => g.id === purchase.gameId) ||
     (purchase.payhipProductId
-      ? store.games.find(
-          (g) =>
-            g.payhipProductId &&
-            g.payhipProductId.trim().toLowerCase() === purchase.payhipProductId.trim().toLowerCase(),
-        )
+      ? findMatchingGameByPayhipCandidates(store.games, [purchase.payhipProductId])
       : undefined)
   );
 }
@@ -247,20 +285,28 @@ function hasVerifiedPurchaseForGame(
 }
 
 function reconcileUnmappedPurchasesForGame(store: StoreState, game: StudioGameRecord) {
-  if (!game.payhipProductId) return;
-  const prodLower = game.payhipProductId.trim().toLowerCase();
+  const candidates = [
+    game.payhipProductId?.trim().toLowerCase() || '',
+    extractPayhipCheckoutSlug(game.payhipCheckoutUrl),
+  ].filter(Boolean);
+  if (candidates.length === 0) return;
+  const candidateSet = new Set(candidates);
   const nowIso = new Date().toISOString();
   for (let i = 0; i < store.purchases.length; i++) {
     const p = store.purchases[i];
     if (
       (p.gameId === 'unmapped' || !store.games.some((g) => g.id === p.gameId)) &&
       p.payhipProductId &&
-      p.payhipProductId.trim().toLowerCase() === prodLower
+      candidateSet.has(p.payhipProductId.trim().toLowerCase())
     ) {
       store.purchases[i] = {
         ...p,
         gameId: game.id,
         gameTitle: game.title,
+        status:
+          p.status === 'pending_verification' && p.source === 'payhip_webhook'
+            ? 'verified'
+            : p.status,
         updatedAt: nowIso,
       };
     }
@@ -429,6 +475,14 @@ function sanitizeAnalyticsState(raw: unknown): StoreAnalyticsState {
   };
 }
 
+interface WebhookReplayEntry {
+  key: string;
+  lifecycle: 'paid' | 'refunded';
+  transactionId: string;
+  payloadHash: string;
+  seenAt: string;
+}
+
 interface StoreState {
   games: StudioGameRecord[];
   purchases: PurchaseLedgerRecord[];
@@ -438,15 +492,19 @@ interface StoreState {
   revokedSessionIds?: string[];
   passkeys: StoredPasskeyMeta[];
   webhookTestStatus: WebhookTestStatus;
+  webhookReplayEntries?: WebhookReplayEntry[];
   analytics?: StoreAnalyticsState;
 }
 
 const DEFAULT_WEBHOOK_TEST_STATUS: WebhookTestStatus = {
   tested: false,
   verified: false,
+  localSelfCheckPassed: false,
+  liveDeliveryReceived: false,
   lastTestedAt: null,
   lastEventType: null,
-  lastMessage: 'Webhook signature verification has not been tested yet.',
+  lastMessage:
+    'Webhook endpoint ready (/api/webhooks/payhip). Local handler self-check has not been run yet.',
 };
 
 const DEFAULT_GAMES: StudioGameRecord[] = [];
@@ -471,11 +529,17 @@ function writeAtomicJsonFile(targetPath: string, data: unknown) {
 function parseStoreJson(raw: string): StoreState {
   const parsed = JSON.parse(raw) as Partial<StoreState>;
   const rawStatus = parsed.webhookTestStatus;
+  const legacyMessage =
+    typeof rawStatus?.lastMessage === 'string' ? rawStatus.lastMessage : '';
+  const hasObsoleteApiKeyMsg =
+    legacyMessage.includes('PAYHIP_API_KEY') || legacyMessage.includes('PAYHIP_WEBHOOK_SECRET');
   const webhookTestStatus: WebhookTestStatus =
-    rawStatus && typeof rawStatus === 'object'
+    rawStatus && typeof rawStatus === 'object' && !hasObsoleteApiKeyMsg
       ? {
           tested: Boolean(rawStatus.tested),
           verified: Boolean(rawStatus.verified),
+          localSelfCheckPassed: Boolean(rawStatus.localSelfCheckPassed),
+          liveDeliveryReceived: Boolean(rawStatus.liveDeliveryReceived),
           lastTestedAt: typeof rawStatus.lastTestedAt === 'string' ? rawStatus.lastTestedAt : null,
           lastEventType:
             rawStatus.lastEventType === 'paid' || rawStatus.lastEventType === 'refunded'
@@ -487,6 +551,19 @@ function parseStoreJson(raw: string): StoreState {
               : DEFAULT_WEBHOOK_TEST_STATUS.lastMessage,
         }
       : {...DEFAULT_WEBHOOK_TEST_STATUS};
+  const webhookReplayEntries: WebhookReplayEntry[] = Array.isArray(parsed.webhookReplayEntries)
+    ? parsed.webhookReplayEntries
+        .filter(
+          (entry): entry is WebhookReplayEntry =>
+            Boolean(entry) &&
+            typeof entry.key === 'string' &&
+            (entry.lifecycle === 'paid' || entry.lifecycle === 'refunded') &&
+            typeof entry.transactionId === 'string' &&
+            typeof entry.payloadHash === 'string' &&
+            typeof entry.seenAt === 'string',
+        )
+        .slice(-5000)
+    : [];
   return {
     games: Array.isArray(parsed.games) ? parsed.games : DEFAULT_GAMES,
     purchases: Array.isArray(parsed.purchases) ? parsed.purchases : [],
@@ -505,6 +582,7 @@ function parseStoreJson(raw: string): StoreState {
       : [],
     passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
     webhookTestStatus,
+    webhookReplayEntries,
     analytics: sanitizeAnalyticsState(parsed.analytics),
   };
 }
@@ -530,6 +608,7 @@ function loadStore(): StoreState {
       revokedSessionIds: [],
       passkeys: [],
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
+      webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
     };
     writeAtomicJsonFile(STORE_FILE, initial);
@@ -555,6 +634,7 @@ function loadStore(): StoreState {
       revokedSessionIds: [],
       passkeys: [],
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
+      webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
     };
   }
@@ -579,6 +659,7 @@ function saveStore(state: StoreState) {
   const hasDurableData =
     state.games.length > 0 ||
     state.purchases.length > 0 ||
+    (state.webhookReplayEntries?.length ?? 0) > 0 ||
     Boolean(state.analytics && state.analytics.totals.pageViews > 0);
   if (hasDurableData || !fs.existsSync(STORE_BACKUP_FILE)) {
     writeAtomicJsonFile(STORE_BACKUP_FILE, state);
@@ -1166,8 +1247,9 @@ async function startServer() {
     const store = loadStore();
     const validExternalBase = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
     const status: IntegrationReadiness = {
-      payhipApiKeyConfigured: Boolean(process.env.PAYHIP_API_KEY?.trim()),
-      payhipWebhookSecretConfigured: Boolean(process.env.PAYHIP_WEBHOOK_SECRET?.trim()),
+      payhipWebhookEndpointReady: true,
+      payhipVerificationMode: 'payload_and_replay_validation',
+      payhipSignatureSupportedByAccount: false,
       payhipWebhookPath: '/api/webhooks/payhip',
       webhookTestStatus: store.webhookTestStatus,
       externalStorageConfigured: Boolean(validExternalBase),
@@ -1523,88 +1605,61 @@ async function startServer() {
     });
   });
 
-  // Server-Side Payhip Webhooks (Paid & Refunded) — Verifies signatures using PAYHIP_WEBHOOK_SECRET or PAYHIP_API_KEY
-  function timingSafeEqualHex(aHex: string, bHex: string): boolean {
-    const normalizedA = aHex.trim().toLowerCase();
-    const normalizedB = bHex.trim().toLowerCase();
-    if (!normalizedA || normalizedA.length !== normalizedB.length) return false;
-    const a = Buffer.from(normalizedA, 'utf8');
-    const b = Buffer.from(normalizedB, 'utf8');
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
-  }
+  // Server-Side Payhip Webhooks (Paid, Refunded, Subscription Lifecycle)
+  // Payhip's available account plan provides Webhook URLs without an API key or standalone signing secret.
+  // Protections enforced: strict payload validation, product ID/key/permalink matching, 24h stale-timestamp
+  // replay guard for unseen paid events, conflicting-transaction rejection, idempotency, rate limiting,
+  // monotonic refund tombstones, and Firebase verified-email download authorization.
+  const PAYHIP_WEBHOOK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const PAYHIP_WEBHOOK_MAX_FUTURE_MS = 15 * 60 * 1000;
+  const webhookRateByIp = new Map<string, number[]>();
 
-  function verifyPayhipSignature(
-    rawBody: string,
-    bodyObj: Record<string, unknown>,
-    headerSignature: string | undefined,
-  ): {valid: boolean; configured: boolean; method?: string; reason?: string} {
-    const webhookSecret = process.env.PAYHIP_WEBHOOK_SECRET?.trim() || '';
-    const apiKey = process.env.PAYHIP_API_KEY?.trim() || '';
-
-    if (!webhookSecret && !apiKey) {
-      return {
-        valid: false,
-        configured: false,
-        reason:
-          'Neither PAYHIP_WEBHOOK_SECRET nor PAYHIP_API_KEY is configured in server secrets.',
-      };
+  function checkWebhookRateLimit(req: Request): boolean {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (webhookRateByIp.get(ip) || []).filter((ts) => now - ts < 60_000);
+    if (recent.length >= 60) {
+      webhookRateByIp.set(ip, recent);
+      return false;
     }
-
-    const providedSignature =
-      (typeof headerSignature === 'string' ? headerSignature.trim() : '') ||
-      (typeof bodyObj?.signature === 'string' ? bodyObj.signature.trim() : '');
-
-    if (!providedSignature) {
-      return {
-        valid: false,
-        configured: true,
-        reason: 'Missing Payhip webhook signature (x-payhip-signature header or signature field).',
-      };
-    }
-
-    // 1) Check HMAC-SHA256 using PAYHIP_WEBHOOK_SECRET (supports raw request payload or parsed JSON)
-    if (webhookSecret) {
-      const candidates = [rawBody, JSON.stringify(bodyObj ?? {})].filter(Boolean);
-      for (const payloadStr of candidates) {
-        const expectedHmac = crypto
-          .createHmac('sha256', webhookSecret)
-          .update(payloadStr)
-          .digest('hex');
-        if (timingSafeEqualHex(providedSignature, expectedHmac)) {
-          return {valid: true, configured: true, method: 'hmac-sha256'};
+    recent.push(now);
+    webhookRateByIp.set(ip, recent);
+    if (webhookRateByIp.size > 1000) {
+      for (const [k, list] of webhookRateByIp.entries()) {
+        if (list.every((ts) => now - ts >= 60_000)) {
+          webhookRateByIp.delete(k);
         }
       }
     }
-
-    // 2) Check Payhip's native webhook signature: sha256(PAYHIP_API_KEY)
-    if (apiKey && providedSignature) {
-      const expectedApiKeyDigest = crypto.createHash('sha256').update(apiKey).digest('hex');
-      if (timingSafeEqualHex(providedSignature, expectedApiKeyDigest)) {
-        return {valid: true, configured: true, method: 'payhip-api-sha256'};
-      }
-    }
-
-    return {
-      valid: false,
-      configured: true,
-      reason: 'Invalid Payhip webhook signature.',
-    };
+    return true;
   }
 
-  function verifyPayhipWebhookRequest(req: Request) {
-    const rawBody = (req as RequestWithRawBody).rawBody || JSON.stringify(req.body ?? {});
-    const headerSig = req.headers['x-payhip-signature'] as string | undefined;
-    const bodyObj =
-      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    return verifyPayhipSignature(rawBody, bodyObj, headerSig);
+  function parseWebhookTimestampMs(rawDate: unknown): number | null {
+    if (typeof rawDate === 'number' && Number.isFinite(rawDate)) {
+      return rawDate < 1e12 ? rawDate * 1000 : rawDate;
+    }
+    if (typeof rawDate === 'string' && rawDate.trim()) {
+      const trimmed = rawDate.trim();
+      if (/^\d+(\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isFinite(num)) {
+          return num < 1e12 ? num * 1000 : num;
+        }
+      }
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+    return null;
   }
 
   function extractPayhipFields(body: Record<string, unknown>) {
     const payload =
-      body.payload && typeof body.payload === 'object'
+      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
         ? (body.payload as Record<string, unknown>)
         : body;
-    const email =
+    const rawEmail =
       (typeof payload.email === 'string' && payload.email.trim().toLowerCase()) ||
       (typeof payload.buyer_email === 'string' && payload.buyer_email.trim().toLowerCase()) ||
       (typeof payload.customer_email === 'string' && payload.customer_email.trim().toLowerCase()) ||
@@ -1614,12 +1669,29 @@ async function startServer() {
       items.length > 0 && items[0] && typeof items[0] === 'object'
         ? (items[0] as Record<string, unknown>)
         : null;
-    const productId =
-      (typeof payload.product_id === 'string' && payload.product_id.trim()) ||
-      (typeof payload.product_key === 'string' && payload.product_key.trim()) ||
-      (firstItem && typeof firstItem.product_id === 'string' ? firstItem.product_id.trim() : '') ||
-      (firstItem && typeof firstItem.product_key === 'string' ? firstItem.product_key.trim() : '') ||
-      '';
+
+    const itemProductId =
+      firstItem && typeof firstItem.product_id === 'string' ? firstItem.product_id.trim() : '';
+    const itemProductKey =
+      firstItem && typeof firstItem.product_key === 'string' ? firstItem.product_key.trim() : '';
+    const itemPermalinkSlug =
+      firstItem && typeof firstItem.product_permalink === 'string'
+        ? extractPayhipCheckoutSlug(firstItem.product_permalink)
+        : '';
+    const topProductId =
+      typeof payload.product_id === 'string' ? payload.product_id.trim() : '';
+    const topProductKey =
+      typeof payload.product_key === 'string' ? payload.product_key.trim() : '';
+
+    const productCandidates = Array.from(
+      new Set(
+        [topProductId, topProductKey, itemProductId, itemProductKey, itemPermalinkSlug].filter(
+          Boolean,
+        ),
+      ),
+    );
+    const productId = productCandidates[0] || '';
+
     const transactionId =
       (typeof payload.transaction_id === 'string' && payload.transaction_id.trim()) ||
       (typeof payload.sale_id === 'string' && payload.sale_id.trim()) ||
@@ -1629,96 +1701,276 @@ async function startServer() {
       (typeof payload.type === 'string' && payload.type.trim().toLowerCase()) ||
       (typeof payload.event === 'string' && payload.event.trim().toLowerCase()) ||
       '';
-    return {email, productId, transactionId, eventTypeRaw};
+    const eventTimestampMs = parseWebhookTimestampMs(
+      payload.date ?? payload.timestamp ?? payload.created_at,
+    );
+
+    return {
+      email: rawEmail,
+      productId,
+      productCandidates,
+      transactionId,
+      eventTypeRaw,
+      eventTimestampMs,
+    };
+  }
+
+  function classifyPayhipEventType(
+    eventTypeRaw: string,
+    defaultLifecycle?: 'paid' | 'refunded',
+  ): 'paid' | 'refunded' | null {
+    const ev = eventTypeRaw.trim().toLowerCase();
+    if (!ev) return defaultLifecycle ?? null;
+    if (
+      ev === 'refunded' ||
+      ev === 'refund' ||
+      ev === 'subscription.deleted' ||
+      ev === 'subscription.cancelled' ||
+      ev === 'subscription.canceled'
+    ) {
+      return 'refunded';
+    }
+    if (ev === 'paid' || ev === 'sale' || ev === 'subscription.created') {
+      return 'paid';
+    }
+    return null;
+  }
+
+  function isValidWebhookEmail(email: string): boolean {
+    return email.length >= 5 && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  }
+
+  function isValidWebhookTransactionId(transactionId: string): boolean {
+    return (
+      transactionId.length >= 2 &&
+      transactionId.length <= 128 &&
+      /^[A-Za-z0-9_.:-]+$/.test(transactionId)
+    );
+  }
+
+  function computeWebhookPayloadHash(
+    lifecycle: 'paid' | 'refunded',
+    transactionId: string,
+    email: string,
+    productId: string,
+  ): string {
+    return crypto
+      .createHash('sha256')
+      .update(`${lifecycle}|${transactionId.trim()}|${email.trim().toLowerCase()}|${productId.trim().toLowerCase()}`)
+      .digest('hex');
+  }
+
+  function recordWebhookReplayEntry(
+    store: StoreState,
+    lifecycle: 'paid' | 'refunded',
+    transactionId: string,
+    payloadHash: string,
+    seenAt: string,
+  ) {
+    if (!transactionId) return;
+    const key = `${lifecycle}:${transactionId.trim()}`;
+    const list = Array.isArray(store.webhookReplayEntries) ? [...store.webhookReplayEntries] : [];
+    const idx = list.findIndex((item) => item.key === key);
+    const entry: WebhookReplayEntry = {
+      key,
+      lifecycle,
+      transactionId: transactionId.trim(),
+      payloadHash,
+      seenAt,
+    };
+    if (idx >= 0) {
+      list[idx] = entry;
+    } else {
+      list.push(entry);
+    }
+    store.webhookReplayEntries = list.slice(-5000);
+  }
+
+  function validatePayhipPaidCandidate(
+    store: StoreState,
+    fields: ReturnType<typeof extractPayhipFields>,
+    nowMs: number,
+  ):
+    | {
+        ok: true;
+        matchedGame: StudioGameRecord | undefined;
+        duplicate: boolean;
+        existingIdx: number;
+        payloadHash: string;
+      }
+    | {ok: false; status: number; code: string; error: string} {
+    if (!isValidWebhookEmail(fields.email)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_WEBHOOK_EMAIL',
+        error: 'Missing or invalid customer email in Payhip paid webhook.',
+      };
+    }
+    if (!isValidWebhookTransactionId(fields.transactionId)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_TRANSACTION_ID',
+        error: 'Missing or invalid transaction id in Payhip paid webhook.',
+      };
+    }
+    if (!fields.productId) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'MISSING_PRODUCT_ID',
+        error: 'Missing Payhip product_id / product_key in paid webhook payload.',
+      };
+    }
+
+    const matchedGame = findMatchingGameByPayhipCandidates(store.games, fields.productCandidates);
+    const deterministicId = makeDeterministicPayhipId(fields.transactionId);
+    const existingIdx = store.purchases.findIndex(
+      (p) =>
+        p.id === deterministicId ||
+        (p.payhipTransactionId && p.payhipTransactionId.trim() === fields.transactionId),
+    );
+    const replayKey = `paid:${fields.transactionId}`;
+    const priorReplay = (store.webhookReplayEntries || []).find((r) => r.key === replayKey);
+
+    if (existingIdx >= 0) {
+      const existing = store.purchases[existingIdx];
+      const existingEmail = existing.customerEmail.trim().toLowerCase();
+      const emailDiffers =
+        Boolean(existingEmail) &&
+        !existingEmail.endsWith('@payhip.invalid') &&
+        existingEmail !== fields.email;
+      const existingProd = existing.payhipProductId.trim().toLowerCase();
+      const normalizedCandidates = fields.productCandidates.map((c) => c.toLowerCase());
+      const productDiffers =
+        Boolean(existingProd) &&
+        !normalizedCandidates.includes(existingProd) &&
+        !(matchedGame && existing.gameId === matchedGame.id);
+
+      if (emailDiffers || productDiffers) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'CONFLICTING_TRANSACTION_REPLAY',
+          error: 'Transaction ID conflicts with an existing recorded order.',
+        };
+      }
+    } else if (fields.eventTimestampMs !== null) {
+      if (fields.eventTimestampMs > nowMs + PAYHIP_WEBHOOK_MAX_FUTURE_MS) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_WEBHOOK_TIMESTAMP',
+          error: 'Webhook timestamp is too far in the future.',
+        };
+      }
+      if (nowMs - fields.eventTimestampMs > PAYHIP_WEBHOOK_MAX_AGE_MS) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_WEBHOOK_REPLAY',
+          error: 'Rejected stale unseen Payhip paid webhook older than 24 hours.',
+        };
+      }
+    }
+
+    const resolvedProductId = matchedGame?.payhipProductId?.trim() || fields.productId;
+    const payloadHash = computeWebhookPayloadHash(
+      'paid',
+      fields.transactionId,
+      fields.email,
+      resolvedProductId,
+    );
+    const duplicate = Boolean(
+      (existingIdx >= 0 &&
+        (store.purchases[existingIdx].status === 'verified' ||
+          store.purchases[existingIdx].status === 'refunded')) ||
+        (priorReplay && priorReplay.payloadHash === payloadHash),
+    );
+
+    return {ok: true, matchedGame, duplicate, existingIdx, payloadHash};
   }
 
   function processPayhipPaidEvent(req: Request, res: Response) {
-    const check = verifyPayhipWebhookRequest(req);
-    if (!check.valid) {
-      const store = loadStore();
-      store.webhookTestStatus = {
-        tested: true,
-        verified: false,
-        lastTestedAt: new Date().toISOString(),
-        lastEventType: 'paid',
-        lastMessage: check.reason || 'Webhook signature verification failed.',
-      };
-      saveStore(store);
-      res.status(check.configured ? 401 : 503).json({
+    if (!checkWebhookRateLimit(req)) {
+      res.status(429).json({
         accepted: false,
-        configured: check.configured,
-        message: check.reason,
+        code: 'WEBHOOK_RATE_LIMITED',
+        message: 'Too many webhook requests received.',
       });
       return;
     }
 
     const bodyObj =
-      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const {email, productId, transactionId} = extractPayhipFields(bodyObj);
-    if (!email || !productId || !transactionId) {
-      res.status(400).json({error: 'Missing required Payhip paid webhook fields (email, product_id, transaction_id).'});
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const fields = extractPayhipFields(bodyObj);
+    const store = loadStore();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const validation = validatePayhipPaidCandidate(store, fields, nowMs);
+
+    if (!validation.ok) {
+      res.status(validation.status).json({
+        accepted: false,
+        code: validation.code,
+        error: validation.error,
+      });
       return;
     }
 
-    const store = loadStore();
-    const nowIso = new Date().toISOString();
-    const prodLower = productId.trim().toLowerCase();
-    const matchedGame = store.games.find(
-      (g) => g.payhipProductId && g.payhipProductId.trim().toLowerCase() === prodLower,
-    );
-    const deterministicId = makeDeterministicPayhipId(transactionId);
-    const existingIdx = store.purchases.findIndex(
-      (p) =>
-        p.id === deterministicId ||
-        (p.payhipTransactionId && p.payhipTransactionId.trim() === transactionId),
-    );
+    const {matchedGame, duplicate, existingIdx, payloadHash} = validation;
+    const deterministicId = makeDeterministicPayhipId(fields.transactionId);
+    const resolvedProductId = matchedGame?.payhipProductId?.trim() || fields.productId;
     let entry: PurchaseLedgerRecord;
-    let duplicate = false;
 
     if (existingIdx >= 0) {
       const existing = store.purchases[existingIdx];
-      duplicate = existing.status === 'verified' || existing.status === 'refunded';
       if (existing.status === 'refunded') {
-        // Never allow duplicate/retried paid webhook to re-unlock a refunded transaction
+        // Never allow duplicate or retried paid webhook to re-unlock a refunded transaction
         entry = {
           ...existing,
           customerEmail:
             existing.customerEmail && !existing.customerEmail.endsWith('@payhip.invalid')
               ? existing.customerEmail
-              : email,
+              : fields.email,
           gameId:
             existing.gameId === 'unmapped' && matchedGame ? matchedGame.id : existing.gameId,
           gameTitle:
             existing.gameId === 'unmapped' && matchedGame
               ? matchedGame.title
               : existing.gameTitle,
-          payhipProductId: existing.payhipProductId || productId,
+          payhipProductId: existing.payhipProductId || resolvedProductId,
         };
         store.purchases[existingIdx] = entry;
       } else {
+        const nextStatus: PurchaseLedgerRecord['status'] =
+          matchedGame || existing.gameId !== 'unmapped' ? 'verified' : 'pending_verification';
         entry = {
           ...existing,
-          customerEmail: email,
+          customerEmail: fields.email,
           gameId: matchedGame?.id || existing.gameId,
           gameTitle: matchedGame?.title || existing.gameTitle,
-          payhipProductId: productId,
-          payhipTransactionId: transactionId,
-          status: 'verified',
+          payhipProductId: resolvedProductId || existing.payhipProductId,
+          payhipTransactionId: fields.transactionId,
+          status: nextStatus,
           source: 'payhip_webhook',
           updatedAt:
-            existing.status === 'verified' ? existing.updatedAt || existing.recordedAt : nowIso,
+            existing.status === nextStatus ? existing.updatedAt || existing.recordedAt : nowIso,
         };
         store.purchases[existingIdx] = entry;
       }
     } else {
       entry = {
         id: deterministicId,
-        customerEmail: email,
+        customerEmail: fields.email,
         gameId: matchedGame?.id || 'unmapped',
-        gameTitle: matchedGame?.title || `Payhip Product ${productId}`,
-        payhipProductId: productId,
-        payhipTransactionId: transactionId,
-        status: 'verified',
+        gameTitle: matchedGame?.title || `Payhip Product ${fields.productId}`,
+        payhipProductId: resolvedProductId,
+        payhipTransactionId: fields.transactionId,
+        status: matchedGame ? 'verified' : 'pending_verification',
         source: 'payhip_webhook',
         recordedAt: nowIso,
         updatedAt: nowIso,
@@ -1726,17 +1978,22 @@ async function startServer() {
       store.purchases.unshift(entry);
     }
 
+    recordWebhookReplayEntry(store, 'paid', fields.transactionId, payloadHash, nowIso);
     store.webhookTestStatus = {
       tested: true,
-      verified: true,
+      verified: false,
+      localSelfCheckPassed: store.webhookTestStatus.localSelfCheckPassed ?? false,
+      liveDeliveryReceived: true,
       lastTestedAt: nowIso,
       lastEventType: 'paid',
       lastMessage:
         entry.status === 'refunded'
-          ? `Ignored duplicate Payhip paid webhook for already-refunded order (${transactionId}).`
+          ? `Ignored duplicate Payhip paid webhook for already-refunded order (${fields.transactionId}).`
           : duplicate
-            ? `Idempotent duplicate Payhip paid webhook handled (${transactionId}) for ${entry.gameTitle}.`
-            : `Verified Payhip paid webhook (${check.method || 'signed'}) for ${entry.gameTitle}.`,
+            ? `Idempotent duplicate Payhip paid webhook handled (${fields.transactionId}) for ${entry.gameTitle}.`
+            : matchedGame
+              ? `Received Payhip paid webhook for ${entry.gameTitle} (payload, replay, and product-match validated; no Payhip API key signature available).`
+              : `Received Payhip paid webhook for unmapped product ${fields.productId}; saved as pending verification until mapped in Studio.`,
     };
     saveStore(store);
     res.status(200).json({
@@ -1750,52 +2007,56 @@ async function startServer() {
   }
 
   function processPayhipRefundedEvent(req: Request, res: Response) {
-    const check = verifyPayhipWebhookRequest(req);
-    if (!check.valid) {
-      const store = loadStore();
-      store.webhookTestStatus = {
-        tested: true,
-        verified: false,
-        lastTestedAt: new Date().toISOString(),
-        lastEventType: 'refunded',
-        lastMessage: check.reason || 'Webhook signature verification failed.',
-      };
-      saveStore(store);
-      res.status(check.configured ? 401 : 503).json({
+    if (!checkWebhookRateLimit(req)) {
+      res.status(429).json({
         accepted: false,
-        configured: check.configured,
-        message: check.reason,
+        code: 'WEBHOOK_RATE_LIMITED',
+        message: 'Too many webhook requests received.',
       });
       return;
     }
 
     const bodyObj =
-      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const {email, productId, transactionId} = extractPayhipFields(bodyObj);
-    if (!transactionId && !(email && productId)) {
-      res.status(400).json({error: 'Missing transaction_id (or email + product_id) in Payhip refund webhook.'});
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const fields = extractPayhipFields(bodyObj);
+    const hasTxn = Boolean(fields.transactionId);
+    const hasEmailAndProd = Boolean(
+      isValidWebhookEmail(fields.email) && fields.productId,
+    );
+    if (hasTxn && !isValidWebhookTransactionId(fields.transactionId)) {
+      res.status(400).json({error: 'Invalid transaction_id in Payhip refund webhook.'});
+      return;
+    }
+    if (!hasTxn && !hasEmailAndProd) {
+      res.status(400).json({
+        error: 'Missing transaction_id (or valid email + product_id) in Payhip refund webhook.',
+      });
       return;
     }
 
     const store = loadStore();
     const nowIso = new Date().toISOString();
-    const prodLower = productId.trim().toLowerCase();
-    const deterministicId = transactionId ? makeDeterministicPayhipId(transactionId) : '';
+    const normalizedCandidates = fields.productCandidates.map((c) => c.toLowerCase());
+    const deterministicId = fields.transactionId
+      ? makeDeterministicPayhipId(fields.transactionId)
+      : '';
     let updated = 0;
     let alreadyRefunded = 0;
 
     store.purchases = store.purchases.map((p) => {
       const matchesTxn = Boolean(
-        transactionId &&
+        fields.transactionId &&
           (p.id === deterministicId ||
-            (p.payhipTransactionId && p.payhipTransactionId.trim() === transactionId)),
+            (p.payhipTransactionId && p.payhipTransactionId.trim() === fields.transactionId)),
       );
       const matchesOrder = Boolean(
-        !transactionId &&
-          email &&
-          prodLower &&
-          p.customerEmail.trim().toLowerCase() === email &&
-          p.payhipProductId.trim().toLowerCase() === prodLower,
+        !fields.transactionId &&
+          fields.email &&
+          normalizedCandidates.length > 0 &&
+          p.customerEmail.trim().toLowerCase() === fields.email &&
+          normalizedCandidates.includes(p.payhipProductId.trim().toLowerCase()),
       );
       if (matchesTxn || matchesOrder) {
         if (p.status === 'refunded') {
@@ -1815,20 +2076,20 @@ async function startServer() {
     });
 
     // If refund arrives out-of-order (before paid webhook or before cloud hydration), create a refunded tombstone
-    if (updated === 0 && alreadyRefunded === 0 && transactionId) {
-      const matchedGame = prodLower
-        ? store.games.find(
-            (g) => g.payhipProductId && g.payhipProductId.trim().toLowerCase() === prodLower,
-          )
-        : undefined;
+    if (updated === 0 && alreadyRefunded === 0 && fields.transactionId) {
+      const matchedGame = findMatchingGameByPayhipCandidates(
+        store.games,
+        fields.productCandidates,
+      );
       store.purchases.unshift({
         id: deterministicId,
-        customerEmail: email || 'refunded-order@payhip.invalid',
+        customerEmail: fields.email || 'refunded-order@payhip.invalid',
         gameId: matchedGame?.id || 'unmapped',
         gameTitle:
-          matchedGame?.title || (productId ? `Payhip Product ${productId}` : 'Refunded Payhip Order'),
-        payhipProductId: productId,
-        payhipTransactionId: transactionId,
+          matchedGame?.title ||
+          (fields.productId ? `Payhip Product ${fields.productId}` : 'Refunded Payhip Order'),
+        payhipProductId: matchedGame?.payhipProductId || fields.productId,
+        payhipTransactionId: fields.transactionId,
         status: 'refunded',
         source: 'payhip_webhook',
         recordedAt: nowIso,
@@ -1838,12 +2099,27 @@ async function startServer() {
       updated = 1;
     }
 
+    if (fields.transactionId) {
+      const payloadHash = computeWebhookPayloadHash(
+        'refunded',
+        fields.transactionId,
+        fields.email,
+        fields.productId,
+      );
+      recordWebhookReplayEntry(store, 'refunded', fields.transactionId, payloadHash, nowIso);
+    }
+
     store.webhookTestStatus = {
       tested: true,
-      verified: true,
+      verified: false,
+      localSelfCheckPassed: store.webhookTestStatus.localSelfCheckPassed ?? false,
+      liveDeliveryReceived: true,
       lastTestedAt: nowIso,
       lastEventType: 'refunded',
-      lastMessage: `Verified Payhip refunded webhook (${check.method || 'signed'}); revoked ${updated} record(s).`,
+      lastMessage:
+        updated === 0 && alreadyRefunded > 0
+          ? `Idempotent duplicate Payhip refund webhook handled; ${alreadyRefunded} order(s) already revoked.`
+          : `Processed Payhip refund webhook and revoked ${updated} record(s).`,
     };
     saveStore(store);
     res.status(200).json({
@@ -1854,16 +2130,19 @@ async function startServer() {
     });
   }
 
-  // Unified Payhip Webhook URL (handles both `paid` and `refunded` events)
+  // Unified Payhip Webhook URL (handles paid, refunded, subscription.created, subscription.deleted)
   app.post('/api/webhooks/payhip', (req, res) => {
     const bodyObj =
-      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
     const {eventTypeRaw} = extractPayhipFields(bodyObj);
-    if (eventTypeRaw.includes('refund')) {
+    const classification = classifyPayhipEventType(eventTypeRaw, 'paid');
+    if (classification === 'refunded') {
       processPayhipRefundedEvent(req, res);
       return;
     }
-    if (!eventTypeRaw || eventTypeRaw.includes('paid') || eventTypeRaw.includes('sale') || eventTypeRaw.includes('subscription')) {
+    if (classification === 'paid') {
       processPayhipPaidEvent(req, res);
       return;
     }
@@ -1873,75 +2152,62 @@ async function startServer() {
   app.post('/api/webhooks/payhip/paid', processPayhipPaidEvent);
   app.post('/api/webhooks/payhip/refunded', processPayhipRefundedEvent);
 
-  // Protected Owner Studio self-test for Payhip webhook signature verification (does NOT simulate fake customer unlocks)
+  // Protected Owner Studio non-mutating self-check of Payhip webhook validation, product matching, replay guard & refund routing
   app.post('/api/studio/payhip/test-webhook', requireStudioAuth, (_req, res) => {
     const store = loadStore();
-    const webhookSecret = process.env.PAYHIP_WEBHOOK_SECRET?.trim() || '';
-    const apiKey = process.env.PAYHIP_API_KEY?.trim() || '';
-    const testedAt = new Date().toISOString();
+    const nowMs = Date.now();
+    const testedAt = new Date(nowMs).toISOString();
+    const selftestTxn = `selftest_${crypto.randomUUID()}`;
 
-    if (!webhookSecret && !apiKey) {
-      const status: WebhookTestStatus = {
-        tested: true,
-        verified: false,
-        lastTestedAt: testedAt,
-        lastEventType: 'paid',
-        lastMessage:
-          'Signature test failed cleanly: configure PAYHIP_WEBHOOK_SECRET or PAYHIP_API_KEY in server secrets before activating Payhip webhooks.',
-      };
-      store.webhookTestStatus = status;
-      saveStore(store);
-      res.status(200).json({webhookTestStatus: status});
-      return;
-    }
-
-    const samplePayloadObj = {
+    const samplePaidFields = extractPayhipFields({
       type: 'paid',
       email: 'webhook-selftest@adventureforge.invalid',
+      date: Math.floor(nowMs / 1000),
+      id: selftestTxn,
+      items: [{product_id: '999999', product_key: 'selftest', quantity: '1'}],
+    });
+    const validPaidCheck = validatePayhipPaidCandidate(store, samplePaidFields, nowMs);
+
+    const stalePaidFields = extractPayhipFields({
+      type: 'paid',
+      email: 'webhook-selftest@adventureforge.invalid',
+      date: Math.floor((nowMs - 48 * 60 * 60 * 1000) / 1000),
+      id: `${selftestTxn}_stale`,
+      items: [{product_id: '999999', product_key: 'selftest', quantity: '1'}],
+    });
+    const staleRejectedCheck = validatePayhipPaidCandidate(store, stalePaidFields, nowMs);
+
+    const badEmailFields = extractPayhipFields({
+      type: 'paid',
+      email: 'not-an-email',
+      date: Math.floor(nowMs / 1000),
+      id: `${selftestTxn}_bad_email`,
       product_id: 'selftest',
-      transaction_id: `selftest_${crypto.randomUUID()}`,
-    };
-    const sampleRaw = JSON.stringify(samplePayloadObj);
-    const sig = webhookSecret
-      ? crypto.createHmac('sha256', webhookSecret).update(sampleRaw).digest('hex')
-      : crypto.createHash('sha256').update(apiKey).digest('hex');
+    });
+    const badEmailRejectedCheck = validatePayhipPaidCandidate(store, badEmailFields, nowMs);
 
-    const checkPaid = verifyPayhipSignature(
-      sampleRaw,
-      {...samplePayloadObj, signature: sig},
-      webhookSecret ? sig : undefined,
-    );
+    const refundRoutingOk =
+      classifyPayhipEventType('refunded') === 'refunded' &&
+      classifyPayhipEventType('subscription.deleted') === 'refunded' &&
+      classifyPayhipEventType('paid') === 'paid' &&
+      classifyPayhipEventType('subscription.created') === 'paid';
 
-    const sampleRefundObj = {
-      type: 'refunded',
-      transaction_id: samplePayloadObj.transaction_id,
-    };
-    const refundRaw = JSON.stringify(sampleRefundObj);
-    const refundSig = webhookSecret
-      ? crypto.createHmac('sha256', webhookSecret).update(refundRaw).digest('hex')
-      : crypto.createHash('sha256').update(apiKey).digest('hex');
+    const passedAll =
+      validPaidCheck.ok &&
+      !staleRejectedCheck.ok &&
+      !badEmailRejectedCheck.ok &&
+      refundRoutingOk;
 
-    const checkRefund = verifyPayhipSignature(
-      refundRaw,
-      {...sampleRefundObj, signature: refundSig},
-      webhookSecret ? refundSig : undefined,
-    );
-
-    const checkTampered = verifyPayhipSignature(
-      sampleRaw,
-      {...samplePayloadObj, signature: '0'.repeat(64)},
-      '0'.repeat(64),
-    );
-
-    const passedAll = checkPaid.valid && checkRefund.valid && !checkTampered.valid;
     const status: WebhookTestStatus = {
       tested: true,
-      verified: passedAll,
+      verified: false,
+      localSelfCheckPassed: passedAll,
+      liveDeliveryReceived: store.webhookTestStatus.liveDeliveryReceived ?? false,
       lastTestedAt: testedAt,
       lastEventType: 'paid',
       lastMessage: passedAll
-        ? `Webhook signature verification passed (${checkPaid.method}) for paid & refunded events; invalid signatures rejected.`
-        : 'Webhook signature self-test failed verification.',
+        ? 'Local handler self-check passed: payload validation, product-key parsing, stale replay rejection, and refund/cancellation routing work. Send a real Payhip checkout or refund to confirm live delivery.'
+        : 'Local webhook handler self-check failed validation checks.',
     };
     store.webhookTestStatus = status;
     saveStore(store);
@@ -3633,6 +3899,30 @@ async function startServer() {
   // Vite middleware in dev, static dist in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    app.get('/manifest.webmanifest', (_req, res) => {
+      res.type('application/manifest+json').json({
+        id: '/',
+        name: 'Adventure Forge Games Hub',
+        short_name: 'AdvForge',
+        description:
+          'Curated download-and-install storefront, customer library, and owner studio for Adventure Forge independent games.',
+        theme_color: '#07080A',
+        background_color: '#07080A',
+        display: 'standalone',
+        start_url: '/',
+        scope: '/',
+        icons: [
+          {src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any'},
+          {src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any'},
+          {
+            src: '/pwa-maskable-512x512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'maskable',
+          },
+        ],
+      });
+    });
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const allowedHosts = [
       '.run.app',
@@ -3655,8 +3945,7 @@ async function startServer() {
       server: {
         middlewareMode: true,
         allowedHosts,
-        hmr: !hmrDisabled,
-        ws: {server: httpServer},
+        hmr: hmrDisabled ? false : {server: httpServer},
       },
       appType: 'spa',
     });

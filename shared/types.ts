@@ -81,6 +81,8 @@ export interface PurchaseLedgerRecord {
 export interface WebhookTestStatus {
   tested: boolean;
   verified: boolean;
+  localSelfCheckPassed?: boolean;
+  liveDeliveryReceived?: boolean;
   lastTestedAt: string | null;
   lastEventType: 'paid' | 'refunded' | null;
   lastMessage: string;
@@ -113,8 +115,9 @@ export interface CustomerPurchaseMatch {
 }
 
 export interface IntegrationReadiness {
-  payhipApiKeyConfigured: boolean;
-  payhipWebhookSecretConfigured: boolean;
+  payhipWebhookEndpointReady: boolean;
+  payhipVerificationMode: 'payload_and_replay_validation';
+  payhipSignatureSupportedByAccount: boolean;
   payhipWebhookPath: string;
   webhookTestStatus: WebhookTestStatus;
   externalStorageConfigured: boolean;

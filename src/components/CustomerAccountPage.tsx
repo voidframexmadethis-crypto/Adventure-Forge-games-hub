@@ -868,9 +868,9 @@ export function CustomerAccountPage({
                 <dd className={isVerified ? 'text-emerald-400' : 'text-amber-300'}>
                   {isVerified
                     ? `Active (${customerUser?.email})`
-                    : integrations?.payhipWebhookSecretConfigured
-                      ? 'Awaiting Verified Customer Sign-In'
-                      : 'Webhook Ready (Sign In & Verify Email)'}
+                    : integrations?.payhipWebhookEndpointReady !== false
+                      ? 'Webhook Ready (Sign In & Verify Email)'
+                      : 'Awaiting Verified Customer Sign-In'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">

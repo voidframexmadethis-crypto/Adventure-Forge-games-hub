@@ -50,10 +50,20 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
+      {
+        name: 'dev-manifest-link',
+        apply: 'serve',
+        transformIndexHtml(html: string): string {
+          if (html.includes('rel="manifest"')) return html;
+          return html.replace(
+            '</head>',
+            '  <link rel="manifest" href="/manifest.webmanifest" />\n  </head>',
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

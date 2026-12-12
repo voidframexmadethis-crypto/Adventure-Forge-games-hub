@@ -278,7 +278,15 @@ export function OwnerStudioPage({
       (cloudUser.email || '').toLowerCase() === STUDIO_OWNER_CLOUD_EMAIL,
   );
 
-  const readPendingCloudQueue = useCallback(() => {
+  type PendingCloudQueue = {
+    gameIds: string[];
+    deletedGameIds: string[];
+    purchaseIds: string[];
+    gamesById?: Record<string, StudioGameRecord>;
+    purchasesById?: Record<string, PurchaseLedgerRecord>;
+  };
+
+  const readPendingCloudQueue = useCallback((): PendingCloudQueue => {
     try {
       const raw = localStorage.getItem('af_pending_cloud_sync_v1');
       if (raw) {
@@ -286,34 +294,64 @@ export function OwnerStudioPage({
           gameIds?: unknown;
           deletedGameIds?: unknown;
           purchaseIds?: unknown;
+          gamesById?: unknown;
+          purchasesById?: unknown;
         };
+        const gamesById =
+          parsed.gamesById && typeof parsed.gamesById === 'object' && !Array.isArray(parsed.gamesById)
+            ? (parsed.gamesById as Record<string, StudioGameRecord>)
+            : {};
+        const purchasesById =
+          parsed.purchasesById &&
+          typeof parsed.purchasesById === 'object' &&
+          !Array.isArray(parsed.purchasesById)
+            ? (parsed.purchasesById as Record<string, PurchaseLedgerRecord>)
+            : {};
         return {
           gameIds: Array.isArray(parsed.gameIds) ? parsed.gameIds.map(String) : [],
           deletedGameIds: Array.isArray(parsed.deletedGameIds)
             ? parsed.deletedGameIds.map(String)
             : [],
           purchaseIds: Array.isArray(parsed.purchaseIds) ? parsed.purchaseIds.map(String) : [],
+          gamesById,
+          purchasesById,
         };
       }
     } catch {
       // Fallback to empty queue
     }
-    return {gameIds: [] as string[], deletedGameIds: [] as string[], purchaseIds: [] as string[]};
+    return {
+      gameIds: [],
+      deletedGameIds: [],
+      purchaseIds: [],
+      gamesById: {},
+      purchasesById: {},
+    };
   }, []);
 
-  const writePendingCloudQueue = useCallback(
-    (queue: {gameIds: string[]; deletedGameIds: string[]; purchaseIds: string[]}) => {
-      try {
-        localStorage.setItem('af_pending_cloud_sync_v1', JSON.stringify(queue));
-      } catch {
-        // Ignore storage quota issues
-      }
-      setCloudPendingCount(
-        queue.gameIds.length + queue.deletedGameIds.length + queue.purchaseIds.length,
-      );
-    },
-    [],
-  );
+  const writePendingCloudQueue = useCallback((queue: PendingCloudQueue) => {
+    const normalized: PendingCloudQueue = {
+      gameIds: queue.gameIds,
+      deletedGameIds: queue.deletedGameIds,
+      purchaseIds: queue.purchaseIds,
+      ...(queue.gamesById && Object.keys(queue.gamesById).length > 0
+        ? {gamesById: queue.gamesById}
+        : {}),
+      ...(queue.purchasesById && Object.keys(queue.purchasesById).length > 0
+        ? {purchasesById: queue.purchasesById}
+        : {}),
+    };
+    try {
+      localStorage.setItem('af_pending_cloud_sync_v1', JSON.stringify(normalized));
+    } catch {
+      // Ignore storage quota issues
+    }
+    setCloudPendingCount(
+      normalized.gameIds.length +
+        normalized.deletedGameIds.length +
+        normalized.purchaseIds.length,
+    );
+  }, []);
 
   const pushGameToCloudWithQueue = useCallback(
     async (game: StudioGameRecord): Promise<boolean> => {
@@ -321,10 +359,13 @@ export function OwnerStudioPage({
       try {
         await saveGameToCloud(game);
         const q = readPendingCloudQueue();
-        if (q.gameIds.includes(game.id)) {
+        if (q.gameIds.includes(game.id) || q.gamesById?.[game.id]) {
+          const nextGamesById = {...(q.gamesById || {})};
+          delete nextGamesById[game.id];
           writePendingCloudQueue({
             ...q,
             gameIds: q.gameIds.filter((id) => id !== game.id),
+            gamesById: nextGamesById,
           });
         }
         setLastCloudSyncedAt(new Date().toISOString());
@@ -332,9 +373,12 @@ export function OwnerStudioPage({
         return true;
       } catch (err) {
         const q = readPendingCloudQueue();
-        if (!q.gameIds.includes(game.id)) {
-          writePendingCloudQueue({...q, gameIds: [...q.gameIds, game.id]});
-        }
+        const nextGamesById = {...(q.gamesById || {}), [game.id]: game};
+        writePendingCloudQueue({
+          ...q,
+          gameIds: q.gameIds.includes(game.id) ? q.gameIds : [...q.gameIds, game.id],
+          gamesById: nextGamesById,
+        });
         setCloudError(
           err instanceof Error
             ? `Cloud sync deferred for “${game.title}” (will retry): ${err.message}`
@@ -352,22 +396,28 @@ export function OwnerStudioPage({
       try {
         await deleteGameFromCloud(gameId);
         const q = readPendingCloudQueue();
+        const nextGamesById = {...(q.gamesById || {})};
+        delete nextGamesById[gameId];
         writePendingCloudQueue({
           ...q,
           gameIds: q.gameIds.filter((id) => id !== gameId),
           deletedGameIds: q.deletedGameIds.filter((id) => id !== gameId),
+          gamesById: nextGamesById,
         });
         setLastCloudSyncedAt(new Date().toISOString());
         setCloudError(null);
         return true;
       } catch (err) {
         const q = readPendingCloudQueue();
+        const nextGamesById = {...(q.gamesById || {})};
+        delete nextGamesById[gameId];
         writePendingCloudQueue({
           ...q,
           gameIds: q.gameIds.filter((id) => id !== gameId),
           deletedGameIds: q.deletedGameIds.includes(gameId)
             ? q.deletedGameIds
             : [...q.deletedGameIds, gameId],
+          gamesById: nextGamesById,
         });
         setCloudError(
           err instanceof Error
@@ -386,10 +436,13 @@ export function OwnerStudioPage({
       try {
         await savePurchaseToCloud(purchase);
         const q = readPendingCloudQueue();
-        if (q.purchaseIds.includes(purchase.id)) {
+        if (q.purchaseIds.includes(purchase.id) || q.purchasesById?.[purchase.id]) {
+          const nextPurchasesById = {...(q.purchasesById || {})};
+          delete nextPurchasesById[purchase.id];
           writePendingCloudQueue({
             ...q,
             purchaseIds: q.purchaseIds.filter((id) => id !== purchase.id),
+            purchasesById: nextPurchasesById,
           });
         }
         setLastCloudSyncedAt(new Date().toISOString());
@@ -397,9 +450,14 @@ export function OwnerStudioPage({
         return true;
       } catch (err) {
         const q = readPendingCloudQueue();
-        if (!q.purchaseIds.includes(purchase.id)) {
-          writePendingCloudQueue({...q, purchaseIds: [...q.purchaseIds, purchase.id]});
-        }
+        const nextPurchasesById = {...(q.purchasesById || {}), [purchase.id]: purchase};
+        writePendingCloudQueue({
+          ...q,
+          purchaseIds: q.purchaseIds.includes(purchase.id)
+            ? q.purchaseIds
+            : [...q.purchaseIds, purchase.id],
+          purchasesById: nextPurchasesById,
+        });
         setCloudError(
           err instanceof Error
             ? `Purchase cloud sync deferred (will retry): ${err.message}`
@@ -543,17 +601,24 @@ export function OwnerStudioPage({
       try {
         // 1. Flush any deferred cloud deletes or pending local writes first
         const queue = readPendingCloudQueue();
+        let flushedAnyDeletes = false;
         if (queue.deletedGameIds.length > 0) {
           const remainingDeletes: string[] = [];
           for (const deletedId of queue.deletedGameIds) {
             try {
               await deleteGameFromCloud(deletedId);
+              flushedAnyDeletes = true;
             } catch {
               remainingDeletes.push(deletedId);
             }
           }
+          const nextGamesById = {...(queue.gamesById || {})};
+          remainingDeletes.forEach((id) => {
+            delete nextGamesById[id];
+          });
           queue.deletedGameIds = remainingDeletes;
           queue.gameIds = queue.gameIds.filter((id) => !remainingDeletes.includes(id));
+          queue.gamesById = nextGamesById;
           writePendingCloudQueue(queue);
         }
 
@@ -575,18 +640,27 @@ export function OwnerStudioPage({
         setCustomerPageIndex(0);
         setCustomerCursorStack([null]);
 
-        // Exclude any games still awaiting deferred cloud deletion
-        const pendingDeleteSet = new Set(readPendingCloudQueue().deletedGameIds);
-        const filteredCloudGames = cloudGames.filter((g) => !pendingDeleteSet.has(g.id));
+        // Exclude any games still awaiting deferred cloud deletion and include queued snapshots so deferred writes survive server restarts
+        const freshQueue = readPendingCloudQueue();
+        const pendingDeleteSet = new Set(freshQueue.deletedGameIds);
+        const queuedGameSnapshots = Object.values(freshQueue.gamesById || {}).filter(
+          (g) => !pendingDeleteSet.has(g.id),
+        );
+        const queuedPurchaseSnapshots = Object.values(freshQueue.purchasesById || {});
+        const filteredCloudGames = [
+          ...cloudGames.filter((g) => !pendingDeleteSet.has(g.id)),
+          ...queuedGameSnapshots,
+        ];
+        const combinedCloudPurchases = [...cloudPurchases, ...queuedPurchaseSnapshots];
 
-        // 2. Bidirectionally merge cloud games & purchases with the server runtime store
+        // 2. Bidirectionally merge cloud games & purchases (plus queued snapshots) with the server runtime store
         const syncRes = await fetch('/api/studio/sync-from-cloud', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${studioToken}`,
           },
-          body: JSON.stringify({games: filteredCloudGames, purchases: cloudPurchases}),
+          body: JSON.stringify({games: filteredCloudGames, purchases: combinedCloudPurchases}),
         });
         if (syncRes.status === 401) {
           onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -613,8 +687,11 @@ export function OwnerStudioPage({
         const queuedGameSet = new Set(currentQueue.gameIds);
         const queuedPurchaseSet = new Set(currentQueue.purchaseIds);
 
-        const cloudGameById = new Map(filteredCloudGames.map((g) => [g.id, g]));
+        const cloudGameById = new Map(
+          cloudGames.filter((g) => !pendingDeleteSet.has(g.id)).map((g) => [g.id, g]),
+        );
         const nextQueuedGames = new Set<string>();
+        const nextQueuedGamesById: Record<string, StudioGameRecord> = {};
         for (const game of mergedGames) {
           const remote = cloudGameById.get(game.id);
           const localTs = Date.parse(game.updatedAt) || 0;
@@ -624,12 +701,14 @@ export function OwnerStudioPage({
               await saveGameToCloud(game);
             } catch {
               nextQueuedGames.add(game.id);
+              nextQueuedGamesById[game.id] = game;
             }
           }
         }
 
         const cloudPurchaseById = new Map(cloudPurchases.map((p) => [p.id, p]));
         const nextQueuedPurchases = new Set<string>();
+        const nextQueuedPurchasesById: Record<string, PurchaseLedgerRecord> = {};
         for (const purchase of mergedPurchases) {
           const remote = cloudPurchaseById.get(purchase.id);
           const localTs = Date.parse(purchase.updatedAt || purchase.recordedAt) || 0;
@@ -646,6 +725,7 @@ export function OwnerStudioPage({
               await savePurchaseToCloud(purchase);
             } catch {
               nextQueuedPurchases.add(purchase.id);
+              nextQueuedPurchasesById[purchase.id] = purchase;
             }
           }
         }
@@ -654,6 +734,8 @@ export function OwnerStudioPage({
           gameIds: Array.from(nextQueuedGames),
           deletedGameIds: currentQueue.deletedGameIds,
           purchaseIds: Array.from(nextQueuedPurchases),
+          gamesById: nextQueuedGamesById,
+          purchasesById: nextQueuedPurchasesById,
         });
 
         // 4. Sync analytics bidirectionally (safe merge after restart + preserves post-reset baseline)
@@ -699,7 +781,7 @@ export function OwnerStudioPage({
           }
         }
 
-        if ((syncData.mergedGamesCount ?? 0) > 0) {
+        if ((syncData.mergedGamesCount ?? 0) > 0 || flushedAnyDeletes) {
           await onRefreshCatalog();
         }
         const nowIso = new Date().toISOString();
@@ -776,6 +858,7 @@ export function OwnerStudioPage({
   const handleResetAnalytics = async () => {
     if (!studioToken) return;
     setAnalyticsError(null);
+    let resetSnapshot: LiveAnalyticsSummary | null = null;
     try {
       const res = await fetch('/api/studio/analytics/reset', {
         method: 'POST',
@@ -790,15 +873,28 @@ export function OwnerStudioPage({
         setAnalyticsError(data.error || 'Could not reset analytics counters.');
         return;
       }
+      resetSnapshot = data.analytics;
       setAnalyticsData(data.analytics);
-      if (isVerifiedOwnerCloudUser()) {
-        await saveAnalyticsSnapshotToCloud(data.analytics);
-        setLastCloudSyncedAt(new Date().toISOString());
-      }
-      setStudioStatus('Live analytics counters reset to 0.');
     } catch {
       setAnalyticsError('Network error while resetting analytics.');
+      return;
     }
+
+    if (resetSnapshot && isVerifiedOwnerCloudUser()) {
+      try {
+        await saveAnalyticsSnapshotToCloud(resetSnapshot);
+        setLastCloudSyncedAt(new Date().toISOString());
+        setCloudError(null);
+      } catch (err) {
+        setCloudError(
+          err instanceof Error
+            ? `Analytics reset locally, but Cloud Firestore backup failed: ${err.message}`
+            : 'Analytics reset locally, but Cloud Firestore backup failed. Click Sync Cloud Now to retry.',
+        );
+        return;
+      }
+    }
+    setStudioStatus('Live analytics counters reset to 0.');
   };
 
   useEffect(() => {
@@ -3140,7 +3236,7 @@ export function OwnerStudioPage({
               </h2>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Payhip is used ONLY for checkout and webhook verification (<span className="font-mono text-zinc-200">PAYHIP_API_KEY</span>, <span className="font-mono text-zinc-200">PAYHIP_WEBHOOK_SECRET</span>). Store all game ZIP/PWA archives in your external storage (<span className="font-mono text-zinc-200">OWNER_STORAGE_BASE_URL</span>, <span className="font-mono text-zinc-200">OWNER_STORAGE_SIGNING_SECRET</span>).
+              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks (no Payhip API key or signing secret required). Store all game ZIP/PWA archives in your external storage (<span className="font-mono text-zinc-200">OWNER_STORAGE_BASE_URL</span>, <span className="font-mono text-zinc-200">OWNER_STORAGE_SIGNING_SECRET</span>).
             </p>
             <dl className="divide-y divide-white/[0.07] text-xs">
               <div className="py-3 flex justify-between gap-4">
@@ -3150,31 +3246,29 @@ export function OwnerStudioPage({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Webhook Connection Test</dt>
+                <dt className="text-zinc-400">Webhook Handler &amp; Delivery</dt>
                 <dd
                   className={
-                    integrations?.webhookTestStatus?.verified
+                    integrations?.webhookTestStatus?.liveDeliveryReceived
                       ? 'text-emerald-400 font-medium'
-                      : 'text-amber-300'
+                      : integrations?.webhookTestStatus?.localSelfCheckPassed
+                        ? 'text-sky-300 font-medium'
+                        : 'text-amber-300'
                   }
                 >
-                  {integrations?.webhookTestStatus?.verified
-                    ? 'Verified'
-                    : integrations?.webhookTestStatus?.tested
-                      ? 'Tested (Action Needed)'
-                      : 'Not Tested Yet'}
+                  {integrations?.webhookTestStatus?.liveDeliveryReceived
+                    ? 'Live Payhip Event Received (Payload Validated)'
+                    : integrations?.webhookTestStatus?.localSelfCheckPassed
+                      ? 'Local Self-Check Passed (Awaiting Live Payhip Event)'
+                      : integrations?.webhookTestStatus?.tested
+                        ? 'Self-Check Failed'
+                        : 'Not Tested Yet'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Payhip API Key</dt>
-                <dd className={integrations?.payhipApiKeyConfigured ? 'text-emerald-400' : 'text-amber-300'}>
-                  {integrations?.payhipApiKeyConfigured ? 'Configured on Server' : 'Not Configured'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Webhook Secret</dt>
-                <dd className={integrations?.payhipWebhookSecretConfigured ? 'text-emerald-400' : 'text-amber-300'}>
-                  {integrations?.payhipWebhookSecretConfigured ? 'Configured on Server' : 'Not Configured'}
+                <dt className="text-zinc-400">Webhook Protection Mode</dt>
+                <dd className="text-sky-300 text-right">
+                  Payload, Replay &amp; Product Match (No API Key Signature)
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">

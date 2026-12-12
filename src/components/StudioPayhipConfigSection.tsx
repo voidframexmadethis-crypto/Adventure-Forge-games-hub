@@ -99,9 +99,12 @@ export function StudioPayhipConfigSection({
   const webhookStatus = integrations?.webhookTestStatus ?? {
     tested: false,
     verified: false,
+    localSelfCheckPassed: false,
+    liveDeliveryReceived: false,
     lastTestedAt: null,
     lastEventType: null,
-    lastMessage: 'Webhook signature verification has not been tested yet.',
+    lastMessage:
+      'Webhook endpoint ready (/api/webhooks/payhip). Local handler self-check has not been run yet.',
   };
 
   const handleCopyWebhookUrl = async () => {
@@ -135,24 +138,20 @@ export function StudioPayhipConfigSection({
         onUnauthorized();
         return;
       }
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const data = (await res.json()) as {
         webhookTestStatus?: IntegrationReadiness['webhookTestStatus'];
         error?: string;
       };
       await onRefreshAll();
       if (!res.ok) {
-        onStatusMessage(data.error || 'Webhook verification test could not complete.');
+        onStatusMessage(data.error || 'Webhook self-check could not complete.');
         return;
       }
       onStatusMessage(
-        data.webhookTestStatus?.lastMessage || 'Webhook verification test completed.',
+        data.webhookTestStatus?.lastMessage || 'Local webhook handler self-check completed.',
       );
     } catch {
-      onStatusMessage('Network error running Payhip webhook test.');
+      onStatusMessage('Network error running Payhip webhook handler self-check.');
     } finally {
       setTestingWebhook(false);
     }
@@ -199,10 +198,6 @@ export function StudioPayhipConfigSection({
           pricePlaceholder: draft.pricePlaceholder.trim(),
         }),
       });
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
       if (res.status === 401) {
         onUnauthorized();
         return;
@@ -262,10 +257,6 @@ export function StudioPayhipConfigSection({
         onUnauthorized();
         return;
       }
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
       if (!res.ok || !data.game) {
         onStatusMessage(data.error || 'Could not create game Payhip configuration.');
@@ -295,19 +286,19 @@ export function StudioPayhipConfigSection({
 
   return (
     <div className="space-y-6">
-      {/* 1. Payhip Webhook Connection & Signature Verification */}
+      {/* 1. Payhip Webhook Connection & Payload Validation */}
       <section className="rounded-3xl border border-white/[0.08] bg-[#0E1116] p-5 sm:p-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-1.5">
             <p className="text-xs font-medium text-amber-300 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>Checkout &amp; Payment Verification Only</span>
+              <span>Checkout &amp; Payment Webhook Integration</span>
             </p>
             <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
               Payhip Connection &amp; Webhook URL
             </h2>
             <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed max-w-2xl">
-              Payhip handles payment checkout and signed <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks only. Never upload game ZIP files to Payhip—keep all packages in your external download storage URLs.
+              Payhip handles payment checkout and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks only. Never upload game ZIP files to Payhip—keep all packages in your external download storage URLs.
             </p>
           </div>
 
@@ -318,7 +309,7 @@ export function StudioPayhipConfigSection({
             className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-60 px-4 text-sm font-semibold text-sky-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 shrink-0 ${testingWebhook ? 'animate-spin' : ''}`} />
-            <span>{testingWebhook ? 'Testing...' : 'Test Webhook Connection'}</span>
+            <span>{testingWebhook ? 'Running Self-Check...' : 'Test Webhook Handler'}</span>
           </button>
         </div>
 
@@ -364,48 +355,55 @@ export function StudioPayhipConfigSection({
           </div>
 
           <p className="text-[11px] text-zinc-400 leading-relaxed">
-            Supports unified <span className="font-mono text-zinc-300">/api/webhooks/payhip</span> as well as{' '}
-            <span className="font-mono text-zinc-300">/api/webhooks/payhip/paid</span> and{' '}
-            <span className="font-mono text-zinc-300">/api/webhooks/payhip/refunded</span>. Verified signatures automatically unlock or revoke customer downloads on the server.
+            Paste this URL into your Payhip webhook settings for <span className="font-mono text-zinc-300">paid</span> and <span className="font-mono text-zinc-300">refunded</span> events (also supports <span className="font-mono text-zinc-300">/api/webhooks/payhip/paid</span> and <span className="font-mono text-zinc-300">/api/webhooks/payhip/refunded</span>). No Payhip API key or signing secret is required.
           </p>
         </div>
 
-        {/* Webhook Test & Secret Readiness Status */}
+        {/* Webhook Test & Validation Readiness Status */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div
             className={`rounded-2xl border p-4 sm:p-5 space-y-2 ${
-              webhookStatus.tested && webhookStatus.verified
+              webhookStatus.liveDeliveryReceived
                 ? 'border-emerald-500/35 bg-emerald-500/[0.06]'
-                : webhookStatus.tested && !webhookStatus.verified
-                  ? 'border-rose-500/35 bg-rose-500/[0.06]'
-                  : 'border-amber-400/25 bg-[#07080A]'
+                : webhookStatus.localSelfCheckPassed
+                  ? 'border-sky-400/30 bg-sky-500/[0.05]'
+                  : webhookStatus.tested
+                    ? 'border-rose-500/35 bg-rose-500/[0.06]'
+                    : 'border-amber-400/25 bg-[#07080A]'
             }`}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-zinc-400">Webhook Connection Status</span>
               <span
                 className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-                  webhookStatus.tested && webhookStatus.verified
+                  webhookStatus.liveDeliveryReceived
                     ? 'text-emerald-400'
-                    : webhookStatus.tested
-                      ? 'text-rose-300'
-                      : 'text-amber-300'
+                    : webhookStatus.localSelfCheckPassed
+                      ? 'text-sky-300'
+                      : webhookStatus.tested
+                        ? 'text-rose-300'
+                        : 'text-amber-300'
                 }`}
               >
-                {webhookStatus.tested && webhookStatus.verified ? (
+                {webhookStatus.liveDeliveryReceived ? (
                   <>
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>Tested &amp; Verified</span>
+                    <span>Live Webhook Received</span>
+                  </>
+                ) : webhookStatus.localSelfCheckPassed ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>Local Handler Ready</span>
                   </>
                 ) : webhookStatus.tested ? (
                   <>
                     <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>Verification Failed</span>
+                    <span>Self-Check Failed</span>
                   </>
                 ) : (
                   <>
                     <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>Not Yet Tested</span>
+                    <span>Awaiting First Test</span>
                   </>
                 )}
               </span>
@@ -420,29 +418,27 @@ export function StudioPayhipConfigSection({
           </div>
 
           <div className="rounded-2xl border border-white/[0.08] bg-[#07080A] p-4 sm:p-5 space-y-2.5 text-xs">
-            <p className="font-semibold text-white">Server Secret Boundaries (Never Sent to Browser)</p>
+            <p className="font-semibold text-white">Supported Payhip Verification &amp; Protections</p>
             <div className="flex items-center justify-between gap-3 py-1 border-b border-white/[0.06]">
-              <span className="font-mono text-zinc-400">PAYHIP_WEBHOOK_SECRET</span>
-              <span
-                className={
-                  integrations?.payhipWebhookSecretConfigured ? 'text-emerald-400 font-medium' : 'text-amber-300'
-                }
-              >
-                {integrations?.payhipWebhookSecretConfigured ? 'Configured' : 'Missing in Server Secrets'}
+              <span className="text-zinc-400">Webhook Receiver</span>
+              <span className="text-emerald-400 font-medium">
+                {integrations?.payhipWebhookEndpointReady !== false ? 'Ready' : 'Unavailable'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3 py-1 border-b border-white/[0.06]">
+              <span className="text-zinc-400">Active Guards</span>
+              <span className="text-sky-300 font-medium text-right">
+                Payload, Replay &amp; Product Match
               </span>
             </div>
             <div className="flex items-center justify-between gap-3 py-1">
-              <span className="font-mono text-zinc-400">PAYHIP_API_KEY</span>
-              <span
-                className={
-                  integrations?.payhipApiKeyConfigured ? 'text-emerald-400 font-medium' : 'text-amber-300'
-                }
-              >
-                {integrations?.payhipApiKeyConfigured ? 'Configured' : 'Missing in Server Secrets'}
+              <span className="text-zinc-400">Sender Cryptographic Signature</span>
+              <span className="text-amber-300 font-medium text-right">
+                Not Available on Payhip Account
               </span>
             </div>
-            <p className="text-[11px] text-zinc-500">
-              Add Payhip keys only in AI Studio Secrets or server environment variables—never in browser fields.
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Your Payhip account does not expose an API key or standalone signing secret. The server enforces strict payload schema checks, 24h stale-replay and conflicting-transaction rejection, idempotent retries, rate limiting, catalog product matching, and verified customer email download locks, but cannot cryptographically verify sender identity without a Payhip API key.
             </p>
           </div>
         </div>
