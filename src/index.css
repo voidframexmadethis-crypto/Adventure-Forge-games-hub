@@ -208,3 +208,68 @@
     transform: none;
   }
 }
+
+/* Owner uploader: larger text and controls for easier reading */
+.af-simple-form label {
+  font-size: 1rem;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.af-simple-form input[type='text'],
+.af-simple-form input[type='url'],
+.af-simple-form input[type='email'],
+.af-simple-form select,
+.af-simple-form textarea {
+  min-height: 3.25rem;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.af-simple-form textarea {
+  padding: 0.875rem;
+}
+
+.af-simple-form details.af-more {
+  border-radius: 1rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0b0d12;
+  padding: 0 1rem;
+}
+
+.af-simple-form details.af-more > summary {
+  min-height: 3.5rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  cursor: pointer;
+  font-size: 1rem;
+  font-weight: 700;
+  color: #ffc9ae;
+  list-style: none;
+}
+
+.af-simple-form details.af-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.af-simple-form details.af-more > summary::after {
+  content: 'Show';
+  margin-left: auto;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #a1a1aa;
+}
+
+.af-simple-form details.af-more[open] > summary {
+  color: #ffffff;
+}
+
+.af-simple-form details.af-more[open] > summary::after {
+  content: 'Hide';
+}
+
+.af-simple-form details.af-more > summary + * ,
+.af-simple-form details.af-more > div {
+  padding-bottom: 1rem;
+}

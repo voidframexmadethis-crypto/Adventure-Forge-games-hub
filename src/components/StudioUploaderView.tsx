@@ -368,6 +368,25 @@ export function StudioUploaderView({
         </div>
       </section>
 
+      {/* Plain-language guide: three steps only */}
+      <section className="rounded-3xl border border-amber-400/25 bg-[#0D1017] p-5 sm:p-6">
+        <h3 className="font-display text-xl font-bold text-white">Three steps to publish</h3>
+        <ol className="mt-3 space-y-3 text-base text-zinc-200 leading-relaxed list-decimal list-inside">
+          <li>
+            <span className="font-semibold text-white">Add your game file.</span> Press the
+            big button in Step 1.
+          </li>
+          <li>
+            <span className="font-semibold text-white">Add one cover picture.</span> That is
+            enough to start.
+          </li>
+          <li>
+            <span className="font-semibold text-white">Add a name, then press Publish.</span>{' '}
+            Every other box is optional.
+          </li>
+        </ol>
+      </section>
+
       {/* Active Upload Progress Bar */}
       {uploadProgress && (
         <div
@@ -393,7 +412,7 @@ export function StudioUploaderView({
       {/* Main Split: Left Form Workflow (7 cols) + Right Live Preview & Publish Column (5 cols) */}
       <form
         onSubmit={(e) => void onSubmitGame(e)}
-        className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start"
+        className="af-simple-form grid grid-cols-1 xl:grid-cols-12 gap-6 items-start"
       >
         {/* Left Workflow */}
         <div className="xl:col-span-7 space-y-6">
@@ -401,12 +420,12 @@ export function StudioUploaderView({
           <section className="obsidian-surface rounded-3xl border border-white/[0.09] p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center text-amber-300 font-bold text-xs">
+                <div className="w-11 h-11 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center text-amber-300 font-bold text-base">
                   1
                 </div>
                 <div>
-                  <h3 className="font-display text-lg font-bold text-white">Game File Upload</h3>
-                  <p className="text-xs text-zinc-400">
+                  <h3 className="font-display text-xl font-bold text-white">Game File Upload</h3>
+                  <p className="text-sm text-zinc-400">
                     Upload a game ZIP / PWA package (.zip up to 50 MB) or link your external storage file.
                   </p>
                 </div>
@@ -427,13 +446,13 @@ export function StudioUploaderView({
               }`}
             >
               <FileArchive className="w-8 h-8 text-amber-300 mx-auto" />
-              <p className="mt-2.5 text-sm font-semibold text-white">
+              <p className="mt-2.5 text-base font-semibold text-white">
                 Drag &amp; drop your game <span className="font-mono text-amber-300">.zip</span> archive here
               </p>
-              <p className="mt-1 text-xs text-zinc-400">
+              <p className="mt-1 text-sm text-zinc-400">
                 Inspects manifest.json &amp; archive entries for authorized download delivery.
               </p>
-              <label className="mt-4 gold-pill-button min-h-[42px] px-5 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
+              <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />
                 <span>Choose Game Package (.zip)</span>
                 <input
@@ -476,6 +495,8 @@ export function StudioUploaderView({
               </div>
             )}
 
+            <details className="af-more">
+              <summary>Use a storage link instead of a file</summary>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">
@@ -503,19 +524,20 @@ export function StudioUploaderView({
                 />
               </div>
             </div>
+            </details>
           </section>
 
           {/* Step 2: Artwork, Screenshots & Trailer */}
           <section className="obsidian-surface rounded-3xl border border-white/[0.09] p-5 sm:p-6 space-y-5">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center text-amber-300 font-bold text-xs">
-                2
-              </div>
-              <div>
-                <h3 className="font-display text-lg font-bold text-white">
+                              <div className="w-11 h-11 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center text-amber-300 font-bold text-base">
+                  2
+                </div>
+                <div>
+                  <h3 className="font-display text-xl font-bold text-white">
                   Artwork, Screenshots &amp; Trailer
                 </h3>
-                <p className="text-xs text-zinc-400">
+                <p className="text-sm text-zinc-400">
                   Upload store cover art, widescreen featured banner art, gallery screenshots, and MP4/WebM gameplay trailers.
                 </p>
               </div>
@@ -711,6 +733,9 @@ export function StudioUploaderView({
                 </div>
               )}
 
+              <details className="af-more">
+                <summary>Paste picture links instead</summary>
+                <div>
               <textarea
                 rows={2}
                 value={form.screenshotsText}
@@ -718,20 +743,22 @@ export function StudioUploaderView({
                 placeholder="Paste screenshot URLs (one per line) or upload above"
                 className="w-full rounded-xl border border-white/10 bg-[#07080A] p-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
               />
+                </div>
+              </details>
             </div>
           </section>
 
           {/* Step 3: Description & Product Info */}
           <section className="obsidian-surface rounded-3xl border border-white/[0.09] p-5 sm:p-6 space-y-5">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center text-amber-300 font-bold text-xs">
-                3
-              </div>
-              <div>
-                <h3 className="font-display text-lg font-bold text-white">
+                              <div className="w-11 h-11 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center text-amber-300 font-bold text-base">
+                  3
+                </div>
+                <div>
+                  <h3 className="font-display text-xl font-bold text-white">
                   Description &amp; Store Listing Info
                 </h3>
-                <p className="text-xs text-zinc-400">
+                <p className="text-sm text-zinc-400">
                   Configure title, genre, pricing, Payhip checkout link, and verified device targets.
                 </p>
               </div>
@@ -824,6 +851,8 @@ export function StudioUploaderView({
               />
             </div>
 
+            <details className="af-more">
+              <summary>More options: payment, delivery, placement, and devices</summary>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">
@@ -1012,6 +1041,7 @@ export function StudioUploaderView({
                 })}
               </div>
             </div>
+            </details>
           </section>
         </div>
 
@@ -1121,7 +1151,7 @@ export function StudioUploaderView({
                 type="button"
                 disabled={savingGame}
                 onClick={(e) => void onSubmitGame(e, 'published')}
-                className="gold-pill-button w-full min-h-[48px] rounded-full text-sm font-extrabold text-[#07080A] inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                className="gold-pill-button w-full min-h-[56px] rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
               >
                 <UploadCloud className="w-4 h-4" />
                 <span>
@@ -1137,7 +1167,7 @@ export function StudioUploaderView({
                     setForm((prev) => ({...prev, status: 'draft'}));
                   }
                 }}
-                className="w-full min-h-[44px] rounded-full border border-white/15 bg-white/[0.04] hover:border-amber-400/45 text-xs sm:text-sm font-semibold text-zinc-200 inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                className="w-full min-h-[52px] rounded-full border border-white/15 bg-white/[0.04] hover:border-amber-400/45 text-base font-semibold text-zinc-200 inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
               >
                 <Save className="w-4 h-4 text-amber-300" />
                 <span>{savingGame ? 'Saving...' : 'Save as Draft'}</span>
