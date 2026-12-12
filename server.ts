@@ -14,7 +14,6 @@ import type {
   AnalyticsGameMetrics,
   AnalyticsRecentEvent,
   CustomerAccountRecord,
-  CustomerPurchaseMatch,
   IntegrationReadiness,
   LiveAnalyticsSummary,
   PublicGameListing,
@@ -23,6 +22,11 @@ import type {
   StudioGameRecord,
   TargetPlatformKey,
   WebhookTestStatus,
+} from './shared/types.ts';
+import {
+  type AppDeliveryType,
+  isGameCategory,
+  normalizeGameCategory,
 } from './shared/types.ts';
 import {
   computeSha256Hex,
@@ -50,7 +54,6 @@ const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 
 const OWNER_COOKIE_NAME = 'af_owner_session';
-const CUSTOMER_COOKIE_NAME = 'af_customer_session';
 
 interface FirebaseProjectSummary {
   projectId: string;
@@ -143,13 +146,6 @@ function extractOwnerAuthToken(req: Request): {token: string | undefined; fromCo
   const bearer = extractBearerToken(req);
   if (bearer) return {token: bearer, fromCookie: false};
   const cookieToken = parseCookies(req)[OWNER_COOKIE_NAME];
-  return {token: cookieToken || undefined, fromCookie: Boolean(cookieToken)};
-}
-
-function extractCustomerAuthToken(req: Request): {token: string | undefined; fromCookie: boolean} {
-  const bearer = extractBearerToken(req);
-  if (bearer) return {token: bearer, fromCookie: false};
-  const cookieToken = parseCookies(req)[CUSTOMER_COOKIE_NAME];
   return {token: cookieToken || undefined, fromCookie: Boolean(cookieToken)};
 }
 
@@ -276,48 +272,6 @@ function resolvePurchaseGame(
       ? findMatchingGameByPayhipCandidates(store.games, [purchase.payhipProductId])
       : undefined)
   );
-}
-
-function isPurchaseEntitledToCustomer(
-  store: StoreState,
-  customer: {uid: string; email: string; emailVerified: boolean},
-  purchase: PurchaseLedgerRecord,
-  game: StudioGameRecord,
-): boolean {
-  if (game.status === 'draft') return false;
-  const normalized = customer.email.trim().toLowerCase();
-  if (!normalized) return false;
-  if (purchase.status !== 'verified') return false;
-  if (purchase.customerEmail.trim().toLowerCase() !== normalized) return false;
-  if (!doesPurchaseMatchGame(purchase, game)) return false;
-
-  // Enforce refund revocation tombstones
-  if (purchase.source === 'payhip_webhook' && purchase.payhipTransactionId?.trim()) {
-    const txn = purchase.payhipTransactionId.trim();
-    const refunded = store.purchases.some(
-      (r) =>
-        r.status === 'refunded' &&
-        r.source === 'payhip_webhook' &&
-        r.payhipTransactionId?.trim() === txn,
-    );
-    if (refunded) return false;
-  }
-
-  // Prevent email-squatting impersonation: require verified ownership via owner approval,
-  // manual owner grant, or verified Payhip receipt claim bound to this customer UID.
-  return Boolean(
-    customer.emailVerified ||
-      purchase.source === 'studio_manual' ||
-      (purchase.claimedByCustomerUid && purchase.claimedByCustomerUid === customer.uid),
-  );
-}
-
-function hasVerifiedPurchaseForCustomer(
-  store: StoreState,
-  customer: {uid: string; email: string; emailVerified: boolean},
-  game: StudioGameRecord,
-): boolean {
-  return store.purchases.some((p) => isPurchaseEntitledToCustomer(store, customer, p, game));
 }
 
 function reconcileUnmappedPurchasesForGame(store: StoreState, game: StudioGameRecord) {
@@ -540,6 +494,7 @@ interface StoreState {
   customers: StoredCustomerAccount[];
   studioCredentialHash: string | null;
   studioRecoveryCodeHash?: string | null;
+  studioOwnerName?: string;
   studioSessionVersion: number;
   sessionSigningSecret?: string;
   revokedSessionIds?: string[];
@@ -761,6 +716,8 @@ function parseStoreJson(raw: string): StoreState {
       typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
     studioRecoveryCodeHash:
       typeof parsed.studioRecoveryCodeHash === 'string' ? parsed.studioRecoveryCodeHash : null,
+    studioOwnerName:
+      typeof parsed.studioOwnerName === 'string' ? parsed.studioOwnerName : undefined,
     studioSessionVersion:
       typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
         ? parsed.studioSessionVersion
@@ -1086,10 +1043,36 @@ function createAuthorizedDownloadToken(
   return `${payload}.${sig}`;
 }
 
+function createOrderDownloadToken(gameId: string, orderId: string, customerEmail: string): string {
+  const exp = Math.floor(Date.now() / 1000) + 300; // 5-minute single-purpose order download window
+  const payload = Buffer.from(
+    JSON.stringify({
+      scope: 'order_download',
+      gameId,
+      orderRef: orderId,
+      customerEmail,
+      exp,
+      nonce: crypto.randomBytes(10).toString('hex'),
+    }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getDownloadSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
 function verifyAuthorizedDownloadToken(
   token: string | undefined,
 ):
-  | {valid: true; gameId: string; customerUid: string; customerEmail: string; exp: number}
+  | {
+      valid: true;
+      gameId: string;
+      customerUid: string;
+      customerEmail: string;
+      orderRef?: string;
+      exp: number;
+    }
   | {valid: false} {
   if (!token) return {valid: false};
   const parts = token.split('.');
@@ -1109,18 +1092,30 @@ function verifyAuthorizedDownloadToken(
       gameId?: string;
       customerUid?: string;
       customerEmail?: string;
+      orderRef?: string;
       exp?: number;
     };
     if (
-      parsed.scope !== 'authorized_download' ||
+      (parsed.scope !== 'authorized_download' && parsed.scope !== 'order_download') ||
       !parsed.gameId ||
-      !parsed.customerUid ||
       !parsed.customerEmail ||
       typeof parsed.exp !== 'number' ||
       parsed.exp < Math.floor(Date.now() / 1000)
     ) {
       return {valid: false};
     }
+    if (parsed.scope === 'order_download') {
+      if (!parsed.orderRef) return {valid: false};
+      return {
+        valid: true,
+        gameId: parsed.gameId,
+        customerUid: '',
+        customerEmail: parsed.customerEmail,
+        orderRef: parsed.orderRef,
+        exp: parsed.exp,
+      };
+    }
+    if (!parsed.customerUid) return {valid: false};
     return {
       valid: true,
       gameId: parsed.gameId,
@@ -1145,7 +1140,7 @@ function toPublicGame(record: StudioGameRecord): PublicGameListing {
     slug: record.slug,
     title: record.title,
     tagline: record.tagline,
-    category: record.category,
+    category: normalizeGameCategory(record.category),
     status: record.status,
     featured: record.featured,
     vaultExclusive: record.vaultExclusive,
@@ -1171,8 +1166,23 @@ function toPublicGame(record: StudioGameRecord): PublicGameListing {
       typeof record.storageProviderLabel === 'string' ? record.storageProviderLabel : '',
     editorialBadge: record.editorialBadge || 'none',
     pwaBundle: record.pwaBundle ?? null,
+    deliveryType:
+      record.deliveryType === 'pwa' ||
+      record.deliveryType === 'browser' ||
+      record.deliveryType === 'download'
+        ? record.deliveryType
+        : record.pwaBundle
+          ? 'pwa'
+          : hasPackage
+            ? 'download'
+            : 'browser',
+    installNotes: typeof record.installNotes === 'string' ? record.installNotes : '',
     updatedAt: record.updatedAt,
   };
+}
+
+function sanitizeDeliveryType(input: unknown): AppDeliveryType | undefined {
+  return input === 'pwa' || input === 'browser' || input === 'download' ? input : undefined;
 }
 
 function sanitizeSafeUrl(input: unknown): string {
@@ -1449,146 +1459,6 @@ function revokeStudioToken(token: string | undefined) {
   }
 }
 
-const CUSTOMER_SESSION_REMEMBERED_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days persistent customer session
-const CUSTOMER_SESSION_STANDARD_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours standard session
-
-function createCustomerSession(
-  customer: StoredCustomerAccount,
-  rememberMe = true,
-): {
-  token: string;
-  expiresAt: number;
-  rememberMe: boolean;
-} {
-  const now = Date.now();
-  const sid = crypto.randomBytes(16).toString('hex');
-  const ttlMs = rememberMe
-    ? CUSTOMER_SESSION_REMEMBERED_TTL_MS
-    : CUSTOMER_SESSION_STANDARD_TTL_MS;
-  const expiresAt = now + ttlMs;
-  const payload = Buffer.from(
-    JSON.stringify({
-      role: 'customer',
-      uid: customer.uid,
-      email: customer.email,
-      sid,
-      ver: customer.sessionVersion,
-      exp: expiresAt,
-      rem: rememberMe,
-      nonce: crypto.randomBytes(12).toString('hex'),
-    }),
-  ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getSessionSigningKey())
-    .update(payload)
-    .digest('base64url');
-  return {
-    token: `${payload}.${sig}`,
-    expiresAt,
-    rememberMe,
-  };
-}
-
-function verifyCustomerToken(token: string | undefined): {
-  valid: boolean;
-  sid?: string;
-  expiresAt?: number;
-  rememberMe?: boolean;
-  customer?: StoredCustomerAccount;
-} {
-  if (!token) return {valid: false};
-  const parts = token.split('.');
-  if (parts.length !== 2) return {valid: false};
-  const [payload, sig] = parts;
-  if (!payload || !sig) return {valid: false};
-
-  const expectedSig = crypto
-    .createHmac('sha256', getSessionSigningKey())
-    .update(payload)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return {valid: false};
-  }
-
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      role?: string;
-      uid?: string;
-      sid?: string;
-      ver?: number;
-      exp?: number;
-      rem?: boolean;
-    };
-    if (
-      parsed.role !== 'customer' ||
-      typeof parsed.uid !== 'string' ||
-      !parsed.uid ||
-      typeof parsed.sid !== 'string' ||
-      !parsed.sid ||
-      typeof parsed.ver !== 'number' ||
-      typeof parsed.exp !== 'number' ||
-      parsed.exp <= Date.now()
-    ) {
-      return {valid: false};
-    }
-
-    const store = loadStore();
-    if (
-      Array.isArray(store.revokedCustomerSessionIds) &&
-      store.revokedCustomerSessionIds.includes(parsed.sid)
-    ) {
-      return {valid: false};
-    }
-    const customer = store.customers.find((c) => c.uid === parsed.uid);
-    if (!customer || customer.sessionVersion !== parsed.ver) {
-      return {valid: false};
-    }
-    return {
-      valid: true,
-      sid: parsed.sid,
-      expiresAt: parsed.exp,
-      rememberMe: parsed.rem !== false,
-      customer,
-    };
-  } catch {
-    return {valid: false};
-  }
-}
-
-function revokeCustomerToken(token: string | undefined) {
-  if (!token) return;
-  const parts = token.split('.');
-  if (parts.length !== 2) return;
-  const [payload, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', getSessionSigningKey())
-    .update(payload)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return;
-  }
-  try {
-    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      role?: string;
-      sid?: string;
-    };
-    if (decoded.role === 'customer' && decoded.sid) {
-      const store = loadStore();
-      const existing = store.revokedCustomerSessionIds || [];
-      if (!existing.includes(decoded.sid)) {
-        store.revokedCustomerSessionIds = [decoded.sid, ...existing].slice(0, 1000);
-        saveStore(store);
-      }
-    }
-  } catch {
-    // Ignore malformed payload
-  }
-}
-
 interface StudioAuthedRequest extends Request {
   studioSession?: {
     sid: string;
@@ -1596,15 +1466,6 @@ interface StudioAuthedRequest extends Request {
     idleExpiresAt: number;
     idleTimeoutMs: number;
     rememberMe: boolean;
-  };
-}
-
-interface CustomerAuthedRequest extends Request {
-  customerSession?: {
-    sid: string;
-    expiresAt: number;
-    rememberMe: boolean;
-    customer: StoredCustomerAccount;
   };
 }
 
@@ -1631,27 +1492,6 @@ function requireStudioAuth(req: Request, res: Response, next: NextFunction) {
     idleExpiresAt: verified.idleExpiresAt,
     idleTimeoutMs: verified.idleTimeoutMs,
     rememberMe: Boolean(verified.rememberMe),
-  };
-  next();
-}
-
-function requireCustomerAuth(req: Request, res: Response, next: NextFunction) {
-  const {token, fromCookie} = extractCustomerAuthToken(req);
-  if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
-  const verified = verifyCustomerToken(token);
-  if (!verified.valid || !verified.sid || !verified.expiresAt || !verified.customer) {
-    res.status(401).json({
-      authenticated: false,
-      code: 'CUSTOMER_AUTH_REQUIRED',
-      error: 'Customer authentication required or session expired.',
-    });
-    return;
-  }
-  (req as CustomerAuthedRequest).customerSession = {
-    sid: verified.sid,
-    expiresAt: verified.expiresAt,
-    rememberMe: Boolean(verified.rememberMe),
-    customer: verified.customer,
   };
   next();
 }
@@ -1843,11 +1683,6 @@ async function startServer() {
         store.studioRecoveryCodeHash ||
           (process.env.STUDIO_OWNER_EMAIL?.trim() && process.env.STUDIO_RECOVERY_SECRET?.trim()),
       ),
-      customerAuthConfigured: true,
-      customerAuthProvider: 'Adventure Forge Passcode & Face ID / Touch ID Passkeys',
-      customerPasskeySupported: true,
-      customerEmailVerificationRequired: false,
-      customerCloudProfilesEnabled: firestoreConfigured,
       studioEnvOverride: Boolean(process.env.STUDIO_OWNER_PASSCODE?.trim()),
       studioPasswordConfigured: Boolean(
         process.env.STUDIO_OWNER_PASSCODE?.trim() || store.studioCredentialHash,
@@ -1868,731 +1703,95 @@ async function startServer() {
     res.json({games: publicGames});
   });
 
-  // Customer Authentication (scrypt passcodes + WebAuthn passkeys + revocable HttpOnly sessions)
-  app.get('/api/customer/session', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    res.json({
-      authenticated: true,
-      emailVerified: sess.customer.emailVerified,
-      expiresAt: sess.expiresAt,
-      rememberMe: sess.rememberMe,
-      customer: toPublicCustomerAccount(sess.customer),
-      passkeys: (sess.customer.passkeys || []).map(
-        ({credentialId, label, createdAt, transports}) => ({
-          credentialId,
-          label,
-          createdAt,
-          transports,
-        }),
-      ),
-    });
-  });
-
-  app.post('/api/customer/register', (req, res) => {
+  // Account-free purchase delivery lookup. A customer proves ownership with the
+  // email and Payhip transaction ID from their receipt. Nothing is stored client-side.
+  app.post('/api/delivery/lookup', (req, res) => {
     if (isAuthRateLimited(req)) {
       res.status(429).json({
-        error: 'Too many account attempts. Wait 15 minutes and try again.',
+        error: 'Too many lookup attempts. Wait 15 minutes and try again.',
       });
       return;
     }
     const email =
       typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const displayNameRaw =
-      typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
-    const passcode =
-      typeof req.body?.passcode === 'string'
-        ? req.body.passcode.trim()
-        : typeof req.body?.password === 'string'
-          ? req.body.password.trim()
-          : '';
-    const rememberMe = req.body?.rememberMe !== false;
-
-    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({error: 'Enter a valid email address.'});
+    const transactionId =
+      typeof req.body?.transactionId === 'string' ? req.body.transactionId.trim() : '';
+    if (!email.includes('@') || email.length < 5) {
+      res.status(400).json({error: 'Enter the email address you used at checkout.'});
       return;
     }
-    if (passcode.length < 8) {
-      res.status(400).json({error: 'Choose a customer passcode of at least 8 characters.'});
+    if (!transactionId || transactionId.length < 3 || transactionId.length > 128) {
+      res.status(400).json({error: 'Enter the transaction ID from your Payhip receipt.'});
       return;
     }
 
     const store = loadStore();
-    if (store.customers.some((c) => c.email === email)) {
-      recordAuthFailure(req);
-      res.status(409).json({
-        code: 'ACCOUNT_EXISTS',
-        error: 'An account with this email already exists. Sign in with your passcode or passkey instead.',
-      });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const customer: StoredCustomerAccount = {
-      uid: `cust_${crypto.randomUUID()}`,
-      email,
-      displayName: (displayNameRaw || email.split('@')[0] || 'Player').slice(0, 120),
-      passcodeHash: hashPasscode(passcode),
-      emailVerified: false,
-      authProvider: 'passcode',
-      sessionVersion: 1,
-      passkeys: [],
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      lastSignInAt: nowIso,
-      lastDevice: detectDeviceLabel(req.headers['user-agent']),
-    };
-
-    store.customers.unshift(customer);
-    saveStore(store);
-    clearAuthFailures(req);
-
-    const session = createCustomerSession(customer, rememberMe);
-    setSessionCookie(
-      req,
-      res,
-      CUSTOMER_COOKIE_NAME,
-      session.token,
-      rememberMe ? CUSTOMER_SESSION_REMEMBERED_TTL_MS : CUSTOMER_SESSION_STANDARD_TTL_MS,
-    );
-
-    res.status(201).json({
-      authenticated: true,
-      customer: toPublicCustomerAccount(customer),
-      passkeys: [],
-      ...session,
-    });
-  });
-
-  app.post('/api/customer/login', (req, res) => {
-    if (isAuthRateLimited(req)) {
-      res.status(429).json({
-        error: 'Too many failed customer sign-in attempts. Wait 15 minutes and try again.',
-      });
-      return;
-    }
-    const email =
-      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const passcode =
-      typeof req.body?.passcode === 'string'
-        ? req.body.passcode
-        : typeof req.body?.password === 'string'
-          ? req.body.password
-          : '';
-    const rememberMe = req.body?.rememberMe !== false;
-
-    if (!email || !passcode) {
-      res.status(400).json({error: 'Email address and passcode are required.'});
-      return;
-    }
-
-    const store = loadStore();
-    const idx = store.customers.findIndex((c) => c.email === email);
-    if (idx === -1) {
-      recordAuthFailure(req);
-      res.status(401).json({error: 'Invalid email address or passcode.'});
-      return;
-    }
-
-    const customer = store.customers[idx];
-    const matched =
-      verifyPasscode(passcode, customer.passcodeHash) ||
-      verifyPasscode(passcode.trim(), customer.passcodeHash);
-    if (!matched) {
-      recordAuthFailure(req);
-      res.status(401).json({error: 'Invalid email address or passcode.'});
-      return;
-    }
-
-    clearAuthFailures(req);
-    const nowIso = new Date().toISOString();
-    store.customers[idx] = {
-      ...customer,
-      lastSignInAt: nowIso,
-      lastDevice: detectDeviceLabel(req.headers['user-agent']),
-      updatedAt: nowIso,
-    };
-    saveStore(store);
-
-    const session = createCustomerSession(store.customers[idx], rememberMe);
-    setSessionCookie(
-      req,
-      res,
-      CUSTOMER_COOKIE_NAME,
-      session.token,
-      rememberMe ? CUSTOMER_SESSION_REMEMBERED_TTL_MS : CUSTOMER_SESSION_STANDARD_TTL_MS,
-    );
-
-    res.json({
-      authenticated: true,
-      customer: toPublicCustomerAccount(store.customers[idx]),
-      passkeys: (store.customers[idx].passkeys || []).map(
-        ({credentialId, label, createdAt, transports}) => ({
-          credentialId,
-          label,
-          createdAt,
-          transports,
-        }),
-      ),
-      ...session,
-    });
-  });
-
-  app.post('/api/customer/logout', (req, res) => {
-    const {token, fromCookie} = extractCustomerAuthToken(req);
-    if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
-    revokeCustomerToken(token);
-    clearSessionCookie(req, res, CUSTOMER_COOKIE_NAME);
-    res.json({loggedOut: true});
-  });
-
-  app.post('/api/customer/revoke-all', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const keepCurrent = Boolean(req.body?.keepCurrentSession);
-    const store = loadStore();
-    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
-    if (idx === -1) {
-      res.status(404).json({error: 'Customer account not found.'});
-      return;
-    }
-    store.customers[idx] = {
-      ...store.customers[idx],
-      sessionVersion: store.customers[idx].sessionVersion + 1,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-
-    if (keepCurrent) {
-      const nextSession = createCustomerSession(store.customers[idx], sess.rememberMe);
-      setSessionCookie(
-        req,
-        res,
-        CUSTOMER_COOKIE_NAME,
-        nextSession.token,
-        sess.rememberMe
-          ? CUSTOMER_SESSION_REMEMBERED_TTL_MS
-          : CUSTOMER_SESSION_STANDARD_TTL_MS,
-      );
-      res.json({revokedAll: true, ...nextSession});
-      return;
-    }
-    clearSessionCookie(req, res, CUSTOMER_COOKIE_NAME);
-    res.json({revokedAll: true, loggedOut: true});
-  });
-
-  app.post('/api/customer/change-passcode', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const currentPasscode =
-      typeof req.body?.currentPasscode === 'string' ? req.body.currentPasscode : '';
-    const newPasscode =
-      typeof req.body?.newPasscode === 'string' ? req.body.newPasscode.trim() : '';
-
-    if (!currentPasscode || newPasscode.length < 8) {
-      res.status(400).json({
-        error: 'Current passcode and a new passcode (minimum 8 characters) are required.',
-      });
-      return;
-    }
-
-    const store = loadStore();
-    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
-    if (idx === -1) {
-      res.status(404).json({error: 'Customer account not found.'});
-      return;
-    }
-    const customer = store.customers[idx];
-    const currentOk =
-      verifyPasscode(currentPasscode, customer.passcodeHash) ||
-      verifyPasscode(currentPasscode.trim(), customer.passcodeHash);
-    if (!currentOk) {
-      res.status(401).json({error: 'Current passcode is incorrect.'});
-      return;
-    }
-
-    store.customers[idx] = {
-      ...customer,
-      passcodeHash: hashPasscode(newPasscode),
-      sessionVersion: customer.sessionVersion + 1,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-
-    const nextSession = createCustomerSession(store.customers[idx], sess.rememberMe);
-    setSessionCookie(
-      req,
-      res,
-      CUSTOMER_COOKIE_NAME,
-      nextSession.token,
-      sess.rememberMe
-        ? CUSTOMER_SESSION_REMEMBERED_TTL_MS
-        : CUSTOMER_SESSION_STANDARD_TTL_MS,
-    );
-    res.json({
-      changed: true,
-      customer: toPublicCustomerAccount(store.customers[idx]),
-      ...nextSession,
-    });
-  });
-
-  app.post('/api/customer/webauthn/challenge', (req, res) => {
-    const mode = req.body?.mode === 'register' ? 'register' : 'authenticate';
-    const store = loadStore();
-    let customerUid: string | undefined;
-
-    if (mode === 'register') {
-      const {token, fromCookie} = extractCustomerAuthToken(req);
-      if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
-      const verified = verifyCustomerToken(token);
-      if (!verified.valid || !verified.customer) {
-        res.status(401).json({error: 'Sign in to your customer account before registering a passkey.'});
-        return;
-      }
-      customerUid = verified.customer.uid;
-    }
-
-    const emailFilter =
-      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    let allowCredentialIds: string[] = [];
-    if (mode === 'authenticate') {
-      if (emailFilter) {
-        const target = store.customers.find((c) => c.email === emailFilter);
-        allowCredentialIds = target
-          ? target.passkeys.filter((p) => Boolean(p.publicKeyPem)).map((p) => p.credentialId)
-          : [];
-      } else {
-        allowCredentialIds = store.customers.flatMap((c) =>
-          c.passkeys.filter((p) => Boolean(p.publicKeyPem)).map((p) => p.credentialId),
-        );
-      }
-    }
-
-    const challenge = crypto.randomBytes(32).toString('base64url');
-    const challengeId = crypto.randomUUID();
-    const rpId = getExpectedRpId(req);
-    const expectedOrigin = getExpectedOrigin(req);
-    pendingChallenges.set(challengeId, {
-      challenge,
-      scope: 'customer',
-      customerUid,
-      mode,
-      rpId,
-      expectedOrigin,
-      expiresAt: Date.now() + 1000 * 60 * 5,
-    });
-
-    res.json({
-      challengeId,
-      challenge,
-      rpId,
-      rpName: 'Adventure Forge Customer Account',
-      allowCredentialIds,
-    });
-  });
-
-  app.post('/api/customer/webauthn/register', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId : '';
-    const credentialId =
-      typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
-    const clientDataJSONB64 =
-      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
-    const publicKeySpkiB64 =
-      typeof req.body?.publicKeySpki === 'string' ? req.body.publicKeySpki : '';
-    const label =
-      typeof req.body?.label === 'string'
-        ? req.body.label.trim().slice(0, 64)
-        : 'iPhone / Device Passkey';
-    const transports = Array.isArray(req.body?.transports)
-      ? req.body.transports.filter((t: unknown): t is string => typeof t === 'string')
-      : [];
-
-    const entry = pendingChallenges.get(challengeId);
-    if (
-      !entry ||
-      entry.scope !== 'customer' ||
-      entry.mode !== 'register' ||
-      entry.customerUid !== sess.customer.uid ||
-      entry.expiresAt < Date.now()
-    ) {
-      res.status(400).json({error: 'Customer passkey registration challenge expired or invalid.'});
-      return;
-    }
-    pendingChallenges.delete(challengeId);
-
-    if (!credentialId || !clientDataJSONB64 || !publicKeySpkiB64) {
-      res.status(400).json({
-        error: 'Credential ID, clientDataJSON, and SPKI public key are required.',
-      });
-      return;
-    }
-
-    const regCheck = verifyWebAuthnRegistrationPayload({
-      challengeEntry: entry,
-      clientDataJSONB64,
-      publicKeySpkiB64,
-    });
-    if (!regCheck.ok) {
-      res.status(400).json({error: regCheck.error});
-      return;
-    }
-
-    const store = loadStore();
-    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
-    if (idx === -1) {
-      res.status(404).json({error: 'Customer account not found.'});
-      return;
-    }
-    const customer = store.customers[idx];
-    const passkeys = [...(customer.passkeys || [])];
-    const existingIdx = passkeys.findIndex((p) => p.credentialId === credentialId);
-    const record: StoredPasskeyMeta = {
-      credentialId,
-      label: label || 'iPhone / Device Passkey',
-      publicKeyPem: regCheck.publicKeyPem,
-      signCount: 0,
-      createdAt: new Date().toISOString(),
-      transports,
-    };
-    if (existingIdx >= 0) {
-      passkeys[existingIdx] = record;
-    } else {
-      passkeys.push(record);
-    }
-
-    store.customers[idx] = {
-      ...customer,
-      authProvider: 'passkey',
-      passkeys,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-
-    res.status(201).json({
-      customer: toPublicCustomerAccount(store.customers[idx]),
-      passkeys: passkeys.map(({credentialId: cid, label: lbl, createdAt, transports: tr}) => ({
-        credentialId: cid,
-        label: lbl,
-        createdAt,
-        transports: tr,
-      })),
-    });
-  });
-
-  app.delete('/api/customer/webauthn/:credentialId', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const cid = typeof req.params.credentialId === 'string' ? req.params.credentialId : '';
-    const store = loadStore();
-    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
-    if (idx === -1) {
-      res.status(404).json({error: 'Customer account not found.'});
-      return;
-    }
-    const filtered = (store.customers[idx].passkeys || []).filter(
-      (p) => p.credentialId !== cid,
-    );
-    store.customers[idx] = {
-      ...store.customers[idx],
-      passkeys: filtered,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-    res.json({
-      passkeys: filtered.map(({credentialId, label, createdAt, transports}) => ({
-        credentialId,
-        label,
-        createdAt,
-        transports,
-      })),
-    });
-  });
-
-  app.post('/api/customer/webauthn/verify', (req, res) => {
-    if (isAuthRateLimited(req)) {
-      res.status(429).json({error: 'Too many passkey attempts. Wait 15 minutes and try again.'});
-      return;
-    }
-
-    const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId : '';
-    const credentialId =
-      typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
-    const clientDataJSONB64 =
-      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
-    const authenticatorDataB64 =
-      typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
-    const signatureB64 = typeof req.body?.signature === 'string' ? req.body.signature : '';
-    const rememberMe = req.body?.rememberMe !== false;
-
-    const entry = pendingChallenges.get(challengeId);
-    if (
-      !entry ||
-      entry.scope !== 'customer' ||
-      entry.mode !== 'authenticate' ||
-      entry.expiresAt < Date.now()
-    ) {
-      res.status(400).json({error: 'Passkey sign-in challenge expired. Try again.'});
-      return;
-    }
-    pendingChallenges.delete(challengeId);
-
-    if (!credentialId || !clientDataJSONB64 || !authenticatorDataB64 || !signatureB64) {
-      res.status(400).json({error: 'Incomplete passkey assertion payload.'});
-      return;
-    }
-
-    const store = loadStore();
-    let ownerCustIdx = -1;
-    let passkeyIdx = -1;
-    for (let ci = 0; ci < store.customers.length; ci++) {
-      const pi = (store.customers[ci].passkeys || []).findIndex(
-        (p) => p.credentialId === credentialId,
-      );
-      if (pi !== -1) {
-        ownerCustIdx = ci;
-        passkeyIdx = pi;
-        break;
-      }
-    }
-
-    if (ownerCustIdx === -1 || passkeyIdx === -1) {
-      recordAuthFailure(req);
-      res.status(401).json({error: 'Unrecognized customer passkey credential.'});
-      return;
-    }
-
-    const customer = store.customers[ownerCustIdx];
-    const storedPasskey = customer.passkeys[passkeyIdx];
-    const assertion = verifyWebAuthnAssertionPayload({
-      challengeEntry: entry,
-      storedPasskey,
-      clientDataJSONB64,
-      authenticatorDataB64,
-      signatureB64,
-    });
-    if (!assertion.ok) {
-      recordAuthFailure(req);
-      res.status(assertion.status).json({error: assertion.error});
-      return;
-    }
-
-    clearAuthFailures(req);
-    const nowIso = new Date().toISOString();
-    const nextPasskeys = [...customer.passkeys];
-    if (assertion.signCount > (storedPasskey.signCount ?? 0)) {
-      nextPasskeys[passkeyIdx] = {...storedPasskey, signCount: assertion.signCount};
-    }
-    store.customers[ownerCustIdx] = {
-      ...customer,
-      passkeys: nextPasskeys,
-      lastSignInAt: nowIso,
-      lastDevice: detectDeviceLabel(req.headers['user-agent']),
-      updatedAt: nowIso,
-    };
-    saveStore(store);
-
-    const session = createCustomerSession(store.customers[ownerCustIdx], rememberMe);
-    setSessionCookie(
-      req,
-      res,
-      CUSTOMER_COOKIE_NAME,
-      session.token,
-      rememberMe ? CUSTOMER_SESSION_REMEMBERED_TTL_MS : CUSTOMER_SESSION_STANDARD_TTL_MS,
-    );
-    res.json({
-      authenticated: true,
-      customer: toPublicCustomerAccount(store.customers[ownerCustIdx]),
-      passkeys: nextPasskeys.map(({credentialId: cid, label, createdAt, transports}) => ({
-        credentialId: cid,
-        label,
-        createdAt,
-        transports,
-      })),
-      ...session,
-    });
-  });
-
-  // Allow authenticated customer to verify & claim a Payhip purchase using their Payhip Transaction ID
-  app.post('/api/customer/verify-purchase', requireCustomerAuth, (req, res) => {
-    if (isAuthRateLimited(req)) {
-      res.status(429).json({
-        error: 'Too many receipt verification attempts. Wait 15 minutes and try again.',
-      });
-      return;
-    }
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const rawTxnId =
-      typeof req.body?.payhipTransactionId === 'string'
-        ? req.body.payhipTransactionId.trim()
-        : '';
-    if (!rawTxnId || rawTxnId.length < 3 || rawTxnId.length > 128) {
-      res.status(400).json({error: 'Enter the Payhip Transaction ID from your purchase receipt.'});
-      return;
-    }
-
-    const store = loadStore();
-    const customerEmail = sess.customer.email.toLowerCase();
-    const idx = store.purchases.findIndex(
+    const purchase = store.purchases.find(
       (p) =>
-        p.customerEmail.trim().toLowerCase() === customerEmail &&
-        p.payhipTransactionId.trim() === rawTxnId,
+        p.customerEmail.trim().toLowerCase() === email &&
+        p.payhipTransactionId.trim().toLowerCase() === transactionId.toLowerCase(),
     );
 
-    if (idx === -1) {
+    if (!purchase) {
       recordAuthFailure(req);
       res.status(404).json({
-        error: `No Payhip purchase matching transaction "${rawTxnId}" was found for ${customerEmail}.`,
+        error:
+          'No purchase matches that email and transaction ID. Check the receipt from Payhip and try again.',
+      });
+      return;
+    }
+    if (purchase.status === 'refunded') {
+      res.status(403).json({
+        error: 'This purchase was refunded, so access to the app has ended.',
+      });
+      return;
+    }
+    if (purchase.status === 'pending_verification') {
+      res.status(409).json({
+        error: 'This purchase is still being verified. Try again shortly.',
       });
       return;
     }
 
-    const purchase = store.purchases[idx];
-    if (purchase.status === 'refunded') {
-      res.status(403).json({
-        error: 'This Payhip transaction was refunded and cannot be claimed.',
-      });
-      return;
-    }
-    if (purchase.status !== 'verified') {
-      res.status(409).json({
-        error: 'This purchase is currently pending verification in Owner Studio.',
-      });
-      return;
-    }
-    if (purchase.claimedByCustomerUid && purchase.claimedByCustomerUid !== sess.customer.uid) {
-      recordAuthFailure(req);
-      res.status(409).json({
-        error: 'This Payhip transaction has already been claimed by another account.',
-      });
+    const game = resolvePurchaseGame(store, purchase);
+    if (!game || game.status === 'draft') {
+      res.status(404).json({error: 'The app for this purchase is not available right now.'});
       return;
     }
 
     clearAuthFailures(req);
-    store.purchases[idx] = {
-      ...purchase,
-      claimedByCustomerUid: sess.customer.uid,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
+    const publicGame = toPublicGame(game);
+    const target = resolveExternalStorageDownloadTarget(game);
+    const downloadUrl =
+      target.mode !== 'none'
+        ? `/api/downloads/authorized/${createOrderDownloadToken(
+            game.id,
+            purchase.id,
+            purchase.customerEmail.trim().toLowerCase(),
+          )}`
+        : '';
 
     res.json({
       verified: true,
-      purchaseId: purchase.id,
-      gameId: purchase.gameId,
-      gameTitle: purchase.gameTitle,
-    });
-  });
-
-  // Cross-device Customer Library & Protected External/GCS Storage Download Gateways
-  app.get('/api/library/purchases', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const customer = sess.customer;
-    const store = loadStore();
-    const customerEmail = customer.email.toLowerCase();
-    const matchedRecords = store.purchases.filter(
-      (p) => p.customerEmail.trim().toLowerCase() === customerEmail,
-    );
-
-    const unlockedGamesMap = new Map<string, PublicGameListing>();
-    const purchases: CustomerPurchaseMatch[] = matchedRecords.map((p) => {
-      const resolvedGame = resolvePurchaseGame(store, p);
-      const isPublicOrUpcoming = Boolean(resolvedGame && resolvedGame.status !== 'draft');
-      const entitled = Boolean(
-        resolvedGame && isPurchaseEntitledToCustomer(store, customer, p, resolvedGame),
-      );
-      const hasDownload = Boolean(
-        resolvedGame && resolveExternalStorageDownloadTarget(resolvedGame).mode !== 'none',
-      );
-      if (entitled && resolvedGame && isPublicOrUpcoming) {
-        unlockedGamesMap.set(resolvedGame.id, toPublicGame(resolvedGame));
-      }
-      return {
-        id: p.id,
-        gameId: resolvedGame?.id || p.gameId,
-        gameTitle: resolvedGame?.title || p.gameTitle,
-        payhipProductId: p.payhipProductId,
-        payhipTransactionId: p.payhipTransactionId,
-        status: p.status,
-        source: p.source,
-        recordedAt: p.recordedAt,
-        downloadAvailable: Boolean(entitled && hasDownload && isPublicOrUpcoming),
-      };
-    });
-
-    res.json({
-      authenticated: true,
-      emailVerified: customer.emailVerified,
-      customer: toPublicCustomerAccount(customer),
-      purchases,
-      unlockedGames: Array.from(unlockedGamesMap.values()),
-    });
-  });
-
-  app.get('/api/library/download/:gameId', requireCustomerAuth, (req, res) => {
-    const sess = (req as CustomerAuthedRequest).customerSession!;
-    const customer = sess.customer;
-    const store = loadStore();
-    const game = store.games.find((g) => g.id === req.params.gameId);
-    if (!game) {
-      res.status(404).json({error: 'Game not found'});
-      return;
-    }
-    if (game.status === 'draft') {
-      res.status(403).json({
-        entitled: false,
-        code: 'GAME_UNAVAILABLE',
-        message: 'This game listing is currently in draft status and unavailable for download.',
-      });
-      return;
-    }
-
-    const customerEmail = customer.email.toLowerCase();
-    if (!hasVerifiedPurchaseForCustomer(store, customer, game)) {
-      const matchingOtherStatus = store.purchases.find(
-        (p) =>
-          p.customerEmail.trim().toLowerCase() === customerEmail &&
-          doesPurchaseMatchGame(p, game),
-      );
-      let denialMessage = `No verified Payhip purchase of "${game.title}" is unlocked for ${customerEmail}.`;
-      let code = 'ENTITLEMENT_VERIFICATION_REQUIRED';
-      if (matchingOtherStatus?.status === 'refunded') {
-        denialMessage = `The Payhip order for "${game.title}" under ${customerEmail} was refunded, so download access has been revoked.`;
-      } else if (matchingOtherStatus?.status === 'pending_verification') {
-        denialMessage = `Your purchase record for "${game.title}" (${customerEmail}) is currently pending verification.`;
-      } else if (matchingOtherStatus?.status === 'verified') {
-        code = 'RECEIPT_CLAIM_REQUIRED';
-        denialMessage = `A verified Payhip purchase exists for ${customerEmail}, but to protect against account impersonation you must verify your Payhip Transaction ID (in Customer Account) or wait for Owner Studio approval before downloading "${game.title}".`;
-      }
-      res.status(403).json({
-        entitled: false,
-        code,
-        downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
-        testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
+      purchase: {
+        id: purchase.id,
+        gameTitle: game.title,
+        recordedAt: purchase.recordedAt,
+      },
+      app: {
+        id: publicGame.id,
+        slug: publicGame.slug,
+        title: publicGame.title,
+        category: publicGame.category,
+        deliveryType: publicGame.deliveryType,
+        launchUrl: typeof game.launchUrl === 'string' ? game.launchUrl : '',
+        installNotes: publicGame.installNotes || '',
+        downloadUrl,
+        downloadPackageName: game.downloadPackageName || '',
         downloadFormatLabel: game.downloadFormatLabel || '',
-        storageProviderLabel:
-          game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
-        message: denialMessage,
-      });
-      return;
-    }
-
-    const target = resolveExternalStorageDownloadTarget(game);
-    if (target.mode === 'none') {
-      res.status(404).json({
-        entitled: true,
-        packageMissing: true,
-        code: 'PACKAGE_NOT_ATTACHED',
-        message:
-          'Your purchase is verified, but the studio has not attached a downloadable package file in storage for this release yet.',
-      });
-      return;
-    }
-
-    const downloadToken = createAuthorizedDownloadToken(game.id, customer.uid, customerEmail);
-    res.json({
-      entitled: true,
-      downloadUrl: `/api/downloads/authorized/${downloadToken}`,
-      packageName: game.downloadPackageName || `${game.slug}.zip`,
-      storageProviderLabel:
-        game.storageProviderLabel ||
-        (target.mode === 'gcs' ? 'Google Cloud Storage' : process.env.OWNER_STORAGE_PROVIDER?.trim() || ''),
+        supportedDevices: publicGame.supportedDevices,
+        testedInstallPlatforms: publicGame.testedInstallPlatforms || [],
+      },
     });
   });
 
@@ -2619,13 +1818,28 @@ async function startServer() {
       });
       return;
     }
-    const customer = store.customers.find(
-      (c) => c.uid === verification.customerUid && c.email === verification.customerEmail,
-    );
-    if (!customer || !hasVerifiedPurchaseForCustomer(store, customer, game)) {
+    if (verification.orderRef) {
+      // Account-free delivery: an order-scoped token only works for the verified,
+      // non-refunded Payhip purchase that produced it.
+      const order = store.purchases.find((p) => p.id === verification.orderRef);
+      const orderEmail = verification.customerEmail.trim().toLowerCase();
+      const orderOk = Boolean(
+        order &&
+          order.status === 'verified' &&
+          order.customerEmail.trim().toLowerCase() === orderEmail &&
+          doesPurchaseMatchGame(order, game),
+      );
+      if (!orderOk) {
+        res.status(403).json({
+          error: 'Verified non-refunded Payhip purchase is required for download.',
+          code: 'PURCHASE_NOT_VERIFIED',
+        });
+        return;
+      }
+    } else {
       res.status(403).json({
-        error: 'Verified non-refunded Payhip purchase is required for download.',
-        code: 'PURCHASE_NOT_VERIFIED',
+        error: 'Invalid or expired authorized download token.',
+        code: 'INVALID_DOWNLOAD_TOKEN',
       });
       return;
     }
@@ -3470,14 +2684,41 @@ async function startServer() {
 
   app.get('/api/studio/session', requireStudioAuth, (req, res) => {
     const sess = (req as StudioAuthedRequest).studioSession!;
+    const store = loadStore();
     res.json({
       authenticated: true,
       role: 'owner_studio',
+      ownerName: store.studioOwnerName || '',
       expiresAt: sess.expiresAt,
       idleExpiresAt: sess.idleExpiresAt,
       idleTimeoutMs: sess.idleTimeoutMs,
       rememberMe: sess.rememberMe,
     });
+  });
+
+  // Owner Studio name entry. The owner types a name and enters their own studio.
+  // This creates the same server-verified owner session as the passcode flow.
+  app.post('/api/studio/name-access', (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = rawName.replace(/\s+/g, ' ').slice(0, 60);
+    if (!name) {
+      res.status(400).json({error: 'Enter your name to open Owner Studio.'});
+      return;
+    }
+
+    const store = loadStore();
+    store.studioOwnerName = name;
+    saveStore(store);
+
+    const session = createStudioSession(store.studioSessionVersion, true);
+    setSessionCookie(
+      req,
+      res,
+      OWNER_COOKIE_NAME,
+      session.token,
+      STUDIO_SESSION_REMEMBERED_TTL_MS,
+    );
+    res.json({...session, ownerName: name});
   });
 
   app.post('/api/studio/logout', (req, res) => {
@@ -3884,13 +3125,7 @@ async function startServer() {
       slug: id,
       title,
       tagline: typeof body.tagline === 'string' ? body.tagline.trim() : '',
-      category:
-        body.category === 'Simulation' ||
-        body.category === 'Survival Adventure' ||
-        body.category === 'Upcoming Release' ||
-        body.category === 'Exclusive Vault'
-          ? body.category
-          : 'Simulation',
+      category: isGameCategory(body.category) ? body.category : 'Other Applications',
       status: body.status === 'published' || body.status === 'upcoming' ? body.status : 'draft',
       featured: Boolean(body.featured),
       vaultExclusive: Boolean(body.vaultExclusive),
@@ -3927,6 +3162,9 @@ async function startServer() {
       testedInstallPlatforms: sanitizeTestedInstallPlatforms(body.testedInstallPlatforms),
       downloadFormatLabel:
         typeof body.downloadFormatLabel === 'string' ? body.downloadFormatLabel.trim() : '',
+      deliveryType: sanitizeDeliveryType(body.deliveryType),
+      launchUrl: sanitizeSafeUrl(body.launchUrl),
+      installNotes: typeof body.installNotes === 'string' ? body.installNotes.trim() : '',
       editorialBadge:
         body.editorialBadge === 'game_of_the_week' ||
         body.editorialBadge === 'game_of_the_month' ||
@@ -3959,13 +3197,7 @@ async function startServer() {
       ...existing,
       title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title,
       tagline: typeof body.tagline === 'string' ? body.tagline.trim() : existing.tagline,
-      category:
-        body.category === 'Simulation' ||
-        body.category === 'Survival Adventure' ||
-        body.category === 'Upcoming Release' ||
-        body.category === 'Exclusive Vault'
-          ? body.category
-          : existing.category,
+      category: isGameCategory(body.category) ? body.category : existing.category,
       status:
         body.status === 'published' || body.status === 'upcoming' || body.status === 'draft'
           ? body.status
@@ -4048,6 +3280,17 @@ async function startServer() {
         typeof body.downloadFormatLabel === 'string'
           ? body.downloadFormatLabel.trim()
           : existing.downloadFormatLabel || '',
+      deliveryType: sanitizeDeliveryType(body.deliveryType) ?? existing.deliveryType,
+      launchUrl:
+        typeof body.launchUrl === 'string'
+          ? body.launchUrl.trim() === ''
+            ? ''
+            : sanitizeSafeUrl(body.launchUrl)
+          : existing.launchUrl || '',
+      installNotes:
+        typeof body.installNotes === 'string'
+          ? body.installNotes.trim()
+          : existing.installNotes || '',
       editorialBadge:
         body.editorialBadge === 'game_of_the_week' ||
         body.editorialBadge === 'game_of_the_month' ||
@@ -4092,13 +3335,7 @@ async function startServer() {
       slug: typeof g.slug === 'string' && g.slug ? g.slug : String(g.id),
       title: String(g.title),
       tagline: typeof g.tagline === 'string' ? g.tagline : '',
-      category:
-        g.category === 'Simulation' ||
-        g.category === 'Survival Adventure' ||
-        g.category === 'Upcoming Release' ||
-        g.category === 'Exclusive Vault'
-          ? g.category
-          : 'Simulation',
+      category: normalizeGameCategory(g.category),
       status:
         g.status === 'published' || g.status === 'upcoming' || g.status === 'draft'
           ? g.status
@@ -4132,6 +3369,9 @@ async function startServer() {
       testedInstallPlatforms: sanitizeTestedInstallPlatforms(g.testedInstallPlatforms),
       downloadFormatLabel:
         typeof g.downloadFormatLabel === 'string' ? g.downloadFormatLabel : '',
+      deliveryType: sanitizeDeliveryType(g.deliveryType),
+      launchUrl: sanitizeSafeUrl(g.launchUrl),
+      installNotes: typeof g.installNotes === 'string' ? g.installNotes : '',
       pwaBundle: g.pwaBundle ?? null,
       hasPayhipConfig: Boolean(g.payhipCheckoutUrl && g.payhipProductId),
       hasDownloadPackage: Boolean(g.externalStoragePath || g.downloadPackageUrl),
@@ -4276,39 +3516,7 @@ async function startServer() {
     });
   });
 
-  // Owner Studio Customer Management & Durable Storage / Backup Routes (strictly requireStudioAuth)
-  app.get('/api/studio/customers', requireStudioAuth, (_req, res) => {
-    const store = loadStore();
-    res.json({
-      customers: store.customers.map(toPublicCustomerAccount),
-      totalCount: store.customers.length,
-    });
-  });
-
-  app.patch('/api/studio/customers/:uid', requireStudioAuth, (req, res) => {
-    const store = loadStore();
-    const idx = store.customers.findIndex((c) => c.uid === req.params.uid);
-    if (idx === -1) {
-      res.status(404).json({error: 'Customer account not found.'});
-      return;
-    }
-    const existing = store.customers[idx];
-    const nextEmailVerified =
-      typeof req.body?.emailVerified === 'boolean'
-        ? req.body.emailVerified
-        : existing.emailVerified;
-    const revokeSessions = Boolean(req.body?.revokeSessions);
-
-    store.customers[idx] = {
-      ...existing,
-      emailVerified: nextEmailVerified,
-      sessionVersion: revokeSessions ? existing.sessionVersion + 1 : existing.sessionVersion,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-    res.json({customer: toPublicCustomerAccount(store.customers[idx])});
-  });
-
+  // Owner Studio Durable Storage / Backup Routes (strictly requireStudioAuth)
   app.get('/api/studio/storage/status', requireStudioAuth, async (_req, res) => {
     const status = await getDurableStorageStatus({
       dataDir: DATA_DIR,

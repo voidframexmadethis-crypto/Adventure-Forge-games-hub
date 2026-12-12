@@ -1,10 +1,68 @@
 export type GameListingStatus = 'published' | 'upcoming' | 'draft';
 
 export type GameCategory =
+  | 'Adventure Games'
+  | 'Simulation Games'
+  | 'Racing Games'
+  | 'Survival Games'
+  | 'Casual Games'
+  | 'Productivity Apps'
+  | 'Creative Apps'
+  | 'Other Applications'
+  // Legacy category values kept readable so earlier listings never break
   | 'Simulation'
   | 'Survival Adventure'
   | 'Upcoming Release'
   | 'Exclusive Vault';
+
+export const APP_CATEGORIES: GameCategory[] = [
+  'Adventure Games',
+  'Simulation Games',
+  'Racing Games',
+  'Survival Games',
+  'Casual Games',
+  'Productivity Apps',
+  'Creative Apps',
+  'Other Applications',
+];
+
+const LEGACY_CATEGORY_MAP: Record<string, GameCategory> = {
+  Simulation: 'Simulation Games',
+  'Survival Adventure': 'Adventure Games',
+  'Upcoming Release': 'Other Applications',
+  'Exclusive Vault': 'Other Applications',
+};
+
+export function normalizeGameCategory(raw: unknown): GameCategory {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if ((APP_CATEGORIES as string[]).includes(value)) return value as GameCategory;
+  return LEGACY_CATEGORY_MAP[value] ?? 'Other Applications';
+}
+
+export function isGameCategory(raw: unknown): raw is GameCategory {
+  return typeof raw === 'string' && (APP_CATEGORIES as string[]).includes(raw);
+}
+
+export type AppDeliveryType = 'pwa' | 'browser' | 'download';
+
+export const DELIVERY_TYPE_LABELS: Record<AppDeliveryType, string> = {
+  pwa: 'Installable PWA',
+  browser: 'Browser App',
+  download: 'Download Package',
+};
+
+export function resolveDeliveryType(game: {
+  deliveryType?: AppDeliveryType | null;
+  pwaBundle?: PwaBundleInfo | null;
+  hasDownloadPackage?: boolean;
+}): AppDeliveryType {
+  if (game.deliveryType === 'pwa' || game.deliveryType === 'browser' || game.deliveryType === 'download') {
+    return game.deliveryType;
+  }
+  if (game.pwaBundle) return 'pwa';
+  if (game.hasDownloadPackage) return 'download';
+  return 'browser';
+}
 
 export type TargetPlatformKey = 'iPhone' | 'iPad' | 'Android' | 'Windows' | 'Mac' | 'Xbox';
 
@@ -54,10 +112,14 @@ export interface PublicGameListing {
   downloadFormatLabel?: string;
   storageProviderLabel?: string;
   pwaBundle?: PwaBundleInfo | null;
+  deliveryType?: AppDeliveryType;
+  installNotes?: string;
   updatedAt: string;
 }
 
 export interface StudioGameRecord extends PublicGameListing {
+  /** Private launch link. Never returned by the public catalog. */
+  launchUrl?: string;
   payhipProductId: string;
   externalStoragePath: string;
   downloadPackageUrl: string;
@@ -104,20 +166,6 @@ export interface CustomerAccountRecord {
   updatedAt?: string;
 }
 
-export interface CustomerPurchaseMatch {
-  id: string;
-  gameId: string;
-  gameTitle: string;
-  payhipProductId: string;
-  payhipTransactionId: string;
-  status: 'pending_verification' | 'verified' | 'refunded';
-  source: 'payhip_webhook' | 'studio_manual';
-  recordedAt: string;
-  updatedAt?: string;
-  refundedAt?: string;
-  downloadAvailable: boolean;
-}
-
 export interface DurableStorageStatus {
   runtimePlatform: string;
   ephemeralLocalPath: string;
@@ -153,11 +201,6 @@ export interface IntegrationReadiness {
   studioPasskeyRpConfigured: boolean;
   studioPasskeyEnrolled: boolean;
   studioRecoveryConfigured: boolean;
-  customerAuthConfigured: boolean;
-  customerAuthProvider?: string;
-  customerPasskeySupported?: boolean;
-  customerEmailVerificationRequired?: boolean;
-  customerCloudProfilesEnabled?: boolean;
   studioEnvOverride: boolean;
   studioPasswordConfigured: boolean;
   gcsConfigured?: boolean;

@@ -1,16 +1,19 @@
-import {ArrowUpRight, Crown, ExternalLink, ShoppingBag, Star} from 'lucide-react';
-import type {PublicGameListing} from '../../shared/types.ts';
+import {Download, ExternalLink, MonitorSmartphone, ShoppingBag, Star} from 'lucide-react';
+import {
+  DELIVERY_TYPE_LABELS,
+  resolveDeliveryType,
+  type PublicGameListing,
+} from '../../shared/types.ts';
 import {computeRatingSummary, useReviewsStore} from '../lib/reviews.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 interface GameCardProps {
   game: PublicGameListing;
   onSelect: (gameId: string) => void;
-  variant?: 'default' | 'chart' | 'wide';
-  rank?: number;
+  variant?: 'default' | 'tile';
 }
 
-function toSafeCheckoutHref(rawUrl: string): string | null {
+export function toSafeCheckoutHref(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   try {
@@ -24,230 +27,150 @@ function toSafeCheckoutHref(rawUrl: string): string | null {
   return null;
 }
 
-export function GameCard({
-  game,
-  onSelect,
-  variant = 'default',
-  rank,
-}: GameCardProps) {
+const DELIVERY_ICON = {
+  pwa: MonitorSmartphone,
+  browser: ExternalLink,
+  download: Download,
+} as const;
+
+export function GameCard({game, onSelect, variant = 'default'}: GameCardProps) {
   const {reviews} = useReviewsStore();
   const ratingSummary = computeRatingSummary(reviews.filter((r) => r.gameId === game.id));
   const hasPrice = Boolean(game.pricePlaceholder?.trim());
   const safeCheckoutUrl = toSafeCheckoutHref(game.payhipCheckoutUrl);
+  const deliveryType = resolveDeliveryType(game);
+  const DeliveryIcon = DELIVERY_ICON[deliveryType];
 
-  if (variant === 'chart') {
+  if (variant === 'tile') {
     return (
-      <article className="group obsidian-card-depth flex flex-col rounded-2xl border border-white/[0.09] overflow-hidden">
-        <button
-          type="button"
-          onClick={() => onSelect(game.id)}
-          className="text-left flex flex-col flex-1 cursor-pointer focus-visible:outline-none"
-        >
-          <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#141822]">
-            <ResilientImage
-              src={game.coverImage}
-              alt={`${game.title} cover artwork`}
-              fallbackTitle={game.title}
-              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#0B0D13] via-transparent to-transparent" />
-            {typeof rank === 'number' && (
-              <span
-                aria-label={`Chart rank ${rank}`}
-                className="absolute bottom-2.5 left-3 z-10 w-8 h-8 rounded-full gold-pill-button text-[#07080A] font-display text-sm font-extrabold flex items-center justify-center tabular-nums"
-              >
-                {rank}
-              </span>
-            )}
-          </div>
-
-          <div className="p-3.5 pt-2.5 flex flex-col flex-1 justify-between gap-2">
-            <div>
-              <h3 className="font-display text-sm sm:text-base font-bold text-white leading-snug line-clamp-1 group-hover:text-amber-200 transition-colors">
-                {game.title}
-              </h3>
-              <p className="text-[11px] text-zinc-400 truncate mt-0.5">{game.category}</p>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-1 text-xs">
-              {ratingSummary.count > 0 ? (
-                <span className="inline-flex items-center gap-1 text-amber-300 font-semibold tabular-nums">
-                  <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" />
-                  <span>{ratingSummary.average.toFixed(1)}</span>
-                  <span className="text-zinc-500 font-normal">({ratingSummary.count})</span>
-                </span>
-              ) : (
-                <span className="text-[11px] text-zinc-500">
-                  {game.status === 'upcoming' ? 'Upcoming' : 'No reviews yet'}
-                </span>
-              )}
-
-              <span className="font-mono font-bold text-white tabular-nums">
-                {hasPrice ? game.pricePlaceholder : 'Details'}
-              </span>
-            </div>
-          </div>
-        </button>
-      </article>
-    );
-  }
-
-  if (variant === 'wide') {
-    return (
-      <article className="group obsidian-card-depth relative rounded-2xl border border-white/[0.09] overflow-hidden">
-        <button
-          type="button"
-          onClick={() => onSelect(game.id)}
-          className="w-full text-left block cursor-pointer focus-visible:outline-none"
-        >
-          <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#141822]">
-            <ResilientImage
-              src={game.heroImage || game.coverImage}
-              alt={`${game.title} artwork`}
-              fallbackTitle={game.title}
-              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#07080C] via-[#07080C]/40 to-transparent" />
-
-            <div className="absolute inset-x-0 bottom-0 p-4 flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display text-base sm:text-lg font-bold text-white truncate group-hover:text-amber-200 transition-colors">
-                  {game.title}
-                </h3>
-                <ArrowUpRight className="w-4 h-4 text-amber-300/70 group-hover:text-amber-300 shrink-0 transition-colors" />
-              </div>
-
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-zinc-300 truncate">
-                  {ratingSummary.count > 0 ? (
-                    <>
-                      <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" />
-                      <span className="font-semibold text-amber-200 tabular-nums">
-                        {ratingSummary.average.toFixed(1)}
-                      </span>
-                      <span className="text-zinc-400">({ratingSummary.count})</span>
-                      <span aria-hidden="true">·</span>
-                    </>
-                  ) : null}
-                  <span className="text-zinc-300 truncate">{game.category}</span>
-                </span>
-
-                <span className="font-mono font-bold text-white tabular-nums shrink-0">
-                  {hasPrice ? game.pricePlaceholder : 'View'}
-                </span>
-              </div>
-            </div>
-          </div>
-        </button>
-      </article>
-    );
-  }
-
-  // Default full catalog card (zero static pill clutter, clear price/rating/CTA)
-  return (
-    <article className="group obsidian-card-depth flex flex-col rounded-2xl border border-white/[0.09] overflow-hidden">
       <button
         type="button"
         onClick={() => onSelect(game.id)}
-        className="text-left flex flex-col flex-1 cursor-pointer focus-visible:outline-none"
+        className="group flex w-full flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0e0f13] text-left transition-colors hover:border-[#ff5f28]/55 cursor-pointer"
       >
-        <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#151921]">
+        <div className="relative aspect-square w-full overflow-hidden bg-[#15161b]">
           <ResilientImage
-            src={game.coverImage}
+            src={game.coverImage || game.heroImage}
             alt={`${game.title} cover artwork`}
             fallbackTitle={game.title}
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0B0D13]/90 via-transparent to-transparent" />
+          {game.featured && (
+            <span className="absolute left-2.5 top-2.5 rounded-full bg-[#ff5f28] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#0a0a0c]">
+              Featured
+            </span>
+          )}
         </div>
-
-        <div className="flex flex-col flex-1 p-5 pb-4">
-          <div className="flex items-center justify-between gap-2 text-xs text-zinc-400">
-            <div className="flex items-center gap-2 min-w-0 truncate">
-              <span className="truncate">{game.category}</span>
-              <span aria-hidden="true">·</span>
-              <span
-                className={
-                  game.status === 'upcoming'
-                    ? 'text-amber-300'
-                    : game.vaultExclusive
-                      ? 'text-amber-300'
-                      : 'text-emerald-400'
-                }
-              >
-                {game.status === 'upcoming' ? 'Upcoming' : 'Available'}
+        <div className="flex flex-1 flex-col gap-1 p-3">
+          <h3 className="line-clamp-1 text-sm font-bold text-white transition-colors group-hover:text-[#ffa47c]">
+            {game.title}
+          </h3>
+          <p className="line-clamp-1 text-[11px] text-zinc-500">
+            {game.category} · {DELIVERY_TYPE_LABELS[deliveryType]}
+          </p>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            {hasPrice && (
+              <span className="font-mono text-sm font-bold tabular-nums text-white">
+                {game.pricePlaceholder}
               </span>
-            </div>
-
-            {game.editorialBadge && game.editorialBadge !== 'none' && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300 shrink-0">
-                <Crown className="w-3 h-3 shrink-0" />
-                <span>
-                  {game.editorialBadge === 'game_of_the_year'
-                    ? 'GotY'
-                    : game.editorialBadge === 'game_of_the_month'
-                      ? 'GotM'
-                      : 'GotW'}
-                </span>
+            )}
+            {ratingSummary.count > 0 && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#ffa47c]">
+                <Star className="h-3 w-3 fill-[#ff8a5c] text-[#ff8a5c]" />
+                {ratingSummary.average.toFixed(1)}
               </span>
             )}
           </div>
+        </div>
+      </button>
+    );
+  }
 
-          <div className="mt-2 flex items-start justify-between gap-3">
-            <h3 className="font-display text-lg sm:text-xl font-bold text-white tracking-tight leading-snug group-hover:text-amber-200 transition-colors">
-              {game.title}
-            </h3>
-            <ArrowUpRight className="w-4 h-4 text-zinc-500 group-hover:text-amber-300 transition-colors shrink-0 mt-1" />
-          </div>
-
-          <p className="mt-1.5 text-sm text-zinc-400 leading-relaxed line-clamp-2 flex-1">
-            {game.tagline}
-          </p>
-
-          <div className="mt-3 flex items-center justify-between gap-2 text-xs">
-            {ratingSummary.count > 0 ? (
-              <span className="inline-flex items-center gap-1 text-amber-300 font-semibold tabular-nums">
-                <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" />
-                <span>{ratingSummary.average.toFixed(1)}</span>
-                <span className="text-zinc-500 font-normal">
-                  ({ratingSummary.count} {ratingSummary.count === 1 ? 'review' : 'reviews'})
-                </span>
+  return (
+    <article className="group flex flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0e0f13] transition-colors hover:border-[#ff5f28]/45">
+      <button
+        type="button"
+        onClick={() => onSelect(game.id)}
+        className="flex flex-1 cursor-pointer flex-col text-left focus-visible:outline-none"
+      >
+        <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#15161b]">
+          <ResilientImage
+            src={game.coverImage || game.heroImage}
+            alt={`${game.title} cover artwork`}
+            fallbackTitle={game.title}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0b0c10]/85 via-transparent to-transparent" />
+          <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 p-3.5">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-2.5 py-1 text-[10px] font-semibold text-white backdrop-blur-md">
+              <DeliveryIcon className="h-3 w-3 shrink-0 text-[#ffa47c]" />
+              {DELIVERY_TYPE_LABELS[deliveryType]}
+            </span>
+            {game.status === 'upcoming' && (
+              <span className="rounded-full bg-[#ff5f28] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#0a0a0c]">
+                Soon
               </span>
-            ) : (
-              <span className="text-zinc-500">No reviews yet</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-1 flex-col p-4">
+          <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-500">
+            {game.category}
+          </p>
+          <h3 className="mt-1 line-clamp-1 text-base font-bold text-white transition-colors group-hover:text-[#ffa47c]">
+            {game.title}
+          </h3>
+          {game.tagline && (
+            <p className="mt-1 line-clamp-2 flex-1 text-xs leading-relaxed text-zinc-400">
+              {game.tagline}
+            </p>
+          )}
+
+          <div className="mt-3 flex items-center justify-between gap-2">
+            {hasPrice && (
+              <span className="font-mono text-base font-bold tabular-nums text-white">
+                {game.pricePlaceholder}
+              </span>
+            )}
+            {ratingSummary.count > 0 && (
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#ffa47c]">
+                <Star className="h-3.5 w-3.5 fill-[#ff8a5c] text-[#ff8a5c]" />
+                {ratingSummary.average.toFixed(1)}
+                <span className="font-normal text-zinc-500">({ratingSummary.count})</span>
+              </span>
             )}
           </div>
         </div>
       </button>
 
-      {/* Buy Now Bar */}
-      <div className="px-5 pb-5 pt-3 border-t border-white/[0.07] flex items-center justify-between gap-3">
-        <span className="text-xs text-zinc-400 truncate">
-          {game.downloadFormatLabel || 'Protected Download'}
-        </span>
-
+      <div className="flex items-center gap-2 border-t border-white/[0.07] p-3">
+        <button
+          type="button"
+          onClick={() => onSelect(game.id)}
+          className="min-h-[38px] flex-1 cursor-pointer rounded-full border border-white/12 px-3 text-xs font-semibold text-zinc-200 transition-colors hover:border-[#ff5f28]/60 hover:text-white"
+        >
+          Details
+        </button>
         {safeCheckoutUrl ? (
           <a
             href={safeCheckoutUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="gold-pill-button min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-extrabold text-[#07080A] transition-all whitespace-nowrap shrink-0"
+            className="af-primary inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-bold"
           >
-            <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
-            <span>Buy Now</span>
-            {hasPrice ? (
-              <span className="font-mono tabular-nums">· {game.pricePlaceholder}</span>
-            ) : null}
-            <ExternalLink className="w-3 h-3 shrink-0 opacity-75" />
+            <ShoppingBag className="h-3.5 w-3.5 shrink-0" />
+            <span>Buy</span>
+            <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
           </a>
         ) : (
           <button
             type="button"
             onClick={() => onSelect(game.id)}
-            className="gold-pill-button min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-extrabold text-[#07080A] transition-all whitespace-nowrap shrink-0 cursor-pointer"
+            className="af-primary inline-flex min-h-[38px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-xs font-bold"
           >
-            <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
-            <span>{hasPrice ? `Buy Now · ${game.pricePlaceholder}` : 'View Release'}</span>
+            <ShoppingBag className="h-3.5 w-3.5 shrink-0" />
+            <span>Get app</span>
           </button>
         )}
       </div>

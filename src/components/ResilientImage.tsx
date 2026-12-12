@@ -33,7 +33,6 @@ export function ResilientImage({
             {fallbackTitle}
           </span>
         ) : null}
-        <span className="mt-1 text-xs text-zinc-500">Artwork preview unavailable</span>
       </div>
     );
   }

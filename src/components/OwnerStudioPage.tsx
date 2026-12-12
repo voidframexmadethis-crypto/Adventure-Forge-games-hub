@@ -32,10 +32,8 @@ import {
   Trash2,
   Upload,
   UploadCloud,
-  Users,
 } from 'lucide-react';
 import type {
-  CustomerAccountRecord,
   DurableStorageStatus,
   GameCategory,
   GameListingStatus,
@@ -50,13 +48,13 @@ import {
   base64UrlToBuffer,
   bufferToBase64Url,
   revokeAllOwnerSessions,
-  updateOwnerName,
   updateOwnerRecoveryCode,
 } from '../lib/localAuth.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
+import {APP_CATEGORIES, type AppDeliveryType} from '../../shared/types.ts';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
 import {StudioReviewsManager} from './StudioReviewsManager.tsx';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
@@ -108,7 +106,7 @@ const EMPTY_FORM: UploaderFormState = {
   id: '',
   title: '',
   tagline: '',
-  category: 'Simulation',
+  category: 'Other Applications',
   status: 'draft',
   featured: false,
   vaultExclusive: false,
@@ -132,6 +130,9 @@ const EMPTY_FORM: UploaderFormState = {
   downloadPlatforms: [],
   testedInstallPlatforms: [],
   downloadFormatLabel: '',
+  deliveryType: 'browser',
+  launchUrl: '',
+  installNotes: '',
   editorialBadge: 'none',
 };
 
@@ -157,6 +158,7 @@ const TESTED_INSTALL_TARGET_OPTIONS: ReadonlyArray<{
 
 export function OwnerStudioPage({
   studioToken,
+  ownerName,
   sessionExpiresAt,
   initialTab = 'listings',
   onTabChange,
@@ -236,12 +238,6 @@ export function OwnerStudioPage({
   const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
   const [revokingAllSessions, setRevokingAllSessions] = useState(false);
 
-  // Server-managed Registered Customers & Purchase Ledger search/page state
-  const [customers, setCustomers] = useState<CustomerAccountRecord[]>([]);
-  const [customersTotalCount, setCustomersTotalCount] = useState<number>(0);
-  const [customersLoading, setCustomersLoading] = useState(false);
-  const [customerUpdatingUid, setCustomerUpdatingUid] = useState<string | null>(null);
-  const [customerSearch, setCustomerSearch] = useState('');
   const [purchaseSearch, setPurchaseSearch] = useState('');
   const [purchasePageIndex, setPurchasePageIndex] = useState(0);
 
@@ -284,35 +280,6 @@ export function OwnerStudioPage({
       setStudioStatus('Unable to load Studio workspace data.');
     }
   }, [studioToken, onLogout, purchaseGameId]);
-
-  const fetchCustomers = useCallback(async () => {
-    if (!studioToken) return;
-    setCustomersLoading(true);
-    try {
-      const res = await fetch('/api/studio/customers', {
-        headers: ownerAuthHeaders(studioToken),
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {
-        customers?: CustomerAccountRecord[];
-        totalCount?: number;
-      };
-      if (res.ok && Array.isArray(data.customers)) {
-        setCustomers(data.customers);
-        setCustomersTotalCount(
-          typeof data.totalCount === 'number' ? data.totalCount : data.customers.length,
-        );
-      }
-    } catch {
-      setStudioStatus('Unable to load registered customer accounts.');
-    } finally {
-      setCustomersLoading(false);
-    }
-  }, [studioToken, onLogout]);
 
   const fetchStorageStatus = useCallback(async () => {
     if (!studioToken) return;
@@ -506,41 +473,6 @@ export function OwnerStudioPage({
     }
   };
 
-  const handleUpdateCustomerRecord = async (
-    uid: string,
-    patch: {emailVerified?: boolean; revokeSessions?: boolean},
-  ) => {
-    if (!studioToken) return;
-    setCustomerUpdatingUid(uid);
-    try {
-      const res = await fetch(`/api/studio/customers/${encodeURIComponent(uid)}`, {
-        method: 'PATCH',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify(patch),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {customer?: CustomerAccountRecord; error?: string};
-      if (!res.ok || !data.customer) {
-        setStudioStatus(data.error || 'Could not update customer account.');
-        return;
-      }
-      setCustomers((prev) => prev.map((c) => (c.uid === uid ? data.customer! : c)));
-      setStudioStatus(
-        patch.revokeSessions
-          ? `Revoked all active sessions for ${data.customer.email}.`
-          : `Updated verification status for ${data.customer.email}.`,
-      );
-    } catch {
-      setStudioStatus('Network error updating customer account.');
-    } finally {
-      setCustomerUpdatingUid(null);
-    }
-  };
-
   const handleRevokeAllOwnerSessions = async () => {
     if (!studioToken) return;
     setRevokingAllSessions(true);
@@ -611,10 +543,9 @@ export function OwnerStudioPage({
     if (studioToken) {
       void fetchStudioData();
       void fetchAnalytics();
-      void fetchCustomers();
       void fetchStorageStatus();
     }
-  }, [studioToken, fetchStudioData, fetchAnalytics, fetchCustomers, fetchStorageStatus]);
+  }, [studioToken, fetchStudioData, fetchAnalytics, fetchStorageStatus]);
 
   useEffect(() => {
     if (studioToken && tab === 'analytics') {
@@ -852,6 +783,18 @@ export function OwnerStudioPage({
         ? game.testedInstallPlatforms
         : [],
       downloadFormatLabel: game.downloadFormatLabel || '',
+      deliveryType:
+        game.deliveryType === 'pwa' ||
+        game.deliveryType === 'browser' ||
+        game.deliveryType === 'download'
+          ? game.deliveryType
+          : game.pwaBundle
+            ? 'pwa'
+            : game.hasDownloadPackage
+              ? 'download'
+              : 'browser',
+      launchUrl: game.launchUrl || '',
+      installNotes: game.installNotes || '',
       editorialBadge: game.editorialBadge || 'none',
     });
     setFormPwaBundle(game.pwaBundle ?? null);
@@ -1107,6 +1050,9 @@ export function OwnerStudioPage({
       downloadPlatforms: form.downloadPlatforms,
       testedInstallPlatforms: form.testedInstallPlatforms,
       downloadFormatLabel: form.downloadFormatLabel,
+      deliveryType: form.deliveryType,
+      launchUrl: form.launchUrl,
+      installNotes: form.installNotes,
       editorialBadge: form.editorialBadge,
     };
 
@@ -1215,7 +1161,7 @@ export function OwnerStudioPage({
         <div>
           <p className="text-xs font-semibold text-amber-300 flex flex-wrap items-center gap-2">
             <Crown className="w-4 h-4 shrink-0" />
-            <span>Authenticated Owner Workspace</span>
+            <span>{ownerName ? `Owner Studio · ${ownerName}` : 'Authenticated Owner Workspace'}</span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-zinc-400 font-mono tabular-nums">
               <Clock className="w-3.5 h-3.5 text-amber-300" />
@@ -1564,7 +1510,7 @@ export function OwnerStudioPage({
       {/* TAB: Library Link & Payhip Delivery URLs */}
       {tab === 'library_urls' && (() => {
         const productionOrigin = window.location.origin;
-        const mainLibraryUrl = `${productionOrigin}/#/library`;
+        const mainLibraryUrl = `${productionOrigin}/#/access`;
         const isMainCopied = copiedGameId === '__main_library__';
 
         const copyText = async (text: string, idKey: string, label: string) => {
@@ -1598,10 +1544,10 @@ export function OwnerStudioPage({
                 </div>
                 <div>
                   <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">
-                    Library Link &amp; Payhip Delivery URLs
+                    Purchase Access Links &amp; Payhip Delivery URLs
                   </h2>
                   <p className="mt-1.5 text-sm sm:text-base text-zinc-300 leading-relaxed">
-                    Use these large, permanent production Library URLs in Payhip&apos;s Beta Content Editor or customer delivery messages. Payhip handles payment processing while Adventure Forge delivers verified game files from your owner-managed storage.
+                    Use these permanent production links in Payhip&apos;s Beta Content Editor or delivery messages. Customers open the link, enter their checkout email and Payhip transaction ID, and get their launch link or download. Payhip handles payment processing.
                   </p>
                 </div>
               </div>
@@ -1679,7 +1625,7 @@ export function OwnerStudioPage({
                 ) : (
                   <div className="space-y-4">
                     {games.map((game) => {
-                      const libraryUrl = `${productionOrigin}/#/library?game=${encodeURIComponent(game.id)}`;
+                      const libraryUrl = `${productionOrigin}/#/access`;
                       const isCopied = copiedGameId === game.id;
 
                       return (
@@ -2117,10 +2063,14 @@ export function OwnerStudioPage({
                 onChange={(e) => setForm({...form, category: e.target.value as GameCategory})}
                 className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
               >
-                <option value="Simulation">Simulation</option>
-                <option value="Survival Adventure">Survival Adventure</option>
-                <option value="Upcoming Release">Upcoming Release</option>
-                <option value="Exclusive Vault">Exclusive Vault</option>
+                {!APP_CATEGORIES.includes(form.category) && (
+                  <option value={form.category}>{form.category} (legacy)</option>
+                )}
+                {APP_CATEGORIES.map((category) => (
+                  <option key={category} value={category}>
+                    {category}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -2135,6 +2085,51 @@ export function OwnerStudioPage({
                 <option value="upcoming">Upcoming Release</option>
                 <option value="draft">Draft (Hidden from Public)</option>
               </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Delivery Type
+              </label>
+              <select
+                value={form.deliveryType}
+                onChange={(e) =>
+                  setForm({...form, deliveryType: e.target.value as AppDeliveryType})
+                }
+                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+              >
+                <option value="pwa">Installable PWA</option>
+                <option value="browser">Browser app</option>
+                <option value="download">Downloadable package</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                App Launch URL
+              </label>
+              <input
+                type="url"
+                value={form.launchUrl}
+                onChange={(e) => setForm({...form, launchUrl: e.target.value})}
+                placeholder="https://yourapp.example.com"
+                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Install / Delivery Notes
+              </label>
+              <textarea
+                rows={2}
+                value={form.installNotes}
+                onChange={(e) => setForm({...form, installNotes: e.target.value})}
+                placeholder="Steps shown to the customer after purchase."
+                className="w-full rounded-xl border border-white/10 bg-[#07080A] p-3 text-xs text-white focus:outline-none focus:border-amber-400"
+              />
             </div>
           </div>
 
@@ -2570,15 +2565,6 @@ export function OwnerStudioPage({
             (safePurchasePage + 1) * PURCHASE_PAGE_SIZE,
           );
 
-          const normalizedCustomerQuery = customerSearch.trim().toLowerCase();
-          const filteredCustomers = normalizedCustomerQuery
-            ? customers.filter(
-                (c) =>
-                  c.email.toLowerCase().includes(normalizedCustomerQuery) ||
-                  c.displayName.toLowerCase().includes(normalizedCustomerQuery),
-              )
-            : customers;
-
           return (
             <div className="space-y-6">
               <form
@@ -2592,23 +2578,9 @@ export function OwnerStudioPage({
                       Customer Purchase Ledger ({purchases.length})
                     </h2>
                   </div>
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border text-xs font-semibold w-fit ${
-                      integrations?.customerAuthConfigured
-                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                        : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
-                    }`}
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {integrations?.customerAuthConfigured
-                        ? 'Customer Email Verification & Matching Active'
-                        : 'Customer Auth Pending'}
-                    </span>
-                  </span>
                 </div>
                 <p className="text-xs text-zinc-400">
-                  Verified Payhip webhook orders appear automatically here and unlock downloads only when a customer signs in and verifies ownership of the matching email address.
+                  Verified Payhip webhook orders appear automatically here. Buyers unlock delivery with their receipt email and Payhip transaction ID, with no account.
                 </p>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <input
@@ -2743,141 +2715,6 @@ export function OwnerStudioPage({
                 )}
               </div>
 
-              {/* Server-Managed Registered Customer Accounts Directory */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
-                <div className="p-5 sm:p-6 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <Users className="w-5 h-5 text-sky-400 shrink-0" />
-                    <div>
-                      <h3 className="font-display text-lg font-semibold text-white">
-                        Registered Customer Accounts ({customersTotalCount})
-                      </h3>
-                      <p className="text-xs text-zinc-400">
-                        Approve verification or revoke sessions independently from Owner Studio.
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={customersLoading}
-                    onClick={() => void fetchCustomers()}
-                    className="min-h-[40px] px-3.5 rounded-xl border border-white/10 hover:border-sky-400/40 text-xs font-medium text-zinc-200 inline-flex items-center gap-2 cursor-pointer disabled:opacity-60 self-start sm:self-auto"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${customersLoading ? 'animate-spin' : ''}`} />
-                    <span>{customersLoading ? 'Loading...' : 'Refresh Directory'}</span>
-                  </button>
-                </div>
-
-                <div className="p-4 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="relative flex-1 max-w-sm">
-                    <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="search"
-                      value={customerSearch}
-                      onChange={(e) => setCustomerSearch(e.target.value)}
-                      placeholder="Filter by customer email or name..."
-                      className="w-full min-h-[40px] rounded-xl border border-white/10 bg-[#07080A] pl-10 pr-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
-                    />
-                  </div>
-                  <span className="text-xs font-mono text-zinc-400 tabular-nums">
-                    Showing {filteredCustomers.length} of {customersTotalCount}
-                  </span>
-                </div>
-
-                {filteredCustomers.length === 0 ? (
-                  <div className="p-8 text-center text-sm text-zinc-400">
-                    {customersLoading
-                      ? 'Loading registered customer accounts...'
-                      : customers.length === 0
-                        ? 'No registered customer accounts yet.'
-                        : 'No customers match your filter.'}
-                  </div>
-                ) : (
-                  <div className="divide-y divide-white/[0.07]">
-                    {filteredCustomers.map((c) => {
-                      const customerEmailLower = c.email.trim().toLowerCase();
-                      const customerOrders = purchases.filter(
-                        (p) => p.customerEmail.trim().toLowerCase() === customerEmailLower,
-                      );
-                      const verifiedCount = customerOrders.filter(
-                        (p) => p.status === 'verified',
-                      ).length;
-                      const refundedCount = customerOrders.filter(
-                        (p) => p.status === 'refunded',
-                      ).length;
-                      const busy = customerUpdatingUid === c.uid;
-
-                      return (
-                        <div
-                          key={c.uid}
-                          className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="text-sm font-semibold text-white truncate">
-                                {c.displayName || c.email}{' '}
-                                <span className="text-xs font-mono font-normal text-sky-300">
-                                  ({c.email})
-                                </span>
-                              </p>
-                              <span
-                                className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${
-                                  c.emailVerified
-                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                                    : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
-                                }`}
-                              >
-                                {c.emailVerified ? 'Verified' : 'Awaiting Receipt/Approval'}
-                              </span>
-                            </div>
-                            <p className="mt-0.5 text-xs font-mono text-zinc-400 truncate">
-                              Auth: {c.authProvider} · Passkeys: {c.passkeyCount ?? 0} · Device:{' '}
-                              {c.lastDevice || 'Web Browser'}
-                              {c.lastSignInAt
-                                ? ` · Last Sign-In: ${new Date(c.lastSignInAt).toLocaleDateString()}`
-                                : ''}
-                            </p>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
-                            <span className="font-mono px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
-                              {verifiedCount} verified
-                            </span>
-                            {refundedCount > 0 && (
-                              <span className="font-mono px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300">
-                                {refundedCount} refunded
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void handleUpdateCustomerRecord(c.uid, {
-                                  emailVerified: !c.emailVerified,
-                                })
-                              }
-                              className="min-h-[36px] px-3 rounded-lg border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 font-medium cursor-pointer disabled:opacity-50"
-                            >
-                              {c.emailVerified ? 'Unverify' : 'Approve Account'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void handleUpdateCustomerRecord(c.uid, {revokeSessions: true})
-                              }
-                              className="min-h-[36px] px-3 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-200 font-medium cursor-pointer disabled:opacity-50"
-                            >
-                              Revoke Sessions
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
             </div>
           );
         })()}
