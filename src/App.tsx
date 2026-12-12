@@ -152,50 +152,35 @@ export default function App() {
   const lastSyncedProfileKeyRef = useRef<string | null>(null);
 
   const loadStorefront = useCallback(async () => {
-    setError(null);
-    setLoading(true);
-
-    // The Firebase public catalog is an independent source of published games.
-    // A missing Express catalog endpoint must not blank the entire storefront.
-    const [catalogResult, integrationsResult, cloudGamesResult] = await Promise.allSettled([
-      fetch('/api/catalog'),
-      fetch('/api/integrations/status'),
-      fetchPublicGamesFromCloud(),
-    ]);
-
-    const mergedById = new Map<string, PublicGameListing>();
-
-    if (cloudGamesResult.status === 'fulfilled') {
-      for (const game of cloudGamesResult.value) {
-        if (game.status !== 'draft') mergedById.set(game.id, game);
-      }
-    }
-
-    if (catalogResult.status === 'fulfilled' && catalogResult.value.ok) {
-      try {
-        const catalogData = (await catalogResult.value.json()) as {
-          games?: PublicGameListing[];
-        };
-        for (const game of Array.isArray(catalogData.games) ? catalogData.games : []) {
-          mergedById.set(game.id, game);
+    try {
+      setError(null);
+      const [catRes, intRes, cloudGames] = await Promise.all([
+        fetch('/api/catalog').catch(() => null),
+        fetch('/api/integrations/status').catch(() => null),
+        fetchPublicGamesFromCloud().catch(() => []),
+      ]);
+      const serverGames =
+        catRes && catRes.ok
+          ? (((await catRes.json()) as {games?: PublicGameListing[]}).games ?? [])
+          : [];
+      const mergedById = new Map<string, PublicGameListing>();
+      if (Array.isArray(cloudGames)) {
+        for (const cg of cloudGames) {
+          if (cg && cg.status !== 'draft') mergedById.set(cg.id, cg);
         }
-      } catch (catalogError) {
-        console.warn('Server catalog response could not be read; using cloud catalog.', catalogError);
       }
-    } else if (catalogResult.status === 'rejected' || !catalogResult.value.ok) {
-      console.warn('Server catalog is unavailable; using the Firebase public catalog.');
-    }
-
-    if (integrationsResult.status === 'fulfilled' && integrationsResult.value.ok) {
-      try {
-        setIntegrations((await integrationsResult.value.json()) as IntegrationReadiness);
-      } catch (integrationError) {
-        console.warn('Integration status response could not be read.', integrationError);
+      for (const sg of serverGames) {
+        if (sg) mergedById.set(sg.id, sg);
       }
+      setGames(Array.from(mergedById.values()));
+      if (intRes && intRes.ok) {
+        setIntegrations((await intRes.json()) as IntegrationReadiness);
+      }
+    } catch {
+      // Keep existing games or fallback gracefully without blocking the storefront
+    } finally {
+      setLoading(false);
     }
-
-    setGames(Array.from(mergedById.values()));
-    setLoading(false);
   }, []);
 
   useEffect(() => {
