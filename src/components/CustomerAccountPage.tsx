@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useState} from 'react';
 import type {FormEvent} from 'react';
 import {
   AlertCircle,
@@ -7,9 +7,6 @@ import {
   Library,
   Receipt,
   RefreshCw,
-  Settings,
-  ShieldCheck,
-  User,
   UserCheck,
 } from 'lucide-react';
 import type {
@@ -18,12 +15,7 @@ import type {
   IntegrationReadiness,
   PublicGameListing,
 } from '../../shared/types.ts';
-import {
-  updateCustomerProfile,
-  verifyCustomerPurchaseTxn,
-  type PasskeyMeta,
-} from '../lib/localAuth.ts';
-import {useDeviceCompatibility} from '../hooks/useDeviceCompatibility.ts';
+import {verifyCustomerPurchaseTxn, type PasskeyMeta} from '../lib/localAuth.ts';
 
 interface CustomerAccountPageProps {
   integrations: IntegrationReadiness | null;
@@ -46,7 +38,7 @@ interface CustomerAccountPageProps {
   onSelectGame: (gameId: string) => void;
 }
 
-type AccountTab = 'library' | 'history' | 'profile';
+type AccountTab = 'library' | 'history';
 
 export function CustomerAccountPage({
   customerUser,
@@ -55,22 +47,10 @@ export function CustomerAccountPage({
   unlockedGames,
   purchasesLoading,
   onRefreshCustomer,
-  onCustomerAuthenticated,
   onOpenLibrary,
   onSelectGame,
 }: CustomerAccountPageProps) {
-  const device = useDeviceCompatibility();
-
   const [tab, setTab] = useState<AccountTab>('library');
-  const [editingDisplayName, setEditingDisplayName] = useState(
-    customerUser?.displayName || 'Player',
-  );
-  const [editingEmail, setEditingEmail] = useState(
-    customerUser?.email && !customerUser.email.endsWith('@adventureforge.local')
-      ? customerUser.email
-      : '',
-  );
-
   const [txnClaimInput, setTxnClaimInput] = useState('');
   const [claimingTxn, setClaimingTxn] = useState(false);
 
@@ -78,49 +58,7 @@ export function CustomerAccountPage({
     tone: 'success' | 'info' | 'error';
     text: string;
   } | null>(null);
-  const [savingProfile, setSavingProfile] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (customerUser) {
-      if (customerUser.displayName) setEditingDisplayName(customerUser.displayName);
-      if (customerUser.email && !customerUser.email.endsWith('@adventureforge.local')) {
-        setEditingEmail(customerUser.email);
-      }
-    }
-  }, [customerUser]);
-
-  const handleSaveProfile = async (e: FormEvent) => {
-    e.preventDefault();
-    setSavingProfile(true);
-    setStatusMessage(null);
-    try {
-      const updated = await updateCustomerProfile(
-        {
-          displayName: editingDisplayName.trim() || 'Player',
-          email: editingEmail.trim() || undefined,
-        },
-        customerToken,
-      );
-      await onCustomerAuthenticated({
-        customer: updated,
-        token: customerToken || 'cust_auto_session',
-        passkeys: [],
-      });
-      await onRefreshCustomer();
-      setStatusMessage({
-        tone: 'success',
-        text: `Player profile updated for "${updated.displayName}".`,
-      });
-    } catch (err) {
-      setStatusMessage({
-        tone: 'error',
-        text: err instanceof Error ? err.message : 'Could not save profile.',
-      });
-    } finally {
-      setSavingProfile(false);
-    }
-  };
 
   const handleClaimPurchaseTxn = async (e: FormEvent) => {
     e.preventDefault();
@@ -184,7 +122,6 @@ export function CustomerAccountPage({
   const tabs: Array<{id: AccountTab; label: string}> = [
     {id: 'library', label: `My Library (${unlockedGames.length})`},
     {id: 'history', label: `Purchase History (${customerPurchases.length})`},
-    {id: 'profile', label: 'Player Profile & Settings'},
   ];
 
   return (
@@ -419,82 +356,6 @@ export function CustomerAccountPage({
           </div>
         )}
 
-        {/* TAB: Player Profile & Settings */}
-        {tab === 'profile' && (
-          <div className="space-y-6">
-            <div className="flex items-center gap-2.5">
-              <Settings className="w-5 h-5 text-amber-300" />
-              <h2 className="font-display text-xl font-semibold text-white">
-                Player Profile &amp; Preferences
-              </h2>
-            </div>
-
-            <p className="text-xs text-zinc-400 leading-relaxed">
-              Adjust your player display name or associated Payhip purchase email below. No passwords, credentials, or secrets required.
-            </p>
-
-            <form onSubmit={handleSaveProfile} className="space-y-4 max-w-md">
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Player Display Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={editingDisplayName}
-                  onChange={(e) => setEditingDisplayName(e.target.value)}
-                  placeholder="e.g. Player, Legend77"
-                  className="w-full min-h-[46px] rounded-xl border border-white/15 bg-[#07080A] px-4 text-sm text-white focus:outline-none focus:border-amber-400"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Payhip Order Email (Optional)
-                </label>
-                <input
-                  type="email"
-                  value={editingEmail}
-                  onChange={(e) => setEditingEmail(e.target.value)}
-                  placeholder="email@example.com used during Payhip checkout"
-                  className="w-full min-h-[46px] rounded-xl border border-white/15 bg-[#07080A] px-4 text-sm text-white focus:outline-none focus:border-amber-400"
-                />
-                <p className="text-[11px] text-zinc-500 mt-1">
-                  If set, any Payhip order matching this email can automatically bind to your library.
-                </p>
-              </div>
-
-              <button
-                type="submit"
-                disabled={savingProfile}
-                className="gold-pill-button min-h-[46px] px-6 rounded-xl text-xs font-extrabold text-[#07080A] cursor-pointer"
-              >
-                {savingProfile ? 'Saving...' : 'Save Profile'}
-              </button>
-            </form>
-
-            <dl className="divide-y divide-white/[0.07] border-t border-b border-white/[0.07] text-sm pt-2">
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Account Access</dt>
-                <dd className="text-emerald-300 font-medium">Automatic / Zero Login</dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Current Device</dt>
-                <dd className="text-zinc-200 text-right">
-                  {device.platformLabel} ({device.browserFamily})
-                </dd>
-              </div>
-            </dl>
-
-            <div className="rounded-2xl border border-emerald-500/25 bg-[#0E1116] p-4 flex items-start gap-3">
-              <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-              <div className="text-xs text-zinc-300 leading-relaxed">
-                <span className="font-semibold text-white">Direct Customer Access: </span>
-                Your customer account is immediately accessible. To unlock downloaded packages for your purchases, simply paste your Payhip receipt Transaction ID in the library view above.
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );
