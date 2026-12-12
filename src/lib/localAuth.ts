@@ -18,6 +18,7 @@ export interface StudioSessionPayload {
   idleExpiresAt: number;
   idleTimeoutMs: number;
   rememberMe?: boolean;
+  generatedRecoveryCode?: string;
 }
 
 export interface CustomerSessionState {
@@ -83,6 +84,22 @@ function customerAuthHeaders(token?: string | null): Record<string, string> {
   return headers;
 }
 
+function formatWebAuthnClientError(err: unknown, fallback: string): Error {
+  if (err instanceof DOMException) {
+    if (err.name === 'NotAllowedError') {
+      return new Error(
+        'Passkey prompt was cancelled or blocked by this preview frame. Use your passcode below, or open the store directly in Safari to use Face ID / Touch ID.',
+      );
+    }
+    if (err.name === 'SecurityError') {
+      return new Error(
+        'WebAuthn passkeys must be run on the store’s direct HTTPS origin rather than an embedded frame. Sign in with your passcode or open in a full Safari tab.',
+      );
+    }
+  }
+  return err instanceof Error ? err : new Error(fallback);
+}
+
 // =========================================================================
 // OWNER STUDIO SERVER-SIDE AUTHENTICATION & WEBAUTHN PASSKEYS
 // =========================================================================
@@ -119,12 +136,17 @@ export async function fetchOwnerSession(
 export async function setupOwnerPasscode(
   password: string,
   rememberMe = true,
+  recoveryCode?: string,
 ): Promise<StudioSessionPayload> {
   const res = await fetch('/api/studio/setup', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     credentials: 'include',
-    body: JSON.stringify({password, rememberMe}),
+    body: JSON.stringify({
+      password,
+      rememberMe,
+      ...(recoveryCode?.trim() ? {recoveryCode: recoveryCode.trim()} : {}),
+    }),
   });
   if (!res.ok) {
     throw await parseError(res, 'Could not configure Owner Studio passcode.');
@@ -140,6 +162,9 @@ export async function setupOwnerPasscode(
     idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
     idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 30,
     rememberMe: data.rememberMe ?? rememberMe,
+    ...(typeof data.generatedRecoveryCode === 'string'
+      ? {generatedRecoveryCode: data.generatedRecoveryCode}
+      : {}),
   };
 }
 
@@ -171,7 +196,7 @@ export async function loginOwnerWithPasscode(
 }
 
 export async function recoverOwnerPasscode(params: {
-  ownerEmail: string;
+  ownerEmail?: string;
   recoveryKey: string;
   newPassword: string;
 }): Promise<string> {
@@ -186,6 +211,23 @@ export async function recoverOwnerPasscode(params: {
   }
   const data = (await res.json()) as {message?: string};
   return data.message || 'Owner passcode updated.';
+}
+
+export async function updateOwnerRecoveryCode(
+  recoveryCode: string,
+  token?: string | null,
+): Promise<string> {
+  const res = await fetch('/api/studio/recovery-code', {
+    method: 'POST',
+    headers: ownerAuthHeaders(token && token !== 'cookie_session' ? token : undefined),
+    credentials: 'include',
+    body: JSON.stringify({recoveryCode}),
+  });
+  if (!res.ok) {
+    throw await parseError(res, 'Could not save Owner recovery passphrase.');
+  }
+  const data = (await res.json()) as {message?: string};
+  return data.message || 'Owner recovery passphrase saved.';
 }
 
 export async function logoutOwnerSession(token?: string | null): Promise<void> {
@@ -255,18 +297,23 @@ export async function loginOwnerWithPasskey(rememberMe = true): Promise<StudioSe
     );
   }
 
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: base64UrlToBuffer(chData.challenge),
-      rpId: chData.rpId,
-      allowCredentials: chData.allowCredentialIds.map((id) => ({
-        id: base64UrlToBuffer(id),
-        type: 'public-key',
-      })),
-      userVerification: 'required',
-      timeout: 60000,
-    },
-  })) as PublicKeyCredential | null;
+  let assertion: PublicKeyCredential | null = null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: base64UrlToBuffer(chData.challenge),
+        rpId: chData.rpId,
+        allowCredentials: chData.allowCredentialIds.map((id) => ({
+          id: base64UrlToBuffer(id),
+          type: 'public-key',
+        })),
+        userVerification: 'required',
+        timeout: 60000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (err) {
+    throw formatWebAuthnClientError(err, 'Face ID / Passkey sign-in failed.');
+  }
 
   if (!assertion) {
     throw new Error('Passkey sign-in was cancelled.');
@@ -450,27 +497,32 @@ export async function enrollCustomerPasskey(
   };
 
   const userIdBytes = new TextEncoder().encode(customer.uid.slice(0, 64));
-  const cred = (await navigator.credentials.create({
-    publicKey: {
-      challenge: base64UrlToBuffer(chData.challenge),
-      rp: {id: chData.rpId, name: chData.rpName},
-      user: {
-        id: userIdBytes,
-        name: customer.email,
-        displayName: customer.displayName || customer.email,
+  let cred: PublicKeyCredential | null = null;
+  try {
+    cred = (await navigator.credentials.create({
+      publicKey: {
+        challenge: base64UrlToBuffer(chData.challenge),
+        rp: {id: chData.rpId, name: chData.rpName},
+        user: {
+          id: userIdBytes,
+          name: customer.email,
+          displayName: customer.displayName || customer.email,
+        },
+        pubKeyCredParams: [
+          {alg: -7, type: 'public-key'},
+          {alg: -257, type: 'public-key'},
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          userVerification: 'required',
+          residentKey: 'required',
+        },
+        timeout: 60000,
       },
-      pubKeyCredParams: [
-        {alg: -7, type: 'public-key'},
-        {alg: -257, type: 'public-key'},
-      ],
-      authenticatorSelection: {
-        authenticatorAttachment: 'platform',
-        userVerification: 'required',
-        residentKey: 'required',
-      },
-      timeout: 60000,
-    },
-  })) as PublicKeyCredential | null;
+    })) as PublicKeyCredential | null;
+  } catch (err) {
+    throw formatWebAuthnClientError(err, 'Passkey enrollment failed.');
+  }
 
   if (!cred) {
     throw new Error('Passkey enrollment cancelled.');
@@ -555,18 +607,23 @@ export async function loginCustomerWithPasskey(
     );
   }
 
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: base64UrlToBuffer(chData.challenge),
-      rpId: chData.rpId,
-      allowCredentials: chData.allowCredentialIds.map((id) => ({
-        id: base64UrlToBuffer(id),
-        type: 'public-key',
-      })),
-      userVerification: 'required',
-      timeout: 60000,
-    },
-  })) as PublicKeyCredential | null;
+  let assertion: PublicKeyCredential | null = null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: base64UrlToBuffer(chData.challenge),
+        rpId: chData.rpId,
+        allowCredentials: chData.allowCredentialIds.map((id) => ({
+          id: base64UrlToBuffer(id),
+          type: 'public-key',
+        })),
+        userVerification: 'required',
+        timeout: 60000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (err) {
+    throw formatWebAuthnClientError(err, 'Face ID / Passkey sign-in failed.');
+  }
 
   if (!assertion) {
     throw new Error('Passkey sign-in was cancelled.');

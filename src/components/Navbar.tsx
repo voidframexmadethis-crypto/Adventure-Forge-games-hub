@@ -137,6 +137,7 @@ export function Navbar({
         (activeRoute === 'studio' || activeRoute === 'owner-login') &&
         activeStudioTab !== 'uploader',
       onClick: () => goStudio('listings'),
+      isBigYellow: true,
     },
     {
       key: 'uploader',
@@ -238,34 +239,29 @@ export function Navbar({
             </kbd>
           </button>
 
-          {/* Right Account / Sign In Cluster */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Right Header Navigation: Big Yellow Owner Studio Button + Customer Account Button */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {/* Big Yellow Owner Studio Button */}
             <button
               type="button"
-              onClick={() => go('account')}
-              aria-label={customerUser ? 'Open customer account' : 'Sign in'}
-              className="hidden sm:flex w-9 h-9 rounded-full border border-amber-400/35 bg-gradient-to-br from-amber-500/20 to-[#111520] items-center justify-center text-amber-200 text-xs font-bold shrink-0 cursor-pointer hover:border-amber-300 transition-colors"
+              onClick={() => goStudio('listings')}
+              className="min-h-[42px] px-4 sm:px-5 rounded-full bg-amber-400 hover:bg-amber-300 active:scale-95 text-black font-black text-xs sm:text-sm inline-flex items-center gap-2 border-2 border-amber-300 shadow-[0_0_22px_rgba(245,196,81,0.6)] transition-all cursor-pointer whitespace-nowrap shrink-0"
+              aria-label="Owner Studio - Instant Direct Access"
             >
-              {accountInitial ? accountInitial : <User className="w-4 h-4 text-amber-200" />}
+              <Crown className="w-4 h-4 text-black shrink-0 fill-black" />
+              <span>Owner Studio</span>
             </button>
 
+            {/* Customer Account & Library Button */}
             <button
               type="button"
               onClick={() => go('account')}
-              className={`min-h-[38px] sm:min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-full px-3 sm:px-4 text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                customerUser
-                  ? 'border border-amber-400/45 bg-amber-400/15 hover:bg-amber-400/25 text-amber-200'
-                  : 'border border-amber-400/60 bg-[#12141B] hover:bg-amber-400/15 text-amber-200 shadow-[0_0_16px_-6px_rgba(245,196,81,0.45)]'
-              }`}
+              className="min-h-[42px] px-3.5 sm:px-4 rounded-full border border-white/20 bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 hover:text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0"
+              aria-label="Customer Account & Library"
             >
-              {accountInitial ? (
-                <span className="sm:hidden w-4 h-4 rounded-full bg-amber-400/25 text-[10px] font-bold flex items-center justify-center text-amber-200">
-                  {accountInitial}
-                </span>
-              ) : (
-                <User className="sm:hidden w-3.5 h-3.5 text-amber-300 shrink-0" />
-              )}
-              <span>{accountLabel}</span>
+              <User className="w-4 h-4 text-amber-300 shrink-0" />
+              <span className="hidden sm:inline">{accountLabel}</span>
+              <span className="sm:hidden">Account</span>
             </button>
           </div>
         </div>
@@ -279,6 +275,22 @@ export function Navbar({
         <div className="w-full space-y-2">
           {sidebarItems.map((item) => {
             const Icon = item.icon;
+            if (item.isBigYellow) {
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  aria-current={item.active ? 'page' : undefined}
+                  onClick={item.onClick}
+                  className="w-full py-3 px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer bg-amber-400 hover:bg-amber-300 text-black font-extrabold border-2 border-amber-300 shadow-[0_0_24px_rgba(245,196,81,0.65)]"
+                >
+                  <Crown className="w-5 h-5 text-black shrink-0 fill-black" />
+                  <span className="text-[11px] font-black leading-tight text-center text-black">
+                    Owner Studio
+                  </span>
+                </button>
+              );
+            }
             return (
               <button
                 key={item.key}
@@ -409,10 +421,10 @@ export function Navbar({
               <button
                 type="button"
                 onClick={() => goStudio('listings')}
-                className="w-full min-h-[48px] flex items-center gap-3 rounded-2xl px-4 border border-white/[0.08] bg-white/[0.03] hover:border-amber-400/35 text-sm font-medium text-zinc-100 cursor-pointer"
+                className="w-full min-h-[50px] flex items-center justify-center gap-2.5 rounded-2xl px-4 bg-amber-400 hover:bg-amber-300 text-black font-black text-sm border-2 border-amber-300 shadow-[0_0_24px_rgba(245,196,81,0.65)] cursor-pointer"
               >
-                <Crown className="w-4 h-4 text-amber-300 shrink-0" />
-                <span>Owner Studio</span>
+                <Crown className="w-5 h-5 text-black shrink-0 fill-black" />
+                <span>Owner Studio (Instant Access)</span>
               </button>
 
               <button

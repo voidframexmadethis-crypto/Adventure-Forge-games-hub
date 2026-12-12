@@ -105,6 +105,7 @@ export default function App() {
   // Strictly server-verified Owner Studio state (zero localStorage secrets/tokens)
   const [studioSession, setStudioSession] = useState<StudioSessionPayload | null>(null);
   const [ownerSessionNotice, setOwnerSessionNotice] = useState<string | null>(null);
+  const [generatedRecoveryCode, setGeneratedRecoveryCode] = useState<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
   // Strictly server-verified Customer Session & Purchase Entitlements (zero localStorage secrets)
@@ -242,6 +243,7 @@ export default function App() {
     (reason?: string) => {
       const currentToken = studioSession?.token;
       setStudioSession(null);
+      setGeneratedRecoveryCode(null);
       setOwnerSessionNotice(reason || 'You have signed out of Owner Studio.');
       void logoutOwnerSession(currentToken);
       if (route === 'studio' || route === 'owner-login') {
@@ -530,6 +532,8 @@ export default function App() {
                     onLogout={handleStudioLogout}
                     integrations={integrations}
                     onRefreshCatalog={loadStorefront}
+                    generatedRecoveryCode={generatedRecoveryCode}
+                    onDismissRecoveryCode={() => setGeneratedRecoveryCode(null)}
                   />
                 ) : (
                   <OwnerLoginPage
@@ -538,7 +542,9 @@ export default function App() {
                     onLoginSuccess={async (sess) => {
                       lastActivityRef.current = Date.now();
                       setOwnerSessionNotice(null);
-                      setStudioSession(sess);
+                      const {generatedRecoveryCode: nextRecoveryCode, ...cleanSession} = sess;
+                      setGeneratedRecoveryCode(nextRecoveryCode ?? null);
+                      setStudioSession(cleanSession);
                       if (pendingStudioTab) {
                         setStudioLaunchTab(pendingStudioTab);
                         setPendingStudioTab(null);

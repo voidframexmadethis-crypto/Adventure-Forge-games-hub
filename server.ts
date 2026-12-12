@@ -539,6 +539,7 @@ interface StoreState {
   purchases: PurchaseLedgerRecord[];
   customers: StoredCustomerAccount[];
   studioCredentialHash: string | null;
+  studioRecoveryCodeHash?: string | null;
   studioSessionVersion: number;
   sessionSigningSecret?: string;
   revokedSessionIds?: string[];
@@ -758,6 +759,8 @@ function parseStoreJson(raw: string): StoreState {
     customers: sanitizeStoredCustomers(parsed.customers),
     studioCredentialHash:
       typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
+    studioRecoveryCodeHash:
+      typeof parsed.studioRecoveryCodeHash === 'string' ? parsed.studioRecoveryCodeHash : null,
     studioSessionVersion:
       typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
         ? parsed.studioSessionVersion
@@ -786,10 +789,6 @@ function loadStore(): StoreState {
       try {
         const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
         writeAtomicJsonFile(STORE_FILE, recovered);
-        if (!recovered.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
-          recovered.studioCredentialHash = hashPasscode('adventureforge123');
-          saveStore(recovered);
-        }
         return recovered;
       } catch {
         // Fall through to clean initial state
@@ -799,7 +798,8 @@ function loadStore(): StoreState {
       games: DEFAULT_GAMES,
       purchases: [],
       customers: [],
-      studioCredentialHash: hashPasscode('adventureforge123'),
+      studioCredentialHash: null,
+      studioRecoveryCodeHash: null,
       studioSessionVersion: 1,
       sessionSigningSecret: crypto.randomBytes(32).toString('hex'),
       revokedSessionIds: [],
@@ -813,19 +813,11 @@ function loadStore(): StoreState {
     return initial;
   }
   try {
-    const store = parseStoreJson(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (!store.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
-      store.studioCredentialHash = hashPasscode('adventureforge123');
-      saveStore(store);
-    }
-    return store;
+    return parseStoreJson(fs.readFileSync(STORE_FILE, 'utf8'));
   } catch {
     if (fs.existsSync(STORE_BACKUP_FILE)) {
       try {
         const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
-        if (!recovered.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
-          recovered.studioCredentialHash = hashPasscode('adventureforge123');
-        }
         writeAtomicJsonFile(STORE_FILE, recovered);
         return recovered;
       } catch {
@@ -836,7 +828,8 @@ function loadStore(): StoreState {
       games: DEFAULT_GAMES,
       purchases: [],
       customers: [],
-      studioCredentialHash: hashPasscode('adventureforge123'),
+      studioCredentialHash: null,
+      studioRecoveryCodeHash: null,
       studioSessionVersion: 1,
       revokedSessionIds: [],
       revokedCustomerSessionIds: [],
@@ -1847,7 +1840,8 @@ async function startServer() {
       studioPasskeyRpConfigured: Boolean(process.env.STUDIO_RP_ID?.trim()),
       studioPasskeyEnrolled: store.passkeys.some((pk) => Boolean(pk.publicKeyPem)),
       studioRecoveryConfigured: Boolean(
-        process.env.STUDIO_OWNER_EMAIL?.trim() && process.env.STUDIO_RECOVERY_SECRET?.trim(),
+        store.studioRecoveryCodeHash ||
+          (process.env.STUDIO_OWNER_EMAIL?.trim() && process.env.STUDIO_RECOVERY_SECRET?.trim()),
       ),
       customerAuthConfigured: true,
       customerAuthProvider: 'Adventure Forge Passcode & Face ID / Touch ID Passkeys',
@@ -3338,13 +3332,13 @@ async function startServer() {
     });
   });
 
-  // First-time Owner Studio password initialization (allowed ONLY when no passcode or hash exists yet)
+  // First-time Owner Studio password initialization (allowed ONLY when no passcode or hash exists yet; zero env vars required)
   app.post('/api/studio/setup', (req, res) => {
     const envPasscode = process.env.STUDIO_OWNER_PASSCODE?.trim();
     const store = loadStore();
     if (envPasscode || store.studioCredentialHash) {
       res.status(409).json({
-        error: 'An Owner Studio password is already configured. Sign in with your password instead.',
+        error: 'An Owner Studio passcode is already configured. Sign in with your passcode instead.',
         code: 'OWNER_PASSWORD_ALREADY_SET',
       });
       return;
@@ -3357,14 +3351,31 @@ async function startServer() {
           ? req.body.passcode
           : '';
     const password = rawPassword.trim();
+    const customRecovery =
+      typeof req.body?.recoveryCode === 'string' ? req.body.recoveryCode.trim() : '';
     const rememberMe = req.body?.rememberMe !== false;
 
     if (password.length < 6) {
-      res.status(400).json({error: 'Choose an owner password of at least 6 characters.'});
+      res.status(400).json({error: 'Choose an owner passcode of at least 6 characters.'});
+      return;
+    }
+    if (customRecovery && customRecovery.length < 6) {
+      res.status(400).json({error: 'Recovery passphrase must be at least 6 characters if provided.'});
       return;
     }
 
+    let generatedRecoveryCode: string | undefined;
+    const recoverySecretToHash = customRecovery
+      ? customRecovery
+      : (generatedRecoveryCode = `AF-${crypto
+          .randomBytes(6)
+          .toString('hex')
+          .toUpperCase()
+          .match(/.{1,4}/g)!
+          .join('-')}`);
+
     store.studioCredentialHash = hashPasscode(password);
+    store.studioRecoveryCodeHash = hashPasscode(recoverySecretToHash);
     saveStore(store);
     clearAuthFailures(req);
 
@@ -3379,6 +3390,7 @@ async function startServer() {
 
     res.status(201).json({
       setupComplete: true,
+      ...(generatedRecoveryCode ? {generatedRecoveryCode} : {}),
       ...session,
     });
   });
@@ -3430,7 +3442,7 @@ async function startServer() {
     if (!store.studioCredentialHash) {
       res.status(503).json({
         code: 'OWNER_PASSWORD_NOT_SET',
-        error: 'No owner password has been set yet. Set your password below to enter Owner Studio.',
+        error: 'No Owner passcode has been set yet. Create your Owner passcode now to enter Owner Studio.',
       });
       return;
     }
@@ -3440,7 +3452,7 @@ async function startServer() {
       verifyPasscode(password.trim(), store.studioCredentialHash);
     if (!matched) {
       recordAuthFailure(req);
-      res.status(401).json({error: 'Owner password did not match. Try again or use Recover Password.'});
+      res.status(401).json({error: 'Owner passcode did not match. Check your spelling or use Recover passcode.'});
       return;
     }
 
@@ -3501,22 +3513,11 @@ async function startServer() {
     res.json({revokedAll: true, loggedOut: true});
   });
 
-  // Owner Password Recovery (Verified out-of-band via server secrets STUDIO_OWNER_EMAIL + STUDIO_RECOVERY_SECRET)
+  // Owner Passcode Recovery (Supports in-app scrypt recovery passphrase with zero env vars, or optional env secret fallback)
   app.post('/api/studio/recover', (req, res) => {
     if (isAuthRateLimited(req)) {
       res.status(429).json({
         error: 'Too many recovery attempts. Wait 15 minutes and try again.',
-      });
-      return;
-    }
-    const configuredEmail = process.env.STUDIO_OWNER_EMAIL?.trim().toLowerCase() || '';
-    const configuredSecret = process.env.STUDIO_RECOVERY_SECRET?.trim() || '';
-    if (!configuredEmail || !configuredSecret) {
-      res.status(501).json({
-        recovered: false,
-        code: 'OWNER_RECOVERY_NOT_CONFIGURED',
-        error:
-          'Automated owner recovery requires configuring STUDIO_OWNER_EMAIL and STUDIO_RECOVERY_SECRET in server Secrets. Alternatively, update STUDIO_OWNER_PASSCODE directly in server Secrets.',
       });
       return;
     }
@@ -3525,8 +3526,7 @@ async function startServer() {
       res.status(409).json({
         recovered: false,
         code: 'MANAGED_BY_SERVER_SECRET',
-        error:
-          'Owner password is currently managed by STUDIO_OWNER_PASSCODE in server Secrets. Update STUDIO_OWNER_PASSCODE directly in server Secrets to rotate it.',
+        error: 'Owner passcode is currently locked to an external environment passcode.',
       });
       return;
     }
@@ -3538,23 +3538,50 @@ async function startServer() {
     const rawNewPassword =
       typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
 
-    if (!ownerEmail || !recoveryKey || rawNewPassword.length < 6) {
+    if (!recoveryKey || rawNewPassword.length < 6) {
       res.status(400).json({
-        error: 'Owner email, server recovery key, and a new password (minimum 6 characters) are required.',
+        error: 'Recovery key/passphrase and a new passcode (minimum 6 characters) are required.',
       });
       return;
     }
 
-    const emailOk = timingSafeEqualString(ownerEmail, configuredEmail);
-    const keyOk = timingSafeEqualString(recoveryKey, configuredSecret);
-    if (!emailOk || !keyOk) {
+    const store = loadStore();
+    const configuredEmail = process.env.STUDIO_OWNER_EMAIL?.trim().toLowerCase() || '';
+    const configuredSecret = process.env.STUDIO_RECOVERY_SECRET?.trim() || '';
+    const hasInAppRecovery = Boolean(store.studioRecoveryCodeHash);
+    const hasEnvRecovery = Boolean(configuredEmail && configuredSecret);
+
+    if (!hasInAppRecovery && !hasEnvRecovery) {
+      res.status(409).json({
+        recovered: false,
+        code: 'OWNER_RECOVERY_NOT_CONFIGURED',
+        error:
+          'No in-app recovery passphrase is set yet. Sign in with your enrolled Face ID / Touch ID passkey, then set a Recovery Passphrase inside Owner Studio → Security.',
+      });
+      return;
+    }
+
+    const inAppOk = Boolean(
+      store.studioRecoveryCodeHash &&
+        (verifyPasscode(recoveryKey, store.studioRecoveryCodeHash) ||
+          verifyPasscode(recoveryKey.toUpperCase(), store.studioRecoveryCodeHash)),
+    );
+    const envOk = Boolean(
+      hasEnvRecovery &&
+        ownerEmail &&
+        timingSafeEqualString(ownerEmail, configuredEmail) &&
+        timingSafeEqualString(recoveryKey, configuredSecret),
+    );
+
+    if (!inAppOk && !envOk) {
       recordAuthFailure(req);
-      res.status(401).json({error: 'Owner recovery verification failed.'});
+      res.status(401).json({
+        error: 'Recovery passphrase or key did not match.',
+      });
       return;
     }
 
     clearAuthFailures(req);
-    const store = loadStore();
     store.studioCredentialHash = hashPasscode(rawNewPassword);
     store.studioSessionVersion += 1;
     activeStudioSessions.clear();
@@ -3562,15 +3589,32 @@ async function startServer() {
 
     res.json({
       recovered: true,
-      message: 'Owner Studio password updated and all prior sessions signed out. You can now sign in.',
+      message: 'Owner Studio passcode updated and all older sessions signed out. You can now sign in.',
+    });
+  });
+
+  app.post('/api/studio/recovery-code', requireStudioAuth, (req, res) => {
+    const rawCode =
+      typeof req.body?.recoveryCode === 'string' ? req.body.recoveryCode.trim() : '';
+    if (rawCode.length < 6) {
+      res.status(400).json({
+        error: 'Choose a recovery passphrase or backup key of at least 6 characters.',
+      });
+      return;
+    }
+    const store = loadStore();
+    store.studioRecoveryCodeHash = hashPasscode(rawCode);
+    saveStore(store);
+    res.json({
+      updated: true,
+      message: 'Owner recovery passphrase saved securely.',
     });
   });
 
   app.post('/api/studio/change-password', requireStudioAuth, (req, res) => {
     if (process.env.STUDIO_OWNER_PASSCODE?.trim()) {
       res.status(409).json({
-        error:
-          'Owner password is managed by STUDIO_OWNER_PASSCODE in server Secrets. Update it in server Secrets.',
+        error: 'Owner passcode is currently locked to an external environment passcode.',
       });
       return;
     }
@@ -3581,7 +3625,7 @@ async function startServer() {
 
     if (!currentPassword || newPassword.length < 6) {
       res.status(400).json({
-        error: 'Current password and a new password (minimum 6 characters) are required.',
+        error: 'Current passcode and a new passcode (minimum 6 characters) are required.',
       });
       return;
     }
@@ -3592,7 +3636,10 @@ async function startServer() {
       (verifyPasscode(currentPassword, store.studioCredentialHash) ||
         verifyPasscode(currentPassword.trim(), store.studioCredentialHash));
     if (!currentValid) {
-      res.status(401).json({error: 'Current owner password is incorrect.'});
+      res.status(400).json({
+        code: 'INVALID_CURRENT_PASSWORD',
+        error: 'Current owner passcode is incorrect.',
+      });
       return;
     }
 

@@ -18,6 +18,7 @@ import {
   FileArchive,
   Fingerprint,
   HardDrive,
+  Home,
   KeyRound,
   Library,
   Link2,
@@ -49,9 +50,11 @@ import {
   base64UrlToBuffer,
   bufferToBase64Url,
   revokeAllOwnerSessions,
+  updateOwnerName,
+  updateOwnerRecoveryCode,
 } from '../lib/localAuth.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
-import type {StudioSessionPayload} from './OwnerLoginPage.tsx';
+import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
@@ -62,12 +65,15 @@ import type {UploaderFormState} from './StudioUploaderView.tsx';
 interface OwnerStudioPageProps {
   studioToken: string;
   sessionExpiresAt: number;
+  ownerName?: string;
   initialTab?: StudioLaunchTab;
   onTabChange?: (tab: StudioLaunchTab) => void;
   onSessionUpdated: (session: StudioSessionPayload) => void;
   onLogout: (reason?: string) => void;
   integrations: IntegrationReadiness | null;
   onRefreshCatalog: () => Promise<void>;
+  generatedRecoveryCode?: string | null;
+  onDismissRecoveryCode?: () => void;
 }
 
 interface PasskeyMeta {
@@ -158,6 +164,8 @@ export function OwnerStudioPage({
   onLogout,
   integrations,
   onRefreshCatalog,
+  generatedRecoveryCode,
+  onDismissRecoveryCode,
 }: OwnerStudioPageProps) {
   const [tab, setTab] = useState<StudioTab>(initialTab);
   const [games, setGames] = useState<StudioGameRecord[]>([]);
@@ -195,11 +203,14 @@ export function OwnerStudioPage({
   const [purchaseTxnId, setPurchaseTxnId] = useState('');
   const [passkeyLabel, setPasskeyLabel] = useState('iPhone Face ID Passkey');
 
-  // Password change form
+  // Password & recovery passphrase forms
   const [currentPassword, setCurrentPassword] = useState('');
   const [nextPassword, setNextPassword] = useState('');
   const [showNextPassword, setShowNextPassword] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
+  const [recoveryPassphraseInput, setRecoveryPassphraseInput] = useState('');
+  const [savingRecoveryPassphrase, setSavingRecoveryPassphrase] = useState(false);
+  const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
 
   // Live Analytics state (real server events only — zero placeholders)
   const [analyticsData, setAnalyticsData] = useState<LiveAnalyticsSummary | null>(null);
@@ -747,7 +758,7 @@ export function OwnerStudioPage({
     setStudioStatus(null);
 
     if (nextPassword.trim().length < 6) {
-      setStudioStatus('New owner password must be at least 6 characters.');
+      setStudioStatus('New owner passcode must be at least 6 characters.');
       return;
     }
 
@@ -759,16 +770,17 @@ export function OwnerStudioPage({
         credentials: 'include',
         body: JSON.stringify({currentPassword, newPassword: nextPassword.trim()}),
       });
-      if (res.status === 401) {
-        onLogout('Session expired or current password rejected.');
-        return;
-      }
       const data = (await res.json()) as Partial<StudioSessionPayload> & {
         changed?: boolean;
+        code?: string;
         error?: string;
       };
+      if (res.status === 401 && data.code === 'STUDIO_AUTH_REQUIRED') {
+        onLogout('Your Owner Studio session expired. Sign in again.');
+        return;
+      }
       if (!res.ok || !data.changed || !data.token || typeof data.expiresAt !== 'number') {
-        setStudioStatus(data.error || 'Could not update owner password.');
+        setStudioStatus(data.error || 'Could not update owner passcode.');
         return;
       }
       onSessionUpdated({
@@ -780,11 +792,32 @@ export function OwnerStudioPage({
       });
       setCurrentPassword('');
       setNextPassword('');
-      setStudioStatus('Owner password updated. All previous sessions have been signed out.');
+      setStudioStatus('Owner passcode updated. All previous sessions have been signed out.');
     } catch {
-      setStudioStatus('Unable to update owner password right now.');
+      setStudioStatus('Unable to update owner passcode right now.');
     } finally {
       setChangingPassword(false);
+    }
+  };
+
+  const handleSaveRecoveryPassphrase = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!studioToken) return;
+    if (recoveryPassphraseInput.trim().length < 6) {
+      setStudioStatus('Recovery passphrase must be at least 6 characters.');
+      return;
+    }
+    setSavingRecoveryPassphrase(true);
+    setStudioStatus(null);
+    try {
+      const message = await updateOwnerRecoveryCode(recoveryPassphraseInput.trim(), studioToken);
+      setRecoveryPassphraseInput('');
+      setStudioStatus(message);
+      await onRefreshCatalog();
+    } catch (err) {
+      setStudioStatus(err instanceof Error ? err.message : 'Unable to save recovery passphrase.');
+    } finally {
+      setSavingRecoveryPassphrase(false);
     }
   };
 
@@ -1217,6 +1250,49 @@ export function OwnerStudioPage({
           </button>
         </div>
       </div>
+
+      {generatedRecoveryCode && (
+        <div
+          role="region"
+          aria-label="Generated Owner Recovery Key"
+          className="rounded-2xl border border-amber-400/45 bg-amber-500/10 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="space-y-1 min-w-0">
+            <p className="text-xs font-bold text-amber-200 uppercase tracking-wider">
+              Save Your One-Time Owner Recovery Key
+            </p>
+            <p className="text-xs text-zinc-200 leading-relaxed">
+              Use this key on the Owner Sign-In screen if you ever forget your passcode (no API or server variables required):{' '}
+              <span className="font-mono font-bold text-amber-300 select-all">
+                {generatedRecoveryCode}
+              </span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(generatedRecoveryCode);
+                setCopiedRecoveryCode(true);
+                window.setTimeout(() => setCopiedRecoveryCode(false), 2000);
+              }}
+              className="min-h-[38px] px-3.5 rounded-xl border border-amber-400/40 bg-amber-400/15 hover:bg-amber-400/25 text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {copiedRecoveryCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedRecoveryCode ? 'Copied' : 'Copy Key'}</span>
+            </button>
+            {onDismissRecoveryCode && (
+              <button
+                type="button"
+                onClick={onDismissRecoveryCode}
+                className="min-h-[38px] px-3 rounded-xl border border-white/15 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {studioStatus && (
         <div
@@ -2865,57 +2941,97 @@ export function OwnerStudioPage({
             </div>
 
             {!integrations?.studioEnvOverride && (
-              <form
-                onSubmit={handleChangePassword}
-                className="pt-4 border-t border-white/[0.08] space-y-3"
-              >
-                <div className="flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-amber-300" />
-                  <p className="text-xs font-semibold text-white">Change Owner Password</p>
-                </div>
-                <input
-                  type="password"
-                  required
-                  autoComplete="current-password"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="Current owner password"
-                  className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
-                />
-                <div className="relative">
+              <>
+                <form
+                  onSubmit={handleChangePassword}
+                  className="pt-4 border-t border-white/[0.08] space-y-3"
+                >
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-amber-300" />
+                    <p className="text-xs font-semibold text-white">Change Owner Passcode</p>
+                  </div>
                   <input
-                    type={showNextPassword ? 'text' : 'password'}
+                    type="password"
                     required
-                    minLength={6}
-                    autoComplete="new-password"
+                    autoComplete="current-password"
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    value={nextPassword}
-                    onChange={(e) => setNextPassword(e.target.value)}
-                    placeholder="New password (min 6 chars)"
-                    className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Current owner passcode"
+                    className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
+                  />
+                  <div className="relative">
+                    <input
+                      type={showNextPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      value={nextPassword}
+                      onChange={(e) => setNextPassword(e.target.value)}
+                      placeholder="New passcode (min 6 chars)"
+                      className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNextPassword((prev) => !prev)}
+                      aria-label={showNextPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      {showNextPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={changingPassword}
+                    className="w-full min-h-[44px] rounded-xl border border-amber-400/40 bg-amber-400/10 hover:bg-amber-400/20 disabled:opacity-60 text-xs font-semibold text-amber-200 cursor-pointer"
+                  >
+                    {changingPassword ? 'Updating...' : 'Update Owner Passcode'}
+                  </button>
+                </form>
+
+                <form
+                  onSubmit={handleSaveRecoveryPassphrase}
+                  className="pt-4 border-t border-white/[0.08] space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-white">In-App Recovery Passphrase</p>
+                    <span
+                      className={`text-[11px] font-mono ${
+                        integrations?.studioRecoveryConfigured ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {integrations?.studioRecoveryConfigured ? 'Configured' : 'Not set'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    Set your own personal recovery phrase to reset your Owner passcode anytime—no server or API variables required.
+                  </p>
+                  <input
+                    type="text"
+                    required
+                    minLength={6}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={recoveryPassphraseInput}
+                    onChange={(e) => setRecoveryPassphraseInput(e.target.value)}
+                    placeholder="Choose recovery passphrase (min 6 chars)"
+                    className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
                   />
                   <button
-                    type="button"
-                    onClick={() => setShowNextPassword((prev) => !prev)}
-                    aria-label={showNextPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+                    type="submit"
+                    disabled={savingRecoveryPassphrase}
+                    className="w-full min-h-[44px] rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] disabled:opacity-60 text-xs font-semibold text-zinc-200 cursor-pointer"
                   >
-                    {showNextPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {savingRecoveryPassphrase ? 'Saving...' : 'Save Recovery Passphrase'}
                   </button>
-                </div>
-                <button
-                  type="submit"
-                  disabled={changingPassword}
-                  className="w-full min-h-[44px] rounded-xl border border-amber-400/40 bg-amber-400/10 hover:bg-amber-400/20 disabled:opacity-60 text-xs font-semibold text-amber-200 cursor-pointer"
-                >
-                  {changingPassword ? 'Updating...' : 'Update Owner Password'}
-                </button>
-              </form>
+                </form>
+              </>
             )}
 
             <div className="pt-4 border-t border-white/[0.08] space-y-2.5">

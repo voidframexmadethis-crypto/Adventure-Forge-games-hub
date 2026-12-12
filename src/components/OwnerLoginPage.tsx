@@ -56,6 +56,7 @@ export function OwnerLoginPage({
   const [recoveryEmail, setRecoveryEmail] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
   const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
+  const [setupRecoveryCode, setSetupRecoveryCode] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,6 +79,10 @@ export function OwnerLoginPage({
         setError('Passcodes do not match.');
         return;
       }
+      if (setupRecoveryCode.trim() && setupRecoveryCode.trim().length < 6) {
+        setError('Recovery passphrase must be at least 6 characters (or leave blank to auto-generate one).');
+        return;
+      }
     } else if (!passcode) {
       setError('Enter your Owner Studio passcode.');
       return;
@@ -87,12 +92,24 @@ export function OwnerLoginPage({
     try {
       const session =
         effectiveMode === 'setup'
-          ? await setupOwnerPasscode(passcode.trim(), rememberMe)
+          ? await setupOwnerPasscode(
+              passcode.trim(),
+              rememberMe,
+              setupRecoveryCode.trim() || undefined,
+            )
           : await loginOwnerWithPasscode(passcode, rememberMe);
       setPasscode('');
       setConfirmPasscode('');
+      setSetupRecoveryCode('');
       await onLoginSuccess(session);
     } catch (err) {
+      const errWithCode = err as Error & {code?: string};
+      if (errWithCode?.code === 'OWNER_PASSWORD_NOT_SET') {
+        setMode('setup');
+        setError(null);
+        setSuccessNotice('No Owner passcode has been set yet. Create your passcode below.');
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Owner Studio sign-in failed.');
     } finally {
       setBusy(false);
@@ -163,10 +180,10 @@ export function OwnerLoginPage({
         </h1>
         <p className="mt-2 text-sm text-zinc-400 leading-relaxed">
           {effectiveMode === 'setup'
-            ? 'Set your private scrypt-hashed Owner Studio passcode. Customer accounts cannot access Owner Studio.'
+            ? 'Create your Owner Studio passcode directly here—no server setup or API variables required.'
             : effectiveMode === 'recover'
-              ? 'Verify your server-configured owner recovery secret to rotate your Owner passcode and revoke older sessions.'
-              : 'Sign in with your server-verified Owner Passcode or iPhone Face ID / Touch ID Passkey.'}
+              ? 'Enter your Owner recovery passphrase or backup key to set a new Owner passcode and revoke older sessions.'
+              : 'Sign in with your Owner Passcode or iPhone Face ID / Touch ID Passkey.'}
         </p>
       </div>
 
@@ -248,25 +265,46 @@ export function OwnerLoginPage({
             </div>
 
             {effectiveMode === 'setup' && (
-              <div>
-                <label
-                  htmlFor="owner-passcode-confirm"
-                  className="block text-xs font-medium text-zinc-300 mb-1"
-                >
-                  Confirm Owner Passcode
-                </label>
-                <input
-                  id="owner-passcode-confirm"
-                  type={showPasscode ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  autoComplete="new-password"
-                  value={confirmPasscode}
-                  onChange={(e) => setConfirmPasscode(e.target.value)}
-                  placeholder="Re-enter Owner passcode"
-                  className="w-full min-h-[46px] rounded-xl border border-amber-400/40 bg-[#07080A] px-4 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
-                />
-              </div>
+              <>
+                <div>
+                  <label
+                    htmlFor="owner-passcode-confirm"
+                    className="block text-xs font-medium text-zinc-300 mb-1"
+                  >
+                    Confirm Owner Passcode
+                  </label>
+                  <input
+                    id="owner-passcode-confirm"
+                    type={showPasscode ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={confirmPasscode}
+                    onChange={(e) => setConfirmPasscode(e.target.value)}
+                    placeholder="Re-enter Owner passcode"
+                    className="w-full min-h-[46px] rounded-xl border border-amber-400/40 bg-[#07080A] px-4 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="owner-recovery-phrase"
+                    className="block text-xs font-medium text-zinc-300 mb-1"
+                  >
+                    Recovery Passphrase (optional — auto-generated if blank)
+                  </label>
+                  <input
+                    id="owner-recovery-phrase"
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={setupRecoveryCode}
+                    onChange={(e) => setSetupRecoveryCode(e.target.value)}
+                    placeholder="Optional phrase (min 6 chars) to reset passcode later"
+                    className="w-full min-h-[46px] rounded-xl border border-white/15 bg-[#07080A] px-4 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+              </>
             )}
 
             <div className="flex items-center justify-between gap-2">
@@ -280,7 +318,7 @@ export function OwnerLoginPage({
                 <span>Keep me signed in (30 days)</span>
               </label>
 
-              {effectiveMode === 'login' && integrations?.studioRecoveryConfigured && (
+              {effectiveMode === 'login' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -345,29 +383,15 @@ export function OwnerLoginPage({
           <form onSubmit={handleRecoverySubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-zinc-300 mb-1">
-                Configured Owner Email
-              </label>
-              <input
-                type="email"
-                required
-                value={recoveryEmail}
-                onChange={(e) => setRecoveryEmail(e.target.value)}
-                placeholder="owner@domain.com"
-                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1">
-                Server Recovery Secret
+                Recovery Passphrase or Backup Key
               </label>
               <input
                 type="password"
                 required
                 value={recoveryKey}
                 onChange={(e) => setRecoveryKey(e.target.value)}
-                placeholder="STUDIO_RECOVERY_SECRET"
-                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                placeholder="Enter your recovery passphrase or AF-XXXX key"
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
               />
             </div>
 
@@ -382,7 +406,20 @@ export function OwnerLoginPage({
                 value={recoveryNewPassword}
                 onChange={(e) => setRecoveryNewPassword(e.target.value)}
                 placeholder="New Owner passcode"
-                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-400 mb-1">
+                Owner Email (only if using optional server email recovery)
+              </label>
+              <input
+                type="email"
+                value={recoveryEmail}
+                onChange={(e) => setRecoveryEmail(e.target.value)}
+                placeholder="Optional"
+                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
               />
             </div>
 
