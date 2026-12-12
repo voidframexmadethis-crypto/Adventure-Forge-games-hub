@@ -129,8 +129,11 @@ export function StudioUploaderView({
       const base64 = String(reader.result || '');
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/studio/upload');
+      xhr.withCredentials = true;
       xhr.setRequestHeader('Content-Type', 'application/json');
-      xhr.setRequestHeader('Authorization', `Bearer ${studioToken}`);
+      if (studioToken && studioToken !== 'cookie_session') {
+        xhr.setRequestHeader('Authorization', `Bearer ${studioToken}`);
+      }
 
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable) {
@@ -184,8 +187,11 @@ export function StudioUploaderView({
     setUploadProgress({label: `Uploading game package (${file.name})...`, percent: 8});
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/studio/pwa-zip');
+    xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.setRequestHeader('Authorization', `Bearer ${studioToken}`);
+    if (studioToken && studioToken !== 'cookie_session') {
+      xhr.setRequestHeader('Authorization', `Bearer ${studioToken}`);
+    }
     xhr.setRequestHeader('X-Filename', file.name);
     xhr.setRequestHeader('X-Publish', form.status === 'published' ? 'true' : 'false');
     if (form.id) xhr.setRequestHeader('X-Game-Id', form.id);

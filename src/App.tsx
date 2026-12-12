@@ -1,8 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {onIdTokenChanged} from 'firebase/auth';
-import type {User} from 'firebase/auth';
 import {Gamepad2, KeyRound} from 'lucide-react';
 import type {
+  CustomerAccountRecord,
   CustomerPurchaseMatch,
   GameCategory,
   IntegrationReadiness,
@@ -22,14 +21,17 @@ import {SearchOverlay} from './components/SearchOverlay.tsx';
 import {StorefrontHome} from './components/StorefrontHome.tsx';
 import {TrailersPage} from './components/TrailersPage.tsx';
 import {VaultPage} from './components/VaultPage.tsx';
-import {auth, completeGoogleRedirectIfPending, formatFirebaseAuthError} from './firebase.ts';
 import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator, PWAInstallButton} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
+import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
 import {
-  fetchPublicGamesFromCloud,
-  syncCustomerAccountRecord,
-} from './lib/studioCloudSync.ts';
+  fetchCustomerPurchasesFromServer,
+  fetchCustomerSession,
+  fetchOwnerSession,
+  logoutOwnerSession,
+  type PasskeyMeta,
+} from './lib/localAuth.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -44,7 +46,7 @@ function parseAppLocation(): {route: AppRoute; gameId: string | null} {
   const rawHash = window.location.hash.replace(/^#\/?/, '');
   const rawPath = window.location.pathname.replace(/^\/+|\/+$/g, '');
 
-  // Support direct path entry for owner-only URLs (never bypasses server/client login)
+  // Support direct path entry for owner-only URLs (never bypasses server auth)
   if (!rawHash && rawPath) {
     if (rawPath === 'owner-login') return {route: 'owner-login', gameId: null};
     if (rawPath === 'owner-studio' || rawPath === 'studio') {
@@ -87,46 +89,6 @@ function parseAppLocation(): {route: AppRoute; gameId: string | null} {
   return {route: 'home', gameId: null};
 }
 
-const OWNER_SESSION_STORAGE_KEY = 'af_owner_studio_session';
-
-function loadSavedStudioSession(): StudioSessionPayload | null {
-  try {
-    const raw = window.localStorage.getItem(OWNER_SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StudioSessionPayload>;
-    if (
-      typeof parsed.token !== 'string' ||
-      !parsed.token ||
-      typeof parsed.expiresAt !== 'number' ||
-      parsed.expiresAt <= Date.now()
-    ) {
-      window.localStorage.removeItem(OWNER_SESSION_STORAGE_KEY);
-      return null;
-    }
-    return {
-      token: parsed.token,
-      expiresAt: parsed.expiresAt,
-      idleExpiresAt: parsed.idleExpiresAt ?? parsed.expiresAt,
-      idleTimeoutMs: parsed.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
-      rememberMe: parsed.rememberMe !== false,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveStudioSession(sess: StudioSessionPayload | null) {
-  try {
-    if (!sess || sess.rememberMe === false) {
-      window.localStorage.removeItem(OWNER_SESSION_STORAGE_KEY);
-      return;
-    }
-    window.localStorage.setItem(OWNER_SESSION_STORAGE_KEY, JSON.stringify(sess));
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
-
 export default function App() {
   const initial = parseAppLocation();
   const [route, setRoute] = useState<AppRoute>(initial.route);
@@ -140,20 +102,18 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
 
-  const [studioSession, setStudioSession] = useState<StudioSessionPayload | null>(() =>
-    loadSavedStudioSession(),
-  );
+  // Strictly server-verified Owner Studio state (zero localStorage secrets/tokens)
+  const [studioSession, setStudioSession] = useState<StudioSessionPayload | null>(null);
   const [ownerSessionNotice, setOwnerSessionNotice] = useState<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
-  // Customer Firebase Auth & Verified Entitlement State
-  const [customerUser, setCustomerUser] = useState<User | null>(() => auth.currentUser);
+  // Strictly server-verified Customer Session & Purchase Entitlements (zero localStorage secrets)
+  const [customerUser, setCustomerUser] = useState<CustomerAccountRecord | null>(null);
   const [customerToken, setCustomerToken] = useState<string | null>(null);
+  const [customerPasskeys, setCustomerPasskeys] = useState<PasskeyMeta[]>([]);
   const [customerPurchases, setCustomerPurchases] = useState<CustomerPurchaseMatch[]>([]);
   const [unlockedGames, setUnlockedGames] = useState<PublicGameListing[]>([]);
   const [purchasesLoading, setPurchasesLoading] = useState(false);
-  const [cloudProfileSynced, setCloudProfileSynced] = useState(false);
-  const lastSyncedProfileKeyRef = useRef<string | null>(null);
 
   const loadStorefront = useCallback(async () => {
     try {
@@ -187,160 +147,69 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    void loadStorefront();
-  }, [loadStorefront]);
-
-  const refreshCustomerEntitlements = useCallback(async (overrideToken?: string) => {
-    const activeUser = auth.currentUser;
-    const token = overrideToken ?? (activeUser ? await activeUser.getIdToken() : null);
-    setCustomerUser(activeUser);
-    setCustomerToken(token);
-
-    if (!activeUser || !token) {
-      setCustomerPurchases([]);
-      setUnlockedGames([]);
-      setCloudProfileSynced(false);
-      lastSyncedProfileKeyRef.current = null;
-      return;
-    }
-
-    if (activeUser.emailVerified) {
-      const syncKey = `${activeUser.uid}:${activeUser.email || ''}:verified`;
-      if (lastSyncedProfileKeyRef.current !== syncKey || overrideToken) {
-        lastSyncedProfileKeyRef.current = syncKey;
-        const deviceLabel =
-          typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'Web Browser';
-        void syncCustomerAccountRecord(activeUser, deviceLabel)
-          .then((record) => {
-            if (record) setCloudProfileSynced(true);
-          })
-          .catch(() => {
-            // Keep entitlements responsive even if Firestore customer profile write fails
-          });
-      }
-    } else {
-      setCloudProfileSynced(false);
-    }
-
-    setPurchasesLoading(true);
-    try {
-      const res = await fetch('/api/library/purchases', {
-        headers: {Authorization: `Bearer ${token}`},
-      });
-      const data = (await res.json()) as {
-        purchases?: CustomerPurchaseMatch[];
-        unlockedGames?: PublicGameListing[];
-      };
-      setCustomerPurchases(Array.isArray(data.purchases) ? data.purchases : []);
-      setUnlockedGames(Array.isArray(data.unlockedGames) ? data.unlockedGames : []);
-    } catch {
-      setCustomerPurchases([]);
-      setUnlockedGames([]);
-    } finally {
-      setPurchasesLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void completeGoogleRedirectIfPending()
-      .then(async ({credential, error: redirectError}) => {
-        if (redirectError) {
-          const currentLoc = parseAppLocation();
-          if (currentLoc.route === 'owner-login' || currentLoc.route === 'studio') {
-            setOwnerSessionNotice(formatFirebaseAuthError(redirectError));
-          }
+  const refreshCustomerEntitlements = useCallback(
+    async (overrideToken?: string) => {
+      const effectiveToken = overrideToken ?? customerToken;
+      setPurchasesLoading(true);
+      try {
+        const [sessionState, purchaseData] = await Promise.all([
+          fetchCustomerSession(effectiveToken),
+          fetchCustomerPurchasesFromServer(effectiveToken),
+        ]);
+        if (!sessionState || !sessionState.authenticated || !sessionState.customer) {
+          setCustomerUser(null);
+          setCustomerToken(null);
+          setCustomerPasskeys([]);
+          setCustomerPurchases([]);
+          setUnlockedGames([]);
           return;
         }
-        if (!credential?.user) return;
-        const token = await credential.user.getIdToken();
-        await refreshCustomerEntitlements(token);
-        const currentLoc = parseAppLocation();
-        if (currentLoc.route === 'owner-login' || currentLoc.route === 'studio') {
-          const res = await fetch('/api/studio/google-login', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({idToken: token, rememberMe: true}),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as Partial<StudioSessionPayload> & {isOwner?: boolean};
-            if (data.isOwner && data.token && typeof data.expiresAt === 'number') {
-              const sess: StudioSessionPayload = {
-                token: data.token,
-                expiresAt: data.expiresAt,
-                idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-                idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
-                rememberMe: data.rememberMe ?? true,
-              };
-              saveStudioSession(sess);
-              setStudioSession(sess);
-              setOwnerSessionNotice(null);
-              window.location.hash = '#/owner-studio';
-              setRoute('studio');
-            }
-          }
+        setCustomerUser(sessionState.customer);
+        setCustomerPasskeys(sessionState.passkeys);
+        if (overrideToken) {
+          setCustomerToken(overrideToken);
         }
-      })
-      .catch(() => undefined);
-
-    const unsubscribe = onIdTokenChanged(auth, (user) => {
-      setCustomerUser(user);
-      if (!user) {
-        setCustomerToken(null);
-        setCustomerPurchases([]);
-        setUnlockedGames([]);
-        setCloudProfileSynced(false);
-        lastSyncedProfileKeyRef.current = null;
-        return;
+        if (purchaseData.authenticated) {
+          setCustomerPurchases(purchaseData.purchases || []);
+          setUnlockedGames(purchaseData.unlockedGames || []);
+          if (purchaseData.customer) {
+            setCustomerUser(purchaseData.customer);
+          }
+        } else {
+          setCustomerPurchases([]);
+          setUnlockedGames([]);
+        }
+      } catch {
+        // Keep existing state gracefully on transient network hiccups
+      } finally {
+        setPurchasesLoading(false);
       }
-      void user
-        .getIdToken()
-        .then((token) => refreshCustomerEntitlements(token))
-        .catch(() => undefined);
-    });
-    return () => unsubscribe();
-  }, [refreshCustomerEntitlements]);
+    },
+    [customerToken],
+  );
 
-  // Silently verify any restored studio session against the server on startup
+  // Restore server-issued HttpOnly cookie sessions & storefront catalog on startup
   useEffect(() => {
-    if (!studioSession?.token) return;
     let cancelled = false;
-    void fetch('/api/studio/session', {
-      headers: {Authorization: `Bearer ${studioSession.token}`},
-    })
-      .then(async (res) => {
-        if (cancelled) return;
-        if (res.status === 401) {
-          saveStudioSession(null);
-          setStudioSession(null);
-          return;
-        }
-        if (res.ok) {
-          const data = (await res.json()) as {
-            expiresAt?: number;
-            idleExpiresAt?: number;
-            idleTimeoutMs?: number;
-            rememberMe?: boolean;
-          };
-          if (typeof data.expiresAt === 'number') {
-            const refreshed: StudioSessionPayload = {
-              token: studioSession.token,
-              expiresAt: data.expiresAt,
-              idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-              idleTimeoutMs: data.idleTimeoutMs ?? studioSession.idleTimeoutMs,
-              rememberMe: data.rememberMe ?? studioSession.rememberMe,
-            };
-            saveStudioSession(refreshed);
-            setStudioSession(refreshed);
-          }
+    void loadStorefront();
+
+    void fetchOwnerSession()
+      .then((sess) => {
+        if (!cancelled && sess) {
+          lastActivityRef.current = Date.now();
+          setStudioSession(sess);
         }
       })
       .catch(() => undefined);
+
+    void refreshCustomerEntitlements();
+
     return () => {
       cancelled = true;
     };
-    // Verify only on initial mount or when token changes
-  }, [studioSession?.token]);
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const navigate = useCallback((nextRoute: AppRoute, gameId?: string) => {
     if (nextRoute === 'game' && gameId) {
@@ -372,15 +241,9 @@ export default function App() {
   const handleStudioLogout = useCallback(
     (reason?: string) => {
       const currentToken = studioSession?.token;
-      saveStudioSession(null);
       setStudioSession(null);
       setOwnerSessionNotice(reason || 'You have signed out of Owner Studio.');
-      if (currentToken) {
-        void fetch('/api/studio/logout', {
-          method: 'POST',
-          headers: {Authorization: `Bearer ${currentToken}`},
-        }).catch(() => undefined);
-      }
+      void logoutOwnerSession(currentToken);
       if (route === 'studio' || route === 'owner-login') {
         navigate('owner-login');
       }
@@ -402,7 +265,7 @@ export default function App() {
     };
   }, []);
 
-  // Automatic Owner Session Expiration (respects Keep Me Signed In 30-day sessions vs 30m idle standard sessions)
+  // Automatic Owner Session Expiration (respects 30-day persistent cookie sessions vs 30m idle standard sessions)
   useEffect(() => {
     if (!studioSession) return;
     lastActivityRef.current = Date.now();
@@ -501,6 +364,7 @@ export default function App() {
     lastTrackedVisitRef.current = visitKey;
     reportAnalyticsEvent({type: 'page_view', route});
   }, [loading, error, route, selectedGame]);
+
   const sessionValid =
     Boolean(studioSession?.token) && Boolean(studioSession && Date.now() < studioSession.expiresAt);
 
@@ -531,7 +395,7 @@ export default function App() {
             ? {
                 email: customerUser.email,
                 displayName: customerUser.displayName,
-                emailVerified: customerUser.emailVerified,
+                emailVerified: Boolean(customerUser.emailVerified),
               }
             : null
         }
@@ -589,83 +453,69 @@ export default function App() {
                 />
               )}
 
-            {route === 'trailers' && (
-              <TrailersPage games={games} onSelectGame={openGame} />
-            )}
+              {route === 'trailers' && (
+                <TrailersPage games={games} onSelectGame={openGame} />
+              )}
 
-            {route === 'library' && (
-              <CustomerLibraryPage
-                unlockedGames={unlockedGames}
-                customerPurchases={customerPurchases}
-                customerUser={customerUser}
-                customerToken={customerToken}
-                purchasesLoading={purchasesLoading}
-                initialGameId={selectedGameId}
-                onRefreshCustomer={refreshCustomerEntitlements}
-                onSelectGame={openGame}
-                onOpenAccount={() => navigate('account')}
-                onBrowseDiscover={() => navigate('discover')}
-              />
-            )}
+              {route === 'library' && (
+                <CustomerLibraryPage
+                  unlockedGames={unlockedGames}
+                  customerPurchases={customerPurchases}
+                  customerUser={customerUser}
+                  customerToken={customerToken}
+                  purchasesLoading={purchasesLoading}
+                  initialGameId={selectedGameId}
+                  onRefreshCustomer={refreshCustomerEntitlements}
+                  onSelectGame={openGame}
+                  onOpenAccount={() => navigate('account')}
+                  onBrowseDiscover={() => navigate('discover')}
+                />
+              )}
 
-            {route === 'vault' && (
-              <VaultPage games={games} onSelectGame={openGame} />
-            )}
+              {route === 'vault' && (
+                <VaultPage games={games} onSelectGame={openGame} />
+              )}
 
-            {route === 'about' && (
-              <AboutPage onBrowseCatalog={() => navigate('discover')} />
-            )}
+              {route === 'about' && (
+                <AboutPage onBrowseCatalog={() => navigate('discover')} />
+              )}
 
-            {route === 'account' && (
-              <CustomerAccountPage
-                integrations={integrations}
-                customerUser={customerUser}
-                customerToken={customerToken}
-                customerPurchases={customerPurchases}
-                unlockedGames={unlockedGames}
-                purchasesLoading={purchasesLoading}
-                cloudProfileSynced={cloudProfileSynced}
-                onRefreshCustomer={refreshCustomerEntitlements}
-                onOpenLibrary={() => navigate('library')}
-                onOpenOwnerStudio={async () => {
-                  const activeUser = auth.currentUser;
-                  if (!activeUser) {
-                    navigate('owner-login');
-                    return;
-                  }
-                  const freshToken = await activeUser.getIdToken(true);
-                  const res = await fetch('/api/studio/google-login', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({idToken: freshToken, rememberMe: true}),
-                  });
-                  const data = (await res.json()) as Partial<StudioSessionPayload> & {
-                    isOwner?: boolean;
-                    error?: string;
-                  };
-                  if (res.ok && data.isOwner && data.token && typeof data.expiresAt === 'number') {
-                    const sess: StudioSessionPayload = {
-                      token: data.token,
-                      expiresAt: data.expiresAt,
-                      idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-                      idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
-                      rememberMe: data.rememberMe ?? true,
-                    };
-                    lastActivityRef.current = Date.now();
-                    setOwnerSessionNotice(null);
-                    saveStudioSession(sess);
-                    setStudioSession(sess);
-                    await loadStorefront();
-                    navigate('studio');
-                    return;
-                  }
-                  throw new Error(data.error || 'Owner Studio verification failed.');
-                }}
-                onSelectGame={openGame}
-              />
-            )}
+              {route === 'account' && (
+                <CustomerAccountPage
+                  integrations={integrations}
+                  customerUser={customerUser}
+                  customerToken={customerToken}
+                  customerPasskeys={customerPasskeys}
+                  customerPurchases={customerPurchases}
+                  unlockedGames={unlockedGames}
+                  purchasesLoading={purchasesLoading}
+                  cloudProfileSynced={true}
+                  onRefreshCustomer={refreshCustomerEntitlements}
+                  onCustomerAuthenticated={async (payload) => {
+                    setCustomerUser(payload.customer);
+                    setCustomerToken(payload.token ?? null);
+                    setCustomerPasskeys(payload.passkeys);
+                    await refreshCustomerEntitlements(payload.token);
+                  }}
+                  onCustomerSignedOut={() => {
+                    setCustomerUser(null);
+                    setCustomerToken(null);
+                    setCustomerPasskeys([]);
+                    setCustomerPurchases([]);
+                    setUnlockedGames([]);
+                  }}
+                  onPasskeysUpdated={(nextPasskeys, updatedCustomer) => {
+                    setCustomerPasskeys(nextPasskeys);
+                    if (updatedCustomer) {
+                      setCustomerUser(updatedCustomer);
+                    }
+                  }}
+                  onOpenLibrary={() => navigate('library')}
+                  onSelectGame={openGame}
+                />
+              )}
 
-              {/* Dedicated Owner-Only Route Gate: direct URL entry never bypasses login */}
+              {/* Dedicated Owner-Only Route Gate: direct URL entry never bypasses server login */}
               {isOwnerRoute &&
                 (sessionValid && studioSession ? (
                   <OwnerStudioPage
@@ -675,7 +525,6 @@ export default function App() {
                     onTabChange={setStudioLaunchTab}
                     onSessionUpdated={(next) => {
                       lastActivityRef.current = Date.now();
-                      saveStudioSession(next);
                       setStudioSession(next);
                     }}
                     onLogout={handleStudioLogout}
@@ -689,7 +538,6 @@ export default function App() {
                     onLoginSuccess={async (sess) => {
                       lastActivityRef.current = Date.now();
                       setOwnerSessionNotice(null);
-                      saveStudioSession(sess);
                       setStudioSession(sess);
                       if (pendingStudioTab) {
                         setStudioLaunchTab(pendingStudioTab);
@@ -713,7 +561,7 @@ export default function App() {
                     customerToken={customerToken}
                     customerEmail={customerUser?.email}
                     customerDisplayName={customerUser?.displayName}
-                    customerEmailVerified={customerUser?.emailVerified}
+                    customerEmailVerified={Boolean(customerUser?.emailVerified)}
                   />
                 ) : (
                   <div className="obsidian-surface rounded-3xl border border-white/[0.08] p-8 text-center">

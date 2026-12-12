@@ -111,6 +111,7 @@ export function GameDetailPage({
       }
       const res = await fetch(`/api/library/download/${encodeURIComponent(game.id)}`, {
         headers,
+        credentials: 'include',
       });
       const data = (await res.json()) as {
         entitled?: boolean;
@@ -124,8 +125,9 @@ export function GameDetailPage({
       }
       let badge = game.hasDownloadPackage ? 'Verified Purchase Required' : 'Package Gate Active';
       if (data.code === 'CUSTOMER_AUTH_REQUIRED') badge = 'Sign In Required';
-      else if (data.code === 'EMAIL_VERIFICATION_REQUIRED') badge = 'Email Verification Required';
-      else if (data.code === 'PACKAGE_NOT_ATTACHED') badge = 'Package Upload Pending';
+      else if (data.code === 'EMAIL_VERIFICATION_REQUIRED' || data.code === 'RECEIPT_CLAIM_REQUIRED') {
+        badge = 'Verification Required';
+      } else if (data.code === 'PACKAGE_NOT_ATTACHED') badge = 'Package Upload Pending';
 
       setNotice({
         title: `Protected Download — ${game.title}`,
@@ -307,8 +309,8 @@ export function GameDetailPage({
               {customerEmail
                 ? customerEmailVerified
                   ? `Signed in as ${customerEmail} (Verified).`
-                  : `Signed in as ${customerEmail} (Verify email to unlock downloads).`
-                : 'Sign in with Google to verify ownership and download.'}{' '}
+                  : `Signed in as ${customerEmail} (Verify purchase receipt in Account or await Studio approval).`
+                : 'Sign in with your Customer Account (passcode or Face ID passkey) to verify ownership and download.'}{' '}
               Package delivery: <span className="text-zinc-200">{storageLabel}</span>.
               {downloadPlatforms.length > 0 ? ` Targets: ${downloadPlatforms.join(', ')}.` : ''}
             </p>

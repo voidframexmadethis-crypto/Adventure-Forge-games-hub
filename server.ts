@@ -5,6 +5,7 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import dotenv from 'dotenv';
 import express from 'express';
+import compression from 'compression';
 import type {Request, Response, NextFunction} from 'express';
 import {createServer as createViteServer} from 'vite';
 import type {
@@ -12,6 +13,7 @@ import type {
   AnalyticsEventType,
   AnalyticsGameMetrics,
   AnalyticsRecentEvent,
+  CustomerAccountRecord,
   CustomerPurchaseMatch,
   IntegrationReadiness,
   LiveAnalyticsSummary,
@@ -22,14 +24,29 @@ import type {
   TargetPlatformKey,
   WebhookTestStatus,
 } from './shared/types.ts';
+import {
+  computeSha256Hex,
+  exportIndependentBackup,
+  getDurableStorageStatus,
+  getGcsConfig,
+  getGcsDownloadDelivery,
+  migrateLocalDataToDurableStorage,
+  normalizeGcsKey,
+  uploadObjectToGcs,
+} from './server/storage.ts';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
-const DATA_DIR = path.join(ROOT_DIR, '.data');
+const DATA_DIR = process.env.STORE_DATA_DIR?.trim()
+  ? path.resolve(process.env.STORE_DATA_DIR.trim())
+  : path.join(ROOT_DIR, '.data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+
+const OWNER_COOKIE_NAME = 'af_owner_session';
+const CUSTOMER_COOKIE_NAME = 'af_customer_session';
 
 interface FirebaseProjectSummary {
   projectId: string;
@@ -57,124 +74,123 @@ function loadFirebaseProjectConfig(): FirebaseProjectSummary {
 
 const FIREBASE_PROJECT = loadFirebaseProjectConfig();
 
-interface VerifiedCustomerClaims {
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-  displayName: string;
-  authProvider: 'password' | 'google.com' | 'firebase';
-}
-
-const GOOGLE_SECURE_TOKEN_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-
-let cachedFirebaseCerts: {certs: Record<string, string>; expiresAtMs: number} | null = null;
-
-async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (!forceRefresh && cachedFirebaseCerts && cachedFirebaseCerts.expiresAtMs > now) {
-    return cachedFirebaseCerts.certs;
-  }
-  const resp = await fetch(GOOGLE_SECURE_TOKEN_CERTS_URL);
-  if (!resp.ok) {
-    throw new Error(`Unable to fetch Google Firebase public keys (${resp.status}).`);
-  }
-  const cacheControl = resp.headers.get('cache-control') || '';
-  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
-  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
-  const certs = (await resp.json()) as Record<string, string>;
-  cachedFirebaseCerts = {
-    certs,
-    expiresAtMs: now + Math.max(60, Math.min(86400, maxAgeSec)) * 1000,
-  };
-  return certs;
-}
-
-async function verifyFirebaseIdToken(
-  token: string | undefined,
-): Promise<VerifiedCustomerClaims | null> {
-  if (!token || !FIREBASE_PROJECT.projectId) return null;
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const [headerB64, payloadB64, sigB64] = parts;
-  if (!headerB64 || !payloadB64 || !sigB64) return null;
-
-  try {
-    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
-      alg?: string;
-      kid?: string;
-    };
-    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
-      return null;
-    }
-
-    let certs = await getFirebasePublicCerts(false);
-    let certPem = certs[header.kid];
-    if (!certPem) {
-      certs = await getFirebasePublicCerts(true);
-      certPem = certs[header.kid];
-    }
-    if (!certPem) return null;
-
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${headerB64}.${payloadB64}`);
-    verifier.end();
-    const sigValid = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
-    if (!sigValid) return null;
-
-    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
-      aud?: unknown;
-      iss?: unknown;
-      sub?: unknown;
-      exp?: unknown;
-      iat?: unknown;
-      auth_time?: unknown;
-      email?: unknown;
-      email_verified?: unknown;
-      name?: unknown;
-      firebase?: {sign_in_provider?: unknown};
-    };
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT.projectId}`;
-    if (
-      payload.aud !== FIREBASE_PROJECT.projectId ||
-      payload.iss !== expectedIssuer ||
-      typeof payload.sub !== 'string' ||
-      payload.sub.length === 0 ||
-      payload.sub.length > 128 ||
-      typeof payload.exp !== 'number' ||
-      payload.exp <= nowSec ||
-      typeof payload.iat !== 'number' ||
-      payload.iat > nowSec + 300 ||
-      typeof payload.auth_time !== 'number' ||
-      payload.auth_time > nowSec + 300
-    ) {
-      return null;
-    }
-
-    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
-    const providerRaw = payload.firebase?.sign_in_provider;
-    const authProvider: 'password' | 'google.com' | 'firebase' =
-      providerRaw === 'password' || providerRaw === 'google.com' ? providerRaw : 'firebase';
-
-    return {
-      uid: payload.sub,
-      email,
-      emailVerified: payload.email_verified === true,
-      displayName: typeof payload.name === 'string' ? payload.name.trim() : '',
-      authProvider,
-    };
-  } catch {
-    return null;
-  }
-}
-
 function extractBearerToken(req: Request): string | undefined {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
   const trimmed = authHeader.slice(7).trim();
-  return trimmed || undefined;
+  if (!trimmed || trimmed === 'cookie_session') return undefined;
+  return trimmed;
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header || typeof header !== 'string') return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const protoHeader = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return protoHeader === 'https';
+}
+
+function setSessionCookie(
+  req: Request,
+  res: Response,
+  name: string,
+  token: string,
+  maxAgeMs: number,
+) {
+  const maxAgeSec = Math.max(60, Math.floor(maxAgeMs / 1000));
+  const encoded = encodeURIComponent(token);
+  const attrs = isHttpsRequest(req)
+    ? `HttpOnly; Path=/; Max-Age=${maxAgeSec}; SameSite=None; Secure; Partitioned`
+    : `HttpOnly; Path=/; Max-Age=${maxAgeSec}; SameSite=Lax`;
+  res.append('Set-Cookie', `${name}=${encoded}; ${attrs}`);
+}
+
+function clearSessionCookie(req: Request, res: Response, name: string) {
+  const attrs = isHttpsRequest(req)
+    ? 'HttpOnly; Path=/; Max-Age=0; SameSite=None; Secure; Partitioned'
+    : 'HttpOnly; Path=/; Max-Age=0; SameSite=Lax';
+  res.append('Set-Cookie', `${name}=; ${attrs}`);
+}
+
+function extractOwnerAuthToken(req: Request): {token: string | undefined; fromCookie: boolean} {
+  const bearer = extractBearerToken(req);
+  if (bearer) return {token: bearer, fromCookie: false};
+  const cookieToken = parseCookies(req)[OWNER_COOKIE_NAME];
+  return {token: cookieToken || undefined, fromCookie: Boolean(cookieToken)};
+}
+
+function extractCustomerAuthToken(req: Request): {token: string | undefined; fromCookie: boolean} {
+  const bearer = extractBearerToken(req);
+  if (bearer) return {token: bearer, fromCookie: false};
+  const cookieToken = parseCookies(req)[CUSTOMER_COOKIE_NAME];
+  return {token: cookieToken || undefined, fromCookie: Boolean(cookieToken)};
+}
+
+function getExpectedOrigin(req: Request): string {
+  const envOrigin = process.env.STUDIO_ORIGIN?.trim();
+  if (envOrigin) return envOrigin.replace(/\/+$/, '');
+  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (reqOrigin) return reqOrigin.replace(/\/+$/, '');
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || req.hostname;
+  return `${proto.split(',')[0].trim()}://${host}`;
+}
+
+function getExpectedRpId(req: Request): string {
+  const envRp = process.env.STUDIO_RP_ID?.trim();
+  if (envRp) return envRp;
+  const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+  const hostNoPort = hostHeader.split(':')[0]?.trim();
+  return hostNoPort || req.hostname;
+}
+
+function assertSameOriginIfCookieAuth(req: Request, res: Response, fromCookie: boolean): boolean {
+  if (!fromCookie) return true;
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+  const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const rawReferer = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+  if (!rawOrigin && !rawReferer) return true;
+  try {
+    const candidateOrigin = rawOrigin
+      ? new URL(rawOrigin).origin
+      : new URL(rawReferer).origin;
+    const candidateHost = new URL(candidateOrigin).host;
+    if (hostHeader && candidateHost !== hostHeader) {
+      res.status(403).json({
+        error: 'Cross-origin state-changing request rejected.',
+        code: 'CSRF_ORIGIN_MISMATCH',
+      });
+      return false;
+    }
+  } catch {
+    res.status(403).json({
+      error: 'Invalid request origin header.',
+      code: 'CSRF_ORIGIN_INVALID',
+    });
+    return false;
+  }
+  return true;
 }
 
 function makeDeterministicPayhipId(transactionId: string): string {
@@ -255,33 +271,46 @@ function resolvePurchaseGame(
   );
 }
 
-function hasVerifiedPurchaseForGame(
+function isPurchaseEntitledToCustomer(
   store: StoreState,
-  customerEmail: string,
+  customer: {uid: string; email: string; emailVerified: boolean},
+  purchase: PurchaseLedgerRecord,
   game: StudioGameRecord,
 ): boolean {
   if (game.status === 'draft') return false;
-  const normalized = customerEmail.trim().toLowerCase();
+  const normalized = customer.email.trim().toLowerCase();
   if (!normalized) return false;
-  const refundedTxnIds = new Set(
-    store.purchases
-      .filter(
-        (p) =>
-          p.status === 'refunded' &&
-          p.source === 'payhip_webhook' &&
-          Boolean(p.payhipTransactionId?.trim()),
-      )
-      .map((p) => p.payhipTransactionId.trim()),
+  if (purchase.status !== 'verified') return false;
+  if (purchase.customerEmail.trim().toLowerCase() !== normalized) return false;
+  if (!doesPurchaseMatchGame(purchase, game)) return false;
+
+  // Enforce refund revocation tombstones
+  if (purchase.source === 'payhip_webhook' && purchase.payhipTransactionId?.trim()) {
+    const txn = purchase.payhipTransactionId.trim();
+    const refunded = store.purchases.some(
+      (r) =>
+        r.status === 'refunded' &&
+        r.source === 'payhip_webhook' &&
+        r.payhipTransactionId?.trim() === txn,
+    );
+    if (refunded) return false;
+  }
+
+  // Prevent email-squatting impersonation: require verified ownership via owner approval,
+  // manual owner grant, or verified Payhip receipt claim bound to this customer UID.
+  return Boolean(
+    customer.emailVerified ||
+      purchase.source === 'studio_manual' ||
+      (purchase.claimedByCustomerUid && purchase.claimedByCustomerUid === customer.uid),
   );
-  return store.purchases.some(
-    (p) =>
-      p.status === 'verified' &&
-      p.customerEmail.trim().toLowerCase() === normalized &&
-      doesPurchaseMatchGame(p, game) &&
-      (!p.payhipTransactionId?.trim() ||
-        p.source !== 'payhip_webhook' ||
-        !refundedTxnIds.has(p.payhipTransactionId.trim())),
-  );
+}
+
+function hasVerifiedPurchaseForCustomer(
+  store: StoreState,
+  customer: {uid: string; email: string; emailVerified: boolean},
+  game: StudioGameRecord,
+): boolean {
+  return store.purchases.some((p) => isPurchaseEntitledToCustomer(store, customer, p, game));
 }
 
 function reconcileUnmappedPurchasesForGame(store: StoreState, game: StudioGameRecord) {
@@ -483,49 +512,49 @@ interface WebhookReplayEntry {
   seenAt: string;
 }
 
+interface StoredCustomerAccount {
+  uid: string;
+  email: string;
+  displayName: string;
+  passcodeHash: string;
+  emailVerified: boolean;
+  authProvider: 'passcode' | 'passkey';
+  sessionVersion: number;
+  passkeys: StoredPasskeyMeta[];
+  createdAt: string;
+  updatedAt: string;
+  lastSignInAt?: string;
+  lastDevice?: string;
+}
+
 interface StoreState {
   games: StudioGameRecord[];
   purchases: PurchaseLedgerRecord[];
+  customers: StoredCustomerAccount[];
   studioCredentialHash: string | null;
   studioSessionVersion: number;
   sessionSigningSecret?: string;
   revokedSessionIds?: string[];
+  revokedCustomerSessionIds?: string[];
   passkeys: StoredPasskeyMeta[];
   webhookTestStatus: WebhookTestStatus;
   webhookReplayEntries?: WebhookReplayEntry[];
   analytics?: StoreAnalyticsState;
-  authorizedOwnerEmails?: string[];
 }
 
-const DEFAULT_OWNER_EMAILS: readonly string[] = [
-  'glennbucky@gmail.com',
-  'tyroxmadethis@gmail.com',
-];
-
-function isAuthorizedOwnerEmail(
-  email: string | undefined | null,
-  store: StoreState,
-): boolean {
-  if (!email || typeof email !== 'string') return false;
-  const normalized = email.trim().toLowerCase();
-  if (!normalized) return false;
-
-  const envOwner = process.env.STUDIO_OWNER_EMAIL?.trim().toLowerCase();
-  if (envOwner && normalized === envOwner) return true;
-
-  if (DEFAULT_OWNER_EMAILS.includes(normalized)) return true;
-
-  if (Array.isArray(store.authorizedOwnerEmails)) {
-    if (
-      store.authorizedOwnerEmails.some(
-        (e) => typeof e === 'string' && e.trim().toLowerCase() === normalized,
-      )
-    ) {
-      return true;
-    }
-  }
-
-  return false;
+function toPublicCustomerAccount(c: StoredCustomerAccount): CustomerAccountRecord {
+  return {
+    uid: c.uid,
+    email: c.email,
+    displayName: c.displayName,
+    emailVerified: Boolean(c.emailVerified),
+    authProvider: c.authProvider,
+    passkeyCount: Array.isArray(c.passkeys) ? c.passkeys.length : 0,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    lastSignInAt: c.lastSignInAt,
+    lastDevice: c.lastDevice,
+  };
 }
 
 const DEFAULT_WEBHOOK_TEST_STATUS: WebhookTestStatus = {
@@ -556,6 +585,41 @@ function writeAtomicJsonFile(targetPath: string, data: unknown) {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2));
   fs.renameSync(tmpPath, targetPath);
+}
+
+function sanitizeStoredCustomers(raw: unknown): StoredCustomerAccount[] {
+  if (!Array.isArray(raw)) return [];
+  const list: StoredCustomerAccount[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Partial<StoredCustomerAccount>;
+    if (
+      typeof c.uid !== 'string' ||
+      !c.uid ||
+      typeof c.email !== 'string' ||
+      !c.email ||
+      typeof c.passcodeHash !== 'string' ||
+      !c.passcodeHash
+    ) {
+      continue;
+    }
+    list.push({
+      uid: c.uid,
+      email: c.email.trim().toLowerCase(),
+      displayName: typeof c.displayName === 'string' && c.displayName ? c.displayName : c.email.split('@')[0],
+      passcodeHash: c.passcodeHash,
+      emailVerified: Boolean(c.emailVerified),
+      authProvider: c.authProvider === 'passkey' ? 'passkey' : 'passcode',
+      sessionVersion:
+        typeof c.sessionVersion === 'number' && c.sessionVersion >= 1 ? c.sessionVersion : 1,
+      passkeys: Array.isArray(c.passkeys) ? c.passkeys : [],
+      createdAt: typeof c.createdAt === 'string' ? c.createdAt : new Date().toISOString(),
+      updatedAt: typeof c.updatedAt === 'string' ? c.updatedAt : new Date().toISOString(),
+      ...(typeof c.lastSignInAt === 'string' ? {lastSignInAt: c.lastSignInAt} : {}),
+      ...(typeof c.lastDevice === 'string' ? {lastDevice: c.lastDevice} : {}),
+    });
+  }
+  return list;
 }
 
 function parseStoreJson(raw: string): StoreState {
@@ -599,6 +663,7 @@ function parseStoreJson(raw: string): StoreState {
   return {
     games: Array.isArray(parsed.games) ? parsed.games : DEFAULT_GAMES,
     purchases: Array.isArray(parsed.purchases) ? parsed.purchases : [],
+    customers: sanitizeStoredCustomers(parsed.customers),
     studioCredentialHash:
       typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
     studioSessionVersion:
@@ -612,28 +677,23 @@ function parseStoreJson(raw: string): StoreState {
     revokedSessionIds: Array.isArray(parsed.revokedSessionIds)
       ? parsed.revokedSessionIds.filter((s): s is string => typeof s === 'string')
       : [],
+    revokedCustomerSessionIds: Array.isArray(parsed.revokedCustomerSessionIds)
+      ? parsed.revokedCustomerSessionIds.filter((s): s is string => typeof s === 'string')
+      : [],
     passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
     webhookTestStatus,
     webhookReplayEntries,
     analytics: sanitizeAnalyticsState(parsed.analytics),
-    authorizedOwnerEmails: Array.isArray(parsed.authorizedOwnerEmails)
-      ? parsed.authorizedOwnerEmails.filter(
-          (e): e is string => typeof e === 'string' && Boolean(e.trim()),
-        )
-      : [...DEFAULT_OWNER_EMAILS],
   };
 }
 
 function loadStore(): StoreState {
   ensureStorageDirs();
-  let initialLoaded = false;
   if (!fs.existsSync(STORE_FILE)) {
     if (fs.existsSync(STORE_BACKUP_FILE)) {
       try {
         const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
         writeAtomicJsonFile(STORE_FILE, recovered);
-        initialLoaded = true;
-        // Ensure default owner password hash is present
         if (!recovered.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
           recovered.studioCredentialHash = hashPasscode('adventureforge123');
           saveStore(recovered);
@@ -646,15 +706,16 @@ function loadStore(): StoreState {
     const initial: StoreState = {
       games: DEFAULT_GAMES,
       purchases: [],
+      customers: [],
       studioCredentialHash: hashPasscode('adventureforge123'),
       studioSessionVersion: 1,
       sessionSigningSecret: crypto.randomBytes(32).toString('hex'),
       revokedSessionIds: [],
+      revokedCustomerSessionIds: [],
       passkeys: [],
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
       webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
-      authorizedOwnerEmails: [...DEFAULT_OWNER_EMAILS],
     };
     writeAtomicJsonFile(STORE_FILE, initial);
     return initial;
@@ -682,14 +743,15 @@ function loadStore(): StoreState {
     const fallback: StoreState = {
       games: DEFAULT_GAMES,
       purchases: [],
+      customers: [],
       studioCredentialHash: hashPasscode('adventureforge123'),
       studioSessionVersion: 1,
       revokedSessionIds: [],
+      revokedCustomerSessionIds: [],
       passkeys: [],
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
       webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
-      authorizedOwnerEmails: [...DEFAULT_OWNER_EMAILS],
     };
     saveStore(fallback);
     return fallback;
@@ -715,6 +777,7 @@ function saveStore(state: StoreState) {
   const hasDurableData =
     state.games.length > 0 ||
     state.purchases.length > 0 ||
+    state.customers.length > 0 ||
     (state.webhookReplayEntries?.length ?? 0) > 0 ||
     Boolean(state.analytics && state.analytics.totals.pageViews > 0);
   if (hasDurableData || !fs.existsSync(STORE_BACKUP_FILE)) {
@@ -805,9 +868,14 @@ function sanitizeExternalStoragePath(input: unknown): string {
 }
 
 function resolveExternalStorageDownloadTarget(record: StudioGameRecord): {
-  mode: 'external' | 'local_upload' | 'none';
+  mode: 'gcs' | 'external' | 'local_upload' | 'none';
+  objectKey?: string;
   targetUrl?: string;
 } {
+  const gcsCfg = getGcsConfig();
+  if (record.gcsObjectKey && record.gcsObjectKey.trim() && gcsCfg.configured) {
+    return {mode: 'gcs', objectKey: record.gcsObjectKey.trim()};
+  }
   const storagePath = (record.externalStoragePath || '').trim();
   const base = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
   if (storagePath) {
@@ -850,12 +918,17 @@ function getDownloadSigningKey(): Buffer | string {
   return configured ? configured : getSessionSigningKey();
 }
 
-function createAuthorizedDownloadToken(gameId: string, customerEmail: string): string {
+function createAuthorizedDownloadToken(
+  gameId: string,
+  customerUid: string,
+  customerEmail: string,
+): string {
   const exp = Math.floor(Date.now() / 1000) + 120; // 2-minute single-purpose download window
   const payload = Buffer.from(
     JSON.stringify({
       scope: 'authorized_download',
       gameId,
+      customerUid,
       customerEmail,
       exp,
       nonce: crypto.randomBytes(10).toString('hex'),
@@ -870,7 +943,9 @@ function createAuthorizedDownloadToken(gameId: string, customerEmail: string): s
 
 function verifyAuthorizedDownloadToken(
   token: string | undefined,
-): {valid: true; gameId: string; customerEmail: string; exp: number} | {valid: false} {
+):
+  | {valid: true; gameId: string; customerUid: string; customerEmail: string; exp: number}
+  | {valid: false} {
   if (!token) return {valid: false};
   const parts = token.split('.');
   if (parts.length !== 2) return {valid: false};
@@ -887,12 +962,14 @@ function verifyAuthorizedDownloadToken(
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       scope?: string;
       gameId?: string;
+      customerUid?: string;
       customerEmail?: string;
       exp?: number;
     };
     if (
       parsed.scope !== 'authorized_download' ||
       !parsed.gameId ||
+      !parsed.customerUid ||
       !parsed.customerEmail ||
       typeof parsed.exp !== 'number' ||
       parsed.exp < Math.floor(Date.now() / 1000)
@@ -902,6 +979,7 @@ function verifyAuthorizedDownloadToken(
     return {
       valid: true,
       gameId: parsed.gameId,
+      customerUid: parsed.customerUid,
       customerEmail: parsed.customerEmail,
       exp: parsed.exp,
     };
@@ -911,9 +989,10 @@ function verifyAuthorizedDownloadToken(
 }
 
 function toPublicGame(record: StudioGameRecord): PublicGameListing {
-  // Never leak private externalStoragePath, downloadPackageUrl, or payhipProductId to public storefront responses
+  // Never leak private gcsObjectKey, externalStoragePath, downloadPackageUrl, or payhipProductId to public storefront responses
   const hasPackage = Boolean(
-    (record.externalStoragePath && record.externalStoragePath.trim()) ||
+    (record.gcsObjectKey && record.gcsObjectKey.trim()) ||
+      (record.externalStoragePath && record.externalStoragePath.trim()) ||
       (record.downloadPackageUrl && record.downloadPackageUrl.trim()),
   );
   return {
@@ -1109,6 +1188,7 @@ function verifyAndTouchStudioToken(token: string | undefined): {
   if (parts.length !== 2) return {valid: false};
   const [payload, sig] = parts;
   if (!payload || !sig) return {valid: false};
+
   const expectedSig = crypto
     .createHmac('sha256', getSessionSigningKey())
     .update(payload)
@@ -1118,8 +1198,9 @@ function verifyAndTouchStudioToken(token: string | undefined): {
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     return {valid: false};
   }
+
   try {
-    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       role?: string;
       sid?: string;
       ver?: number;
@@ -1128,58 +1209,62 @@ function verifyAndTouchStudioToken(token: string | undefined): {
     };
     const now = Date.now();
     if (
-      decoded.role !== 'owner_studio' ||
-      !decoded.sid ||
-      typeof decoded.ver !== 'number' ||
-      typeof decoded.exp !== 'number' ||
-      decoded.exp <= now
+      parsed.role !== 'owner_studio' ||
+      typeof parsed.sid !== 'string' ||
+      !parsed.sid ||
+      typeof parsed.ver !== 'number' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= now
     ) {
       return {valid: false};
     }
+
     const store = loadStore();
-    if (decoded.ver !== store.studioSessionVersion) {
-      activeStudioSessions.delete(decoded.sid);
+    if (parsed.ver !== store.studioSessionVersion) {
       return {valid: false};
     }
-    if (store.revokedSessionIds?.includes(decoded.sid)) {
-      activeStudioSessions.delete(decoded.sid);
+    if (Array.isArray(store.revokedSessionIds) && store.revokedSessionIds.includes(parsed.sid)) {
       return {valid: false};
     }
 
-    const rememberMe = Boolean(decoded.rem);
+    const rememberMe = parsed.rem !== false;
     const idleTimeoutMs = rememberMe
       ? STUDIO_SESSION_REMEMBERED_TTL_MS
       : STUDIO_SESSION_IDLE_TTL_MS;
-    let session = activeStudioSessions.get(decoded.sid);
-    if (!session) {
-      // Re-hydrate valid signed token after server restart
-      session = {
-        createdAt: now,
-        expiresAt: decoded.exp,
-        idleExpiresAt: Math.min(decoded.exp, now + idleTimeoutMs),
-        idleTimeoutMs,
-        sessionVersion: decoded.ver,
+    const existing = activeStudioSessions.get(parsed.sid);
+    if (existing) {
+      if (!rememberMe && now > existing.idleExpiresAt) {
+        activeStudioSessions.delete(parsed.sid);
+        return {valid: false};
+      }
+      existing.idleExpiresAt = Math.min(parsed.exp, now + existing.idleTimeoutMs);
+      return {
+        valid: true,
+        sid: parsed.sid,
+        expiresAt: parsed.exp,
+        idleExpiresAt: existing.idleExpiresAt,
+        idleTimeoutMs: existing.idleTimeoutMs,
         rememberMe,
       };
-      activeStudioSessions.set(decoded.sid, session);
     }
 
-    if (
-      session.expiresAt <= now ||
-      session.idleExpiresAt <= now ||
-      session.sessionVersion !== store.studioSessionVersion
-    ) {
-      activeStudioSessions.delete(decoded.sid);
-      return {valid: false};
-    }
-    session.idleExpiresAt = Math.min(session.expiresAt, now + session.idleTimeoutMs);
+    // Re-hydrate valid, unrevoked signed token cleanly after a server restart
+    const rehydratedIdle = Math.min(parsed.exp, now + idleTimeoutMs);
+    activeStudioSessions.set(parsed.sid, {
+      createdAt: now,
+      expiresAt: parsed.exp,
+      idleExpiresAt: rehydratedIdle,
+      idleTimeoutMs,
+      sessionVersion: parsed.ver,
+      rememberMe,
+    });
     return {
       valid: true,
-      sid: decoded.sid,
-      expiresAt: session.expiresAt,
-      idleExpiresAt: session.idleExpiresAt,
-      idleTimeoutMs: session.idleTimeoutMs,
-      rememberMe: session.rememberMe,
+      sid: parsed.sid,
+      expiresAt: parsed.exp,
+      idleExpiresAt: rehydratedIdle,
+      idleTimeoutMs,
+      rememberMe,
     };
   } catch {
     return {valid: false};
@@ -1201,13 +1286,156 @@ function revokeStudioToken(token: string | undefined) {
     return;
   }
   try {
-    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {sid?: string};
-    if (decoded.sid) {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      sid?: string;
+    };
+    if (decoded.role === 'owner_studio' && decoded.sid) {
       activeStudioSessions.delete(decoded.sid);
       const store = loadStore();
       const existing = store.revokedSessionIds || [];
       if (!existing.includes(decoded.sid)) {
-        store.revokedSessionIds = [decoded.sid, ...existing].slice(0, 200);
+        store.revokedSessionIds = [decoded.sid, ...existing].slice(0, 500);
+        saveStore(store);
+      }
+    }
+  } catch {
+    // Ignore malformed payload
+  }
+}
+
+const CUSTOMER_SESSION_REMEMBERED_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days persistent customer session
+const CUSTOMER_SESSION_STANDARD_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours standard session
+
+function createCustomerSession(
+  customer: StoredCustomerAccount,
+  rememberMe = true,
+): {
+  token: string;
+  expiresAt: number;
+  rememberMe: boolean;
+} {
+  const now = Date.now();
+  const sid = crypto.randomBytes(16).toString('hex');
+  const ttlMs = rememberMe
+    ? CUSTOMER_SESSION_REMEMBERED_TTL_MS
+    : CUSTOMER_SESSION_STANDARD_TTL_MS;
+  const expiresAt = now + ttlMs;
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'customer',
+      uid: customer.uid,
+      email: customer.email,
+      sid,
+      ver: customer.sessionVersion,
+      exp: expiresAt,
+      rem: rememberMe,
+      nonce: crypto.randomBytes(12).toString('hex'),
+    }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return {
+    token: `${payload}.${sig}`,
+    expiresAt,
+    rememberMe,
+  };
+}
+
+function verifyCustomerToken(token: string | undefined): {
+  valid: boolean;
+  sid?: string;
+  expiresAt?: number;
+  rememberMe?: boolean;
+  customer?: StoredCustomerAccount;
+} {
+  if (!token) return {valid: false};
+  const parts = token.split('.');
+  if (parts.length !== 2) return {valid: false};
+  const [payload, sig] = parts;
+  if (!payload || !sig) return {valid: false};
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return {valid: false};
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      uid?: string;
+      sid?: string;
+      ver?: number;
+      exp?: number;
+      rem?: boolean;
+    };
+    if (
+      parsed.role !== 'customer' ||
+      typeof parsed.uid !== 'string' ||
+      !parsed.uid ||
+      typeof parsed.sid !== 'string' ||
+      !parsed.sid ||
+      typeof parsed.ver !== 'number' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return {valid: false};
+    }
+
+    const store = loadStore();
+    if (
+      Array.isArray(store.revokedCustomerSessionIds) &&
+      store.revokedCustomerSessionIds.includes(parsed.sid)
+    ) {
+      return {valid: false};
+    }
+    const customer = store.customers.find((c) => c.uid === parsed.uid);
+    if (!customer || customer.sessionVersion !== parsed.ver) {
+      return {valid: false};
+    }
+    return {
+      valid: true,
+      sid: parsed.sid,
+      expiresAt: parsed.exp,
+      rememberMe: parsed.rem !== false,
+      customer,
+    };
+  } catch {
+    return {valid: false};
+  }
+}
+
+function revokeCustomerToken(token: string | undefined) {
+  if (!token) return;
+  const parts = token.split('.');
+  if (parts.length !== 2) return;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      sid?: string;
+    };
+    if (decoded.role === 'customer' && decoded.sid) {
+      const store = loadStore();
+      const existing = store.revokedCustomerSessionIds || [];
+      if (!existing.includes(decoded.sid)) {
+        store.revokedCustomerSessionIds = [decoded.sid, ...existing].slice(0, 1000);
         saveStore(store);
       }
     }
@@ -1226,9 +1454,18 @@ interface StudioAuthedRequest extends Request {
   };
 }
 
+interface CustomerAuthedRequest extends Request {
+  customerSession?: {
+    sid: string;
+    expiresAt: number;
+    rememberMe: boolean;
+    customer: StoredCustomerAccount;
+  };
+}
+
 function requireStudioAuth(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const {token, fromCookie} = extractOwnerAuthToken(req);
+  if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
   const verified = verifyAndTouchStudioToken(token);
   if (
     !verified.valid ||
@@ -1253,10 +1490,139 @@ function requireStudioAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+function requireCustomerAuth(req: Request, res: Response, next: NextFunction) {
+  const {token, fromCookie} = extractCustomerAuthToken(req);
+  if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
+  const verified = verifyCustomerToken(token);
+  if (!verified.valid || !verified.sid || !verified.expiresAt || !verified.customer) {
+    res.status(401).json({
+      authenticated: false,
+      code: 'CUSTOMER_AUTH_REQUIRED',
+      error: 'Customer authentication required or session expired.',
+    });
+    return;
+  }
+  (req as CustomerAuthedRequest).customerSession = {
+    sid: verified.sid,
+    expiresAt: verified.expiresAt,
+    rememberMe: Boolean(verified.rememberMe),
+    customer: verified.customer,
+  };
+  next();
+}
+
 const pendingChallenges = new Map<
   string,
-  {challenge: string; mode: 'register' | 'authenticate'; rpId: string; expectedOrigin: string; expiresAt: number}
+  {
+    challenge: string;
+    scope: 'owner' | 'customer';
+    customerUid?: string;
+    mode: 'register' | 'authenticate';
+    rpId: string;
+    expectedOrigin: string;
+    expiresAt: number;
+  }
 >();
+
+function verifyWebAuthnRegistrationPayload(params: {
+  challengeEntry: {challenge: string; mode: 'register' | 'authenticate'; expectedOrigin: string; expiresAt: number};
+  clientDataJSONB64: string;
+  publicKeySpkiB64: string;
+}): {ok: true; publicKeyPem: string} | {ok: false; error: string} {
+  try {
+    const clientData = JSON.parse(
+      Buffer.from(params.clientDataJSONB64, 'base64url').toString('utf8'),
+    ) as {type?: string; challenge?: string; origin?: string};
+    if (
+      clientData.type !== 'webauthn.create' ||
+      clientData.challenge !== params.challengeEntry.challenge ||
+      clientData.origin?.replace(/\/+$/, '') !== params.challengeEntry.expectedOrigin
+    ) {
+      return {ok: false, error: 'Passkey registration clientData validation failed.'};
+    }
+    const spkiBuf = Buffer.from(params.publicKeySpkiB64, 'base64url');
+    const keyObj = crypto.createPublicKey({key: spkiBuf, format: 'der', type: 'spki'});
+    const publicKeyPem = keyObj.export({format: 'pem', type: 'spki'}).toString();
+    return {ok: true, publicKeyPem};
+  } catch {
+    return {ok: false, error: 'Invalid WebAuthn passkey public key or registration payload.'};
+  }
+}
+
+function verifyWebAuthnAssertionPayload(params: {
+  challengeEntry: {challenge: string; rpId: string; expectedOrigin: string};
+  storedPasskey: StoredPasskeyMeta;
+  clientDataJSONB64: string;
+  authenticatorDataB64: string;
+  signatureB64: string;
+}): {ok: true; signCount: number} | {ok: false; status: number; error: string} {
+  if (!params.storedPasskey.publicKeyPem) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'This passkey was registered without a public key. Re-register your passkey.',
+    };
+  }
+  try {
+    const clientDataBuf = Buffer.from(params.clientDataJSONB64, 'base64url');
+    const clientData = JSON.parse(clientDataBuf.toString('utf8')) as {
+      type?: string;
+      challenge?: string;
+      origin?: string;
+    };
+    if (
+      clientData.type !== 'webauthn.get' ||
+      clientData.challenge !== params.challengeEntry.challenge ||
+      clientData.origin?.replace(/\/+$/, '') !== params.challengeEntry.expectedOrigin
+    ) {
+      return {ok: false, status: 401, error: 'Passkey origin or challenge verification failed.'};
+    }
+
+    const authDataBuf = Buffer.from(params.authenticatorDataB64, 'base64url');
+    if (authDataBuf.length < 37) {
+      return {ok: false, status: 401, error: 'Invalid authenticator data length.'};
+    }
+
+    const rpIdHash = authDataBuf.subarray(0, 32);
+    const expectedRpIdHash = crypto.createHash('sha256').update(params.challengeEntry.rpId).digest();
+    if (!crypto.timingSafeEqual(rpIdHash, expectedRpIdHash)) {
+      return {ok: false, status: 401, error: 'Passkey RP ID verification failed.'};
+    }
+
+    const flags = authDataBuf[32];
+    const userPresent = (flags & 0x01) !== 0;
+    const userVerified = (flags & 0x04) !== 0;
+    if (!userPresent || !userVerified) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Device biometric / user verification check was not satisfied.',
+      };
+    }
+
+    const signCount = authDataBuf.readUInt32BE(33);
+    const prevCount = params.storedPasskey.signCount ?? 0;
+    if (prevCount > 0 && signCount > 0 && signCount <= prevCount) {
+      return {ok: false, status: 401, error: 'Passkey counter validation failed.'};
+    }
+
+    const clientDataHash = crypto.createHash('sha256').update(clientDataBuf).digest();
+    const signedData = Buffer.concat([authDataBuf, clientDataHash]);
+    const signatureBuf = Buffer.from(params.signatureB64, 'base64url');
+    const verified = crypto.verify(
+      'sha256',
+      signedData,
+      params.storedPasskey.publicKeyPem,
+      signatureBuf,
+    );
+    if (!verified) {
+      return {ok: false, status: 401, error: 'Passkey cryptographic signature verification failed.'};
+    }
+    return {ok: true, signCount};
+  } catch {
+    return {ok: false, status: 401, error: 'Passkey assertion verification failed.'};
+  }
+}
 
 interface RequestWithRawBody extends Request {
   rawBody?: string;
@@ -1264,6 +1630,8 @@ interface RequestWithRawBody extends Request {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
+  app.use(compression());
   app.use(
     express.json({
       limit: '15mb',
@@ -1289,6 +1657,13 @@ async function startServer() {
       res.status(400).json({error: 'Invalid file name'});
       return;
     }
+    if (path.extname(rawName).toLowerCase() === '.zip') {
+      res.status(403).json({
+        error: 'Private release archives require authorized customer purchase verification.',
+        code: 'PRIVATE_ARCHIVE_PROTECTED',
+      });
+      return;
+    }
     const resolved = path.resolve(UPLOADS_DIR, rawName);
     if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
       res.status(404).json({error: 'File not found'});
@@ -1302,40 +1677,44 @@ async function startServer() {
   app.get('/api/integrations/status', (_req, res) => {
     const store = loadStore();
     const validExternalBase = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
+    const gcsCfg = getGcsConfig();
+    const firestoreConfigured = Boolean(
+      FIREBASE_PROJECT.projectId && FIREBASE_PROJECT.firestoreDatabaseId,
+    );
     const status: IntegrationReadiness = {
       payhipWebhookEndpointReady: true,
       payhipVerificationMode: 'payload_and_replay_validation',
       payhipSignatureSupportedByAccount: false,
       payhipWebhookPath: '/api/webhooks/payhip',
       webhookTestStatus: store.webhookTestStatus,
-      externalStorageConfigured: Boolean(validExternalBase),
+      externalStorageConfigured: Boolean(validExternalBase || gcsCfg.configured),
       externalStorageSigningConfigured: Boolean(process.env.OWNER_STORAGE_SIGNING_SECRET?.trim()),
-      externalStorageProvider: process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+      externalStorageProvider: gcsCfg.configured
+        ? `Google Cloud Storage (${gcsCfg.bucketName})`
+        : process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
       studioPasskeyRpConfigured: Boolean(process.env.STUDIO_RP_ID?.trim()),
       studioPasskeyEnrolled: store.passkeys.some((pk) => Boolean(pk.publicKeyPem)),
       studioRecoveryConfigured: Boolean(
         process.env.STUDIO_OWNER_EMAIL?.trim() && process.env.STUDIO_RECOVERY_SECRET?.trim(),
       ),
-      customerAuthConfigured: Boolean(FIREBASE_PROJECT.projectId),
-      customerAuthProvider: FIREBASE_PROJECT.projectId
-        ? 'Firebase Authentication (Email/Password + Google)'
-        : '',
-      customerEmailVerificationRequired: Boolean(FIREBASE_PROJECT.projectId),
-      customerCloudProfilesEnabled: Boolean(
-        FIREBASE_PROJECT.projectId && FIREBASE_PROJECT.firestoreDatabaseId,
-      ),
+      customerAuthConfigured: true,
+      customerAuthProvider: 'Adventure Forge Passcode & Face ID / Touch ID Passkeys',
+      customerPasskeySupported: true,
+      customerEmailVerificationRequired: false,
+      customerCloudProfilesEnabled: firestoreConfigured,
       studioEnvOverride: Boolean(process.env.STUDIO_OWNER_PASSCODE?.trim()),
       studioPasswordConfigured: Boolean(
         process.env.STUDIO_OWNER_PASSCODE?.trim() || store.studioCredentialHash,
       ),
-      studioGoogleAuthConfigured: Boolean(FIREBASE_PROJECT.projectId),
-      authorizedOwnerGoogleEmails: store.authorizedOwnerEmails || [...DEFAULT_OWNER_EMAILS],
+      gcsConfigured: gcsCfg.configured,
+      firestoreConfigured,
     };
     res.json(status);
   });
 
   // Public Storefront Catalog (excludes draft listings and hides paid URLs/packages)
   app.get('/api/catalog', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=60');
     const store = loadStore();
     const publicGames = store.games
       .filter((game) => game.status !== 'draft')
@@ -1343,112 +1722,624 @@ async function startServer() {
     res.json({games: publicGames});
   });
 
-  // Verified Customer Session Check (verifies Firebase Auth Bearer ID token cryptographically)
-  app.get('/api/customer/session', async (req, res) => {
-    const token = extractBearerToken(req);
-    const verified = await verifyFirebaseIdToken(token);
-    if (!verified) {
-      res.status(401).json({
-        authenticated: false,
-        emailVerified: false,
-        code: 'CUSTOMER_AUTH_REQUIRED',
-        message: 'Valid customer Firebase ID token required.',
-      });
-      return;
-    }
+  // Customer Authentication (scrypt passcodes + WebAuthn passkeys + revocable HttpOnly sessions)
+  app.get('/api/customer/session', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
     res.json({
       authenticated: true,
-      emailVerified: verified.emailVerified,
-      customer: {
-        uid: verified.uid,
-        email: verified.email,
-        displayName: verified.displayName,
-        emailVerified: verified.emailVerified,
-        authProvider: verified.authProvider,
-      },
+      emailVerified: sess.customer.emailVerified,
+      expiresAt: sess.expiresAt,
+      rememberMe: sess.rememberMe,
+      customer: toPublicCustomerAccount(sess.customer),
+      passkeys: (sess.customer.passkeys || []).map(
+        ({credentialId, label, createdAt, transports}) => ({
+          credentialId,
+          label,
+          createdAt,
+          transports,
+        }),
+      ),
     });
   });
 
-  // Legacy customer auth routes point clearly to client Firebase Auth SDK flow (never fake login)
-  app.post('/api/auth/login', (_req, res) => {
-    res.status(400).json({
-      configured: Boolean(FIREBASE_PROJECT.projectId),
-      provider: 'Firebase Authentication',
-      code: 'USE_FIREBASE_CLIENT_AUTH',
-      message:
-        'Customer sign-in uses Firebase Authentication in the Customer Portal and sends a verified Bearer ID token to protected API routes.',
-    });
-  });
+  app.post('/api/customer/register', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many account attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const displayNameRaw =
+      typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+    const passcode =
+      typeof req.body?.passcode === 'string'
+        ? req.body.passcode.trim()
+        : typeof req.body?.password === 'string'
+          ? req.body.password.trim()
+          : '';
+    const rememberMe = req.body?.rememberMe !== false;
 
-  app.post('/api/auth/register', (_req, res) => {
-    res.status(400).json({
-      configured: Boolean(FIREBASE_PROJECT.projectId),
-      provider: 'Firebase Authentication',
-      code: 'USE_FIREBASE_CLIENT_AUTH',
-      message:
-        'Customer registration uses Firebase Authentication with email verification in the Customer Portal.',
-    });
-  });
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({error: 'Enter a valid email address.'});
+      return;
+    }
+    if (passcode.length < 8) {
+      res.status(400).json({error: 'Choose a customer passcode of at least 8 characters.'});
+      return;
+    }
 
-  app.post('/api/auth/google', (_req, res) => {
-    res.status(400).json({
-      configured: Boolean(FIREBASE_PROJECT.projectId),
-      provider: 'Firebase Authentication (Google)',
-      code: 'USE_FIREBASE_CLIENT_AUTH',
-      message:
-        'Google Sign-In uses Firebase Authentication popup flow in the Customer Portal.',
-    });
-  });
-
-  app.post('/api/auth/recover', (_req, res) => {
-    res.status(400).json({
-      configured: Boolean(FIREBASE_PROJECT.projectId),
-      provider: 'Firebase Authentication',
-      code: 'USE_FIREBASE_CLIENT_AUTH',
-      message:
-        'Password recovery uses Firebase Authentication sendPasswordResetEmail in the Customer Portal.',
-    });
-  });
-
-  // Cross-device Customer Library & Protected External Storage Download Gateways
-  // Verified customer Firebase Auth token + verified email MUST match verified Payhip purchases.
-  app.get('/api/library/purchases', async (req, res) => {
-    const token = extractBearerToken(req);
-    const verified = await verifyFirebaseIdToken(token);
-    if (!verified) {
-      res.status(401).json({
-        authenticated: false,
-        emailVerified: false,
-        code: 'CUSTOMER_AUTH_REQUIRED',
-        purchases: [],
-        unlockedGames: [],
-        message: 'Sign in with your customer account to view verified Payhip purchases and downloads.',
+    const store = loadStore();
+    if (store.customers.some((c) => c.email === email)) {
+      recordAuthFailure(req);
+      res.status(409).json({
+        code: 'ACCOUNT_EXISTS',
+        error: 'An account with this email already exists. Sign in with your passcode or passkey instead.',
       });
       return;
     }
 
-    if (!verified.emailVerified || !verified.email) {
-      res.status(403).json({
-        authenticated: true,
-        emailVerified: false,
-        code: 'EMAIL_VERIFICATION_REQUIRED',
-        customer: {
-          uid: verified.uid,
-          email: verified.email,
-          displayName: verified.displayName,
-          emailVerified: false,
-          authProvider: verified.authProvider,
-        },
-        purchases: [],
-        unlockedGames: [],
-        message:
-          'Verify your email address using the link sent to your inbox before unlocking Payhip purchases and game downloads.',
+    const nowIso = new Date().toISOString();
+    const customer: StoredCustomerAccount = {
+      uid: `cust_${crypto.randomUUID()}`,
+      email,
+      displayName: (displayNameRaw || email.split('@')[0] || 'Player').slice(0, 120),
+      passcodeHash: hashPasscode(passcode),
+      emailVerified: false,
+      authProvider: 'passcode',
+      sessionVersion: 1,
+      passkeys: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastSignInAt: nowIso,
+      lastDevice: detectDeviceLabel(req.headers['user-agent']),
+    };
+
+    store.customers.unshift(customer);
+    saveStore(store);
+    clearAuthFailures(req);
+
+    const session = createCustomerSession(customer, rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      CUSTOMER_COOKIE_NAME,
+      session.token,
+      rememberMe ? CUSTOMER_SESSION_REMEMBERED_TTL_MS : CUSTOMER_SESSION_STANDARD_TTL_MS,
+    );
+
+    res.status(201).json({
+      authenticated: true,
+      customer: toPublicCustomerAccount(customer),
+      passkeys: [],
+      ...session,
+    });
+  });
+
+  app.post('/api/customer/login', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many failed customer sign-in attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const passcode =
+      typeof req.body?.passcode === 'string'
+        ? req.body.passcode
+        : typeof req.body?.password === 'string'
+          ? req.body.password
+          : '';
+    const rememberMe = req.body?.rememberMe !== false;
+
+    if (!email || !passcode) {
+      res.status(400).json({error: 'Email address and passcode are required.'});
+      return;
+    }
+
+    const store = loadStore();
+    const idx = store.customers.findIndex((c) => c.email === email);
+    if (idx === -1) {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Invalid email address or passcode.'});
+      return;
+    }
+
+    const customer = store.customers[idx];
+    const matched =
+      verifyPasscode(passcode, customer.passcodeHash) ||
+      verifyPasscode(passcode.trim(), customer.passcodeHash);
+    if (!matched) {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Invalid email address or passcode.'});
+      return;
+    }
+
+    clearAuthFailures(req);
+    const nowIso = new Date().toISOString();
+    store.customers[idx] = {
+      ...customer,
+      lastSignInAt: nowIso,
+      lastDevice: detectDeviceLabel(req.headers['user-agent']),
+      updatedAt: nowIso,
+    };
+    saveStore(store);
+
+    const session = createCustomerSession(store.customers[idx], rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      CUSTOMER_COOKIE_NAME,
+      session.token,
+      rememberMe ? CUSTOMER_SESSION_REMEMBERED_TTL_MS : CUSTOMER_SESSION_STANDARD_TTL_MS,
+    );
+
+    res.json({
+      authenticated: true,
+      customer: toPublicCustomerAccount(store.customers[idx]),
+      passkeys: (store.customers[idx].passkeys || []).map(
+        ({credentialId, label, createdAt, transports}) => ({
+          credentialId,
+          label,
+          createdAt,
+          transports,
+        }),
+      ),
+      ...session,
+    });
+  });
+
+  app.post('/api/customer/logout', (req, res) => {
+    const {token, fromCookie} = extractCustomerAuthToken(req);
+    if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
+    revokeCustomerToken(token);
+    clearSessionCookie(req, res, CUSTOMER_COOKIE_NAME);
+    res.json({loggedOut: true});
+  });
+
+  app.post('/api/customer/revoke-all', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const keepCurrent = Boolean(req.body?.keepCurrentSession);
+    const store = loadStore();
+    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
+    if (idx === -1) {
+      res.status(404).json({error: 'Customer account not found.'});
+      return;
+    }
+    store.customers[idx] = {
+      ...store.customers[idx],
+      sessionVersion: store.customers[idx].sessionVersion + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore(store);
+
+    if (keepCurrent) {
+      const nextSession = createCustomerSession(store.customers[idx], sess.rememberMe);
+      setSessionCookie(
+        req,
+        res,
+        CUSTOMER_COOKIE_NAME,
+        nextSession.token,
+        sess.rememberMe
+          ? CUSTOMER_SESSION_REMEMBERED_TTL_MS
+          : CUSTOMER_SESSION_STANDARD_TTL_MS,
+      );
+      res.json({revokedAll: true, ...nextSession});
+      return;
+    }
+    clearSessionCookie(req, res, CUSTOMER_COOKIE_NAME);
+    res.json({revokedAll: true, loggedOut: true});
+  });
+
+  app.post('/api/customer/change-passcode', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const currentPasscode =
+      typeof req.body?.currentPasscode === 'string' ? req.body.currentPasscode : '';
+    const newPasscode =
+      typeof req.body?.newPasscode === 'string' ? req.body.newPasscode.trim() : '';
+
+    if (!currentPasscode || newPasscode.length < 8) {
+      res.status(400).json({
+        error: 'Current passcode and a new passcode (minimum 8 characters) are required.',
       });
       return;
     }
 
     const store = loadStore();
-    const customerEmail = verified.email.toLowerCase();
+    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
+    if (idx === -1) {
+      res.status(404).json({error: 'Customer account not found.'});
+      return;
+    }
+    const customer = store.customers[idx];
+    const currentOk =
+      verifyPasscode(currentPasscode, customer.passcodeHash) ||
+      verifyPasscode(currentPasscode.trim(), customer.passcodeHash);
+    if (!currentOk) {
+      res.status(401).json({error: 'Current passcode is incorrect.'});
+      return;
+    }
+
+    store.customers[idx] = {
+      ...customer,
+      passcodeHash: hashPasscode(newPasscode),
+      sessionVersion: customer.sessionVersion + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore(store);
+
+    const nextSession = createCustomerSession(store.customers[idx], sess.rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      CUSTOMER_COOKIE_NAME,
+      nextSession.token,
+      sess.rememberMe
+        ? CUSTOMER_SESSION_REMEMBERED_TTL_MS
+        : CUSTOMER_SESSION_STANDARD_TTL_MS,
+    );
+    res.json({
+      changed: true,
+      customer: toPublicCustomerAccount(store.customers[idx]),
+      ...nextSession,
+    });
+  });
+
+  app.post('/api/customer/webauthn/challenge', (req, res) => {
+    const mode = req.body?.mode === 'register' ? 'register' : 'authenticate';
+    const store = loadStore();
+    let customerUid: string | undefined;
+
+    if (mode === 'register') {
+      const {token, fromCookie} = extractCustomerAuthToken(req);
+      if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
+      const verified = verifyCustomerToken(token);
+      if (!verified.valid || !verified.customer) {
+        res.status(401).json({error: 'Sign in to your customer account before registering a passkey.'});
+        return;
+      }
+      customerUid = verified.customer.uid;
+    }
+
+    const emailFilter =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    let allowCredentialIds: string[] = [];
+    if (mode === 'authenticate') {
+      if (emailFilter) {
+        const target = store.customers.find((c) => c.email === emailFilter);
+        allowCredentialIds = target
+          ? target.passkeys.filter((p) => Boolean(p.publicKeyPem)).map((p) => p.credentialId)
+          : [];
+      } else {
+        allowCredentialIds = store.customers.flatMap((c) =>
+          c.passkeys.filter((p) => Boolean(p.publicKeyPem)).map((p) => p.credentialId),
+        );
+      }
+    }
+
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const challengeId = crypto.randomUUID();
+    const rpId = getExpectedRpId(req);
+    const expectedOrigin = getExpectedOrigin(req);
+    pendingChallenges.set(challengeId, {
+      challenge,
+      scope: 'customer',
+      customerUid,
+      mode,
+      rpId,
+      expectedOrigin,
+      expiresAt: Date.now() + 1000 * 60 * 5,
+    });
+
+    res.json({
+      challengeId,
+      challenge,
+      rpId,
+      rpName: 'Adventure Forge Customer Account',
+      allowCredentialIds,
+    });
+  });
+
+  app.post('/api/customer/webauthn/register', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId : '';
+    const credentialId =
+      typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+    const clientDataJSONB64 =
+      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
+    const publicKeySpkiB64 =
+      typeof req.body?.publicKeySpki === 'string' ? req.body.publicKeySpki : '';
+    const label =
+      typeof req.body?.label === 'string'
+        ? req.body.label.trim().slice(0, 64)
+        : 'iPhone / Device Passkey';
+    const transports = Array.isArray(req.body?.transports)
+      ? req.body.transports.filter((t: unknown): t is string => typeof t === 'string')
+      : [];
+
+    const entry = pendingChallenges.get(challengeId);
+    if (
+      !entry ||
+      entry.scope !== 'customer' ||
+      entry.mode !== 'register' ||
+      entry.customerUid !== sess.customer.uid ||
+      entry.expiresAt < Date.now()
+    ) {
+      res.status(400).json({error: 'Customer passkey registration challenge expired or invalid.'});
+      return;
+    }
+    pendingChallenges.delete(challengeId);
+
+    if (!credentialId || !clientDataJSONB64 || !publicKeySpkiB64) {
+      res.status(400).json({
+        error: 'Credential ID, clientDataJSON, and SPKI public key are required.',
+      });
+      return;
+    }
+
+    const regCheck = verifyWebAuthnRegistrationPayload({
+      challengeEntry: entry,
+      clientDataJSONB64,
+      publicKeySpkiB64,
+    });
+    if (!regCheck.ok) {
+      res.status(400).json({error: regCheck.error});
+      return;
+    }
+
+    const store = loadStore();
+    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
+    if (idx === -1) {
+      res.status(404).json({error: 'Customer account not found.'});
+      return;
+    }
+    const customer = store.customers[idx];
+    const passkeys = [...(customer.passkeys || [])];
+    const existingIdx = passkeys.findIndex((p) => p.credentialId === credentialId);
+    const record: StoredPasskeyMeta = {
+      credentialId,
+      label: label || 'iPhone / Device Passkey',
+      publicKeyPem: regCheck.publicKeyPem,
+      signCount: 0,
+      createdAt: new Date().toISOString(),
+      transports,
+    };
+    if (existingIdx >= 0) {
+      passkeys[existingIdx] = record;
+    } else {
+      passkeys.push(record);
+    }
+
+    store.customers[idx] = {
+      ...customer,
+      authProvider: 'passkey',
+      passkeys,
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore(store);
+
+    res.status(201).json({
+      customer: toPublicCustomerAccount(store.customers[idx]),
+      passkeys: passkeys.map(({credentialId: cid, label: lbl, createdAt, transports: tr}) => ({
+        credentialId: cid,
+        label: lbl,
+        createdAt,
+        transports: tr,
+      })),
+    });
+  });
+
+  app.delete('/api/customer/webauthn/:credentialId', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const cid = typeof req.params.credentialId === 'string' ? req.params.credentialId : '';
+    const store = loadStore();
+    const idx = store.customers.findIndex((c) => c.uid === sess.customer.uid);
+    if (idx === -1) {
+      res.status(404).json({error: 'Customer account not found.'});
+      return;
+    }
+    const filtered = (store.customers[idx].passkeys || []).filter(
+      (p) => p.credentialId !== cid,
+    );
+    store.customers[idx] = {
+      ...store.customers[idx],
+      passkeys: filtered,
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore(store);
+    res.json({
+      passkeys: filtered.map(({credentialId, label, createdAt, transports}) => ({
+        credentialId,
+        label,
+        createdAt,
+        transports,
+      })),
+    });
+  });
+
+  app.post('/api/customer/webauthn/verify', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({error: 'Too many passkey attempts. Wait 15 minutes and try again.'});
+      return;
+    }
+
+    const challengeId = typeof req.body?.challengeId === 'string' ? req.body.challengeId : '';
+    const credentialId =
+      typeof req.body?.credentialId === 'string' ? req.body.credentialId.trim() : '';
+    const clientDataJSONB64 =
+      typeof req.body?.clientDataJSON === 'string' ? req.body.clientDataJSON : '';
+    const authenticatorDataB64 =
+      typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
+    const signatureB64 = typeof req.body?.signature === 'string' ? req.body.signature : '';
+    const rememberMe = req.body?.rememberMe !== false;
+
+    const entry = pendingChallenges.get(challengeId);
+    if (
+      !entry ||
+      entry.scope !== 'customer' ||
+      entry.mode !== 'authenticate' ||
+      entry.expiresAt < Date.now()
+    ) {
+      res.status(400).json({error: 'Passkey sign-in challenge expired. Try again.'});
+      return;
+    }
+    pendingChallenges.delete(challengeId);
+
+    if (!credentialId || !clientDataJSONB64 || !authenticatorDataB64 || !signatureB64) {
+      res.status(400).json({error: 'Incomplete passkey assertion payload.'});
+      return;
+    }
+
+    const store = loadStore();
+    let ownerCustIdx = -1;
+    let passkeyIdx = -1;
+    for (let ci = 0; ci < store.customers.length; ci++) {
+      const pi = (store.customers[ci].passkeys || []).findIndex(
+        (p) => p.credentialId === credentialId,
+      );
+      if (pi !== -1) {
+        ownerCustIdx = ci;
+        passkeyIdx = pi;
+        break;
+      }
+    }
+
+    if (ownerCustIdx === -1 || passkeyIdx === -1) {
+      recordAuthFailure(req);
+      res.status(401).json({error: 'Unrecognized customer passkey credential.'});
+      return;
+    }
+
+    const customer = store.customers[ownerCustIdx];
+    const storedPasskey = customer.passkeys[passkeyIdx];
+    const assertion = verifyWebAuthnAssertionPayload({
+      challengeEntry: entry,
+      storedPasskey,
+      clientDataJSONB64,
+      authenticatorDataB64,
+      signatureB64,
+    });
+    if (!assertion.ok) {
+      recordAuthFailure(req);
+      res.status(assertion.status).json({error: assertion.error});
+      return;
+    }
+
+    clearAuthFailures(req);
+    const nowIso = new Date().toISOString();
+    const nextPasskeys = [...customer.passkeys];
+    if (assertion.signCount > (storedPasskey.signCount ?? 0)) {
+      nextPasskeys[passkeyIdx] = {...storedPasskey, signCount: assertion.signCount};
+    }
+    store.customers[ownerCustIdx] = {
+      ...customer,
+      passkeys: nextPasskeys,
+      lastSignInAt: nowIso,
+      lastDevice: detectDeviceLabel(req.headers['user-agent']),
+      updatedAt: nowIso,
+    };
+    saveStore(store);
+
+    const session = createCustomerSession(store.customers[ownerCustIdx], rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      CUSTOMER_COOKIE_NAME,
+      session.token,
+      rememberMe ? CUSTOMER_SESSION_REMEMBERED_TTL_MS : CUSTOMER_SESSION_STANDARD_TTL_MS,
+    );
+    res.json({
+      authenticated: true,
+      customer: toPublicCustomerAccount(store.customers[ownerCustIdx]),
+      passkeys: nextPasskeys.map(({credentialId: cid, label, createdAt, transports}) => ({
+        credentialId: cid,
+        label,
+        createdAt,
+        transports,
+      })),
+      ...session,
+    });
+  });
+
+  // Allow authenticated customer to verify & claim a Payhip purchase using their Payhip Transaction ID
+  app.post('/api/customer/verify-purchase', requireCustomerAuth, (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many receipt verification attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const rawTxnId =
+      typeof req.body?.payhipTransactionId === 'string'
+        ? req.body.payhipTransactionId.trim()
+        : '';
+    if (!rawTxnId || rawTxnId.length < 3 || rawTxnId.length > 128) {
+      res.status(400).json({error: 'Enter the Payhip Transaction ID from your purchase receipt.'});
+      return;
+    }
+
+    const store = loadStore();
+    const customerEmail = sess.customer.email.toLowerCase();
+    const idx = store.purchases.findIndex(
+      (p) =>
+        p.customerEmail.trim().toLowerCase() === customerEmail &&
+        p.payhipTransactionId.trim() === rawTxnId,
+    );
+
+    if (idx === -1) {
+      recordAuthFailure(req);
+      res.status(404).json({
+        error: `No Payhip purchase matching transaction "${rawTxnId}" was found for ${customerEmail}.`,
+      });
+      return;
+    }
+
+    const purchase = store.purchases[idx];
+    if (purchase.status === 'refunded') {
+      res.status(403).json({
+        error: 'This Payhip transaction was refunded and cannot be claimed.',
+      });
+      return;
+    }
+    if (purchase.status !== 'verified') {
+      res.status(409).json({
+        error: 'This purchase is currently pending verification in Owner Studio.',
+      });
+      return;
+    }
+    if (purchase.claimedByCustomerUid && purchase.claimedByCustomerUid !== sess.customer.uid) {
+      recordAuthFailure(req);
+      res.status(409).json({
+        error: 'This Payhip transaction has already been claimed by another account.',
+      });
+      return;
+    }
+
+    clearAuthFailures(req);
+    store.purchases[idx] = {
+      ...purchase,
+      claimedByCustomerUid: sess.customer.uid,
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore(store);
+
+    res.json({
+      verified: true,
+      purchaseId: purchase.id,
+      gameId: purchase.gameId,
+      gameTitle: purchase.gameTitle,
+    });
+  });
+
+  // Cross-device Customer Library & Protected External/GCS Storage Download Gateways
+  app.get('/api/library/purchases', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const customer = sess.customer;
+    const store = loadStore();
+    const customerEmail = customer.email.toLowerCase();
     const matchedRecords = store.purchases.filter(
       (p) => p.customerEmail.trim().toLowerCase() === customerEmail,
     );
@@ -1457,10 +2348,13 @@ async function startServer() {
     const purchases: CustomerPurchaseMatch[] = matchedRecords.map((p) => {
       const resolvedGame = resolvePurchaseGame(store, p);
       const isPublicOrUpcoming = Boolean(resolvedGame && resolvedGame.status !== 'draft');
+      const entitled = Boolean(
+        resolvedGame && isPurchaseEntitledToCustomer(store, customer, p, resolvedGame),
+      );
       const hasDownload = Boolean(
         resolvedGame && resolveExternalStorageDownloadTarget(resolvedGame).mode !== 'none',
       );
-      if (p.status === 'verified' && resolvedGame && isPublicOrUpcoming) {
+      if (entitled && resolvedGame && isPublicOrUpcoming) {
         unlockedGamesMap.set(resolvedGame.id, toPublicGame(resolvedGame));
       }
       return {
@@ -1472,26 +2366,22 @@ async function startServer() {
         status: p.status,
         source: p.source,
         recordedAt: p.recordedAt,
-        downloadAvailable: Boolean(p.status === 'verified' && hasDownload && isPublicOrUpcoming),
+        downloadAvailable: Boolean(entitled && hasDownload && isPublicOrUpcoming),
       };
     });
 
     res.json({
       authenticated: true,
-      emailVerified: true,
-      customer: {
-        uid: verified.uid,
-        email: customerEmail,
-        displayName: verified.displayName,
-        emailVerified: true,
-        authProvider: verified.authProvider,
-      },
+      emailVerified: customer.emailVerified,
+      customer: toPublicCustomerAccount(customer),
       purchases,
       unlockedGames: Array.from(unlockedGamesMap.values()),
     });
   });
 
-  app.get('/api/library/download/:gameId', async (req, res) => {
+  app.get('/api/library/download/:gameId', requireCustomerAuth, (req, res) => {
+    const sess = (req as CustomerAuthedRequest).customerSession!;
+    const customer = sess.customer;
     const store = loadStore();
     const game = store.games.find((g) => g.id === req.params.gameId);
     if (!game) {
@@ -1507,54 +2397,26 @@ async function startServer() {
       return;
     }
 
-    const token = extractBearerToken(req);
-    const verified = await verifyFirebaseIdToken(token);
-    if (!verified) {
-      res.status(401).json({
-        entitled: false,
-        code: 'CUSTOMER_AUTH_REQUIRED',
-        downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
-        testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
-        downloadFormatLabel: game.downloadFormatLabel || '',
-        storageProviderLabel:
-          game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
-        message:
-          'Customer sign-in is required. Sign in with the verified email you used during Payhip checkout to unlock this download.',
-      });
-      return;
-    }
-
-    if (!verified.emailVerified || !verified.email) {
-      res.status(403).json({
-        entitled: false,
-        code: 'EMAIL_VERIFICATION_REQUIRED',
-        downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
-        testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
-        downloadFormatLabel: game.downloadFormatLabel || '',
-        storageProviderLabel:
-          game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
-        message:
-          'Email verification is required before downloads can be unlocked. Open the verification email sent to your inbox, then refresh your status.',
-      });
-      return;
-    }
-
-    const customerEmail = verified.email.toLowerCase();
-    if (!hasVerifiedPurchaseForGame(store, customerEmail, game)) {
+    const customerEmail = customer.email.toLowerCase();
+    if (!hasVerifiedPurchaseForCustomer(store, customer, game)) {
       const matchingOtherStatus = store.purchases.find(
         (p) =>
           p.customerEmail.trim().toLowerCase() === customerEmail &&
           doesPurchaseMatchGame(p, game),
       );
-      let denialMessage = `No verified Payhip purchase of "${game.title}" was found for ${customerEmail}.`;
+      let denialMessage = `No verified Payhip purchase of "${game.title}" is unlocked for ${customerEmail}.`;
+      let code = 'ENTITLEMENT_VERIFICATION_REQUIRED';
       if (matchingOtherStatus?.status === 'refunded') {
         denialMessage = `The Payhip order for "${game.title}" under ${customerEmail} was refunded, so download access has been revoked.`;
       } else if (matchingOtherStatus?.status === 'pending_verification') {
         denialMessage = `Your purchase record for "${game.title}" (${customerEmail}) is currently pending verification.`;
+      } else if (matchingOtherStatus?.status === 'verified') {
+        code = 'RECEIPT_CLAIM_REQUIRED';
+        denialMessage = `A verified Payhip purchase exists for ${customerEmail}, but to protect against account impersonation you must verify your Payhip Transaction ID (in Customer Account) or wait for Owner Studio approval before downloading "${game.title}".`;
       }
       res.status(403).json({
         entitled: false,
-        code: 'ENTITLEMENT_VERIFICATION_REQUIRED',
+        code,
         downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
         testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
         downloadFormatLabel: game.downloadFormatLabel || '',
@@ -1572,23 +2434,24 @@ async function startServer() {
         packageMissing: true,
         code: 'PACKAGE_NOT_ATTACHED',
         message:
-          'Your purchase is verified, but the studio has not attached a downloadable package file in owner-managed storage for this release yet.',
+          'Your purchase is verified, but the studio has not attached a downloadable package file in storage for this release yet.',
       });
       return;
     }
 
-    const downloadToken = createAuthorizedDownloadToken(game.id, customerEmail);
+    const downloadToken = createAuthorizedDownloadToken(game.id, customer.uid, customerEmail);
     res.json({
       entitled: true,
       downloadUrl: `/api/downloads/authorized/${downloadToken}`,
       packageName: game.downloadPackageName || `${game.slug}.zip`,
       storageProviderLabel:
-        game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+        game.storageProviderLabel ||
+        (target.mode === 'gcs' ? 'Google Cloud Storage' : process.env.OWNER_STORAGE_PROVIDER?.trim() || ''),
     });
   });
 
-  // Short-lived authorized download delivery endpoint (Attachment download or signed external storage redirect — NEVER serves inline HTML)
-  app.get('/api/downloads/authorized/:token', (req, res) => {
+  // Short-lived authorized download delivery endpoint (GCS signed URL/stream, signed external HTTPS, or local attachment)
+  app.get('/api/downloads/authorized/:token', async (req, res) => {
     const verification = verifyAuthorizedDownloadToken(req.params.token);
     if (!verification.valid) {
       res.status(403).json({
@@ -1610,7 +2473,10 @@ async function startServer() {
       });
       return;
     }
-    if (!hasVerifiedPurchaseForGame(store, verification.customerEmail, game)) {
+    const customer = store.customers.find(
+      (c) => c.uid === verification.customerUid && c.email === verification.customerEmail,
+    );
+    if (!customer || !hasVerifiedPurchaseForCustomer(store, customer, game)) {
       res.status(403).json({
         error: 'Verified non-refunded Payhip purchase is required for download.',
         code: 'PURCHASE_NOT_VERIFIED',
@@ -1619,8 +2485,43 @@ async function startServer() {
     }
 
     const target = resolveExternalStorageDownloadTarget(game);
+    const downloadName = path.basename(game.downloadPackageName || `${game.slug}.zip`);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (target.mode === 'gcs' && target.objectKey) {
+      const gcsDelivery = await getGcsDownloadDelivery({
+        objectKey: target.objectKey,
+        downloadName,
+      });
+      if (gcsDelivery.mode === 'signed_url') {
+        recordServerAnalyticsEvent(req, {
+          type: 'download_authorized',
+          gameId: game.id,
+          gameTitle: game.title,
+        });
+        res.redirect(302, gcsDelivery.url);
+        return;
+      }
+      if (gcsDelivery.mode === 'stream') {
+        recordServerAnalyticsEvent(req, {
+          type: 'download_authorized',
+          gameId: game.id,
+          gameTitle: game.title,
+        });
+        res.setHeader('Content-Type', gcsDelivery.contentType || 'application/zip');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${downloadName.replace(/["\r\n]/g, '_')}"`,
+        );
+        if (gcsDelivery.sizeBytes) {
+          res.setHeader('Content-Length', String(gcsDelivery.sizeBytes));
+        }
+        gcsDelivery.stream.pipe(res);
+        return;
+      }
+      // Fall through to local_upload if present during staged rollout
+    }
 
     if (target.mode === 'external' && target.targetUrl) {
       recordServerAnalyticsEvent(req, {
@@ -1643,8 +2544,14 @@ async function startServer() {
       return;
     }
 
-    if (target.mode === 'local_upload' && target.targetUrl) {
-      const filename = path.basename(target.targetUrl);
+    const fallbackLocalUrl =
+      target.mode === 'local_upload' && target.targetUrl
+        ? target.targetUrl
+        : game.downloadPackageUrl?.startsWith('/uploads/')
+          ? game.downloadPackageUrl
+          : '';
+    if (fallbackLocalUrl) {
+      const filename = path.basename(fallbackLocalUrl);
       const resolved = path.resolve(UPLOADS_DIR, filename);
       if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
         recordServerAnalyticsEvent(req, {
@@ -1652,14 +2559,13 @@ async function startServer() {
           gameId: game.id,
           gameTitle: game.title,
         });
-        const downloadName = path.basename(game.downloadPackageName || `${game.slug}.zip`);
         res.download(resolved, downloadName);
         return;
       }
     }
 
     res.status(404).json({
-      error: 'No downloadable package configured in owner-managed storage for this release.',
+      error: 'No downloadable package configured in storage for this release.',
     });
   });
 
@@ -2310,9 +3216,18 @@ async function startServer() {
     saveStore(store);
     clearAuthFailures(req);
 
+    const session = createStudioSession(store.studioSessionVersion, rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      OWNER_COOKIE_NAME,
+      session.token,
+      rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS,
+    );
+
     res.status(201).json({
       setupComplete: true,
-      ...createStudioSession(store.studioSessionVersion, rememberMe),
+      ...session,
     });
   });
 
@@ -2348,7 +3263,15 @@ async function startServer() {
         return;
       }
       clearAuthFailures(req);
-      res.json(createStudioSession(store.studioSessionVersion, rememberMe));
+      const session = createStudioSession(store.studioSessionVersion, rememberMe);
+      setSessionCookie(
+        req,
+        res,
+        OWNER_COOKIE_NAME,
+        session.token,
+        rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS,
+      );
+      res.json(session);
       return;
     }
 
@@ -2370,174 +3293,22 @@ async function startServer() {
     }
 
     clearAuthFailures(req);
-    res.json(createStudioSession(store.studioSessionVersion, rememberMe));
-  });
-
-  // Google Sign-In for Owner Studio:
-  // Cryptographically verifies Google/Firebase ID token server-side using public x509 certs.
-  // Never trusts client-supplied email alone.
-  app.post('/api/studio/google-login', async (req, res) => {
-    if (isAuthRateLimited(req)) {
-      res.status(429).json({
-        error: 'Too many failed sign-in attempts. Wait 15 minutes and try again.',
-      });
-      return;
-    }
-
-    const idToken =
-      typeof req.body?.idToken === 'string'
-        ? req.body.idToken.trim()
-        : extractBearerToken(req);
-    const rememberMe = req.body?.rememberMe !== false;
-
-    if (!idToken) {
-      res.status(400).json({
-        error: 'Google ID token is required.',
-        code: 'ID_TOKEN_REQUIRED',
-      });
-      return;
-    }
-
-    const verified = await verifyFirebaseIdToken(idToken);
-    if (!verified || !verified.email) {
-      recordAuthFailure(req);
-      res.status(401).json({
-        error: 'Unable to cryptographically verify Google sign-in. Please try again.',
-        code: 'GOOGLE_TOKEN_INVALID',
-      });
-      return;
-    }
-
-    if (!verified.emailVerified) {
-      res.status(403).json({
-        error: 'Your Google account email must be verified.',
-        code: 'EMAIL_NOT_VERIFIED',
-      });
-      return;
-    }
-
-    const store = loadStore();
-    const authorized = isAuthorizedOwnerEmail(verified.email, store);
-
-    if (!authorized) {
-      recordAuthFailure(req);
-      res.status(403).json({
-        error: `Google account (${verified.email}) is not authorized for Owner Studio administration.`,
-        code: 'OWNER_ACCESS_DENIED',
-        email: verified.email,
-        displayName: verified.displayName,
-        isOwner: false,
-        role: 'customer',
-        message:
-          'This Google account is signed in as a Customer. To access Owner Studio, sign in with an authorized owner Google account.',
-      });
-      return;
-    }
-
-    clearAuthFailures(req);
     const session = createStudioSession(store.studioSessionVersion, rememberMe);
-    res.json({
-      success: true,
-      role: 'owner',
-      isOwner: true,
-      email: verified.email,
-      displayName: verified.displayName,
-      ...session,
-    });
-  });
-
-  // Unified Google Authentication Endpoint for both Owners and Customers:
-  // Returns isOwner: true + studioSession if authorized owner;
-  // returns isOwner: false + role: 'customer' if verified customer.
-  app.post('/api/auth/google-authenticate', async (req, res) => {
-    const idToken =
-      typeof req.body?.idToken === 'string'
-        ? req.body.idToken.trim()
-        : extractBearerToken(req);
-    const rememberMe = req.body?.rememberMe !== false;
-
-    if (!idToken) {
-      res.status(400).json({
-        error: 'Google ID token is required.',
-        code: 'ID_TOKEN_REQUIRED',
-      });
-      return;
-    }
-
-    const verified = await verifyFirebaseIdToken(idToken);
-    if (!verified || !verified.email) {
-      res.status(401).json({
-        error: 'Unable to cryptographically verify Google sign-in. Please try again.',
-        code: 'GOOGLE_TOKEN_INVALID',
-      });
-      return;
-    }
-
-    const store = loadStore();
-    const authorized = isAuthorizedOwnerEmail(verified.email, store);
-
-    if (authorized && verified.emailVerified) {
-      clearAuthFailures(req);
-      const session = createStudioSession(store.studioSessionVersion, rememberMe);
-      res.json({
-        authenticated: true,
-        role: 'owner',
-        isOwner: true,
-        email: verified.email,
-        displayName: verified.displayName,
-        session,
-      });
-    } else {
-      res.json({
-        authenticated: true,
-        role: 'customer',
-        isOwner: false,
-        email: verified.email,
-        displayName: verified.displayName,
-        message: 'Signed in successfully with Google as Customer.',
-      });
-    }
-  });
-
-  // Authorized Owner Google Emails Management (Protected by requireStudioAuth)
-  app.get('/api/studio/authorized-emails', requireStudioAuth, (_req, res) => {
-    const store = loadStore();
-    res.json({
-      emails: store.authorizedOwnerEmails || [...DEFAULT_OWNER_EMAILS],
-    });
-  });
-
-  app.post('/api/studio/authorized-emails', requireStudioAuth, (req, res) => {
-    const emailsRaw = req.body?.emails;
-    if (!Array.isArray(emailsRaw)) {
-      res.status(400).json({error: 'Array of email strings is required.'});
-      return;
-    }
-    const store = loadStore();
-    const normalized = Array.from(
-      new Set(
-        emailsRaw
-          .filter((e): e is string => typeof e === 'string')
-          .map((e) => e.trim().toLowerCase())
-          .filter((e) => e.includes('@') && e.length <= 128),
-      ),
+    setSessionCookie(
+      req,
+      res,
+      OWNER_COOKIE_NAME,
+      session.token,
+      rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS,
     );
-    if (normalized.length === 0) {
-      res.status(400).json({error: 'At least one valid owner email is required.'});
-      return;
-    }
-    store.authorizedOwnerEmails = normalized;
-    saveStore(store);
-    res.json({
-      success: true,
-      emails: store.authorizedOwnerEmails,
-    });
+    res.json(session);
   });
 
   app.get('/api/studio/session', requireStudioAuth, (req, res) => {
     const sess = (req as StudioAuthedRequest).studioSession!;
     res.json({
       authenticated: true,
+      role: 'owner_studio',
       expiresAt: sess.expiresAt,
       idleExpiresAt: sess.idleExpiresAt,
       idleTimeoutMs: sess.idleTimeoutMs,
@@ -2546,10 +3317,36 @@ async function startServer() {
   });
 
   app.post('/api/studio/logout', (req, res) => {
-    const authHeader = req.headers.authorization;
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const {token, fromCookie} = extractOwnerAuthToken(req);
+    if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
     revokeStudioToken(token);
+    clearSessionCookie(req, res, OWNER_COOKIE_NAME);
     res.json({loggedOut: true});
+  });
+
+  app.post('/api/studio/revoke-all', requireStudioAuth, (req, res) => {
+    const sess = (req as StudioAuthedRequest).studioSession!;
+    const keepCurrent = Boolean(req.body?.keepCurrentSession);
+    const store = loadStore();
+    store.studioSessionVersion += 1;
+    activeStudioSessions.clear();
+    saveStore(store);
+
+    if (keepCurrent) {
+      const nextSession = createStudioSession(store.studioSessionVersion, sess.rememberMe);
+      setSessionCookie(
+        req,
+        res,
+        OWNER_COOKIE_NAME,
+        nextSession.token,
+        sess.rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS,
+      );
+      res.json({revokedAll: true, ...nextSession});
+      return;
+    }
+
+    clearSessionCookie(req, res, OWNER_COOKIE_NAME);
+    res.json({revokedAll: true, loggedOut: true});
   });
 
   // Owner Password Recovery (Verified out-of-band via server secrets STUDIO_OWNER_EMAIL + STUDIO_RECOVERY_SECRET)
@@ -2653,37 +3450,27 @@ async function startServer() {
     saveStore(store);
 
     const sess = (req as StudioAuthedRequest).studioSession;
-    const nextSession = createStudioSession(store.studioSessionVersion, sess?.rememberMe ?? true);
+    const rememberMe = sess?.rememberMe ?? true;
+    const nextSession = createStudioSession(store.studioSessionVersion, rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      OWNER_COOKIE_NAME,
+      nextSession.token,
+      rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS,
+    );
     res.json({
       changed: true,
       ...nextSession,
     });
   });
 
-  // WebAuthn / Face ID / Touch ID Passkey Challenge, Enrollment & Cryptographic Verification (Never stores biometrics)
-  function getExpectedOrigin(req: Request): string {
-    const envOrigin = process.env.STUDIO_ORIGIN?.trim();
-    if (envOrigin) return envOrigin.replace(/\/+$/, '');
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-    if (reqOrigin) return reqOrigin.replace(/\/+$/, '');
-    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || req.hostname;
-    return `${proto}://${host}`;
-  }
-
-  function getExpectedRpId(req: Request): string {
-    const envRp = process.env.STUDIO_RP_ID?.trim();
-    if (envRp) return envRp;
-    const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
-    const hostNoPort = hostHeader.split(':')[0]?.trim();
-    return hostNoPort || req.hostname;
-  }
-
+  // Owner WebAuthn / Face ID / Touch ID Passkey Challenge, Enrollment & Cryptographic Verification
   app.post('/api/studio/webauthn/challenge', (req, res) => {
     const mode = req.body?.mode === 'register' ? 'register' : 'authenticate';
     if (mode === 'register') {
-      const authHeader = req.headers.authorization;
-      const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      const {token, fromCookie} = extractOwnerAuthToken(req);
+      if (!assertSameOriginIfCookieAuth(req, res, fromCookie)) return;
       if (!verifyAndTouchStudioToken(token).valid) {
         res.status(401).json({error: 'Sign in to Owner Studio before registering a device passkey.'});
         return;
@@ -2695,6 +3482,7 @@ async function startServer() {
     const expectedOrigin = getExpectedOrigin(req);
     pendingChallenges.set(challengeId, {
       challenge,
+      scope: 'owner',
       mode,
       rpId,
       expectedOrigin,
@@ -2728,7 +3516,7 @@ async function startServer() {
       : [];
 
     const entry = pendingChallenges.get(challengeId);
-    if (!entry || entry.mode !== 'register' || entry.expiresAt < Date.now()) {
+    if (!entry || entry.scope !== 'owner' || entry.mode !== 'register' || entry.expiresAt < Date.now()) {
       res.status(400).json({error: 'Passkey registration challenge expired or invalid.'});
       return;
     }
@@ -2741,51 +3529,41 @@ async function startServer() {
       return;
     }
 
-    try {
-      const clientData = JSON.parse(
-        Buffer.from(clientDataJSONB64, 'base64url').toString('utf8'),
-      ) as {type?: string; challenge?: string; origin?: string};
-      if (
-        clientData.type !== 'webauthn.create' ||
-        clientData.challenge !== entry.challenge ||
-        clientData.origin?.replace(/\/+$/, '') !== entry.expectedOrigin
-      ) {
-        res.status(400).json({error: 'Passkey registration clientData validation failed.'});
-        return;
-      }
-
-      const spkiBuf = Buffer.from(publicKeySpkiB64, 'base64url');
-      const keyObj = crypto.createPublicKey({key: spkiBuf, format: 'der', type: 'spki'});
-      const publicKeyPem = keyObj.export({format: 'pem', type: 'spki'}).toString();
-
-      const store = loadStore();
-      const existingIdx = store.passkeys.findIndex((p) => p.credentialId === credentialId);
-      const record: StoredPasskeyMeta = {
-        credentialId,
-        label: label || 'Owner Device Passkey',
-        publicKeyPem,
-        signCount: 0,
-        createdAt: new Date().toISOString(),
-        transports,
-      };
-      if (existingIdx >= 0) {
-        store.passkeys[existingIdx] = record;
-      } else {
-        store.passkeys.push(record);
-      }
-      saveStore(store);
-
-      res.status(201).json({
-        passkeys: store.passkeys.map(({credentialId: cid, label: lbl, createdAt, transports: tr}) => ({
-          credentialId: cid,
-          label: lbl,
-          createdAt,
-          transports: tr,
-        })),
-      });
-    } catch {
-      res.status(400).json({error: 'Invalid WebAuthn passkey public key or registration payload.'});
+    const regCheck = verifyWebAuthnRegistrationPayload({
+      challengeEntry: entry,
+      clientDataJSONB64,
+      publicKeySpkiB64,
+    });
+    if (!regCheck.ok) {
+      res.status(400).json({error: regCheck.error});
+      return;
     }
+
+    const store = loadStore();
+    const existingIdx = store.passkeys.findIndex((p) => p.credentialId === credentialId);
+    const record: StoredPasskeyMeta = {
+      credentialId,
+      label: label || 'Owner Device Passkey',
+      publicKeyPem: regCheck.publicKeyPem,
+      signCount: 0,
+      createdAt: new Date().toISOString(),
+      transports,
+    };
+    if (existingIdx >= 0) {
+      store.passkeys[existingIdx] = record;
+    } else {
+      store.passkeys.push(record);
+    }
+    saveStore(store);
+
+    res.status(201).json({
+      passkeys: store.passkeys.map(({credentialId: cid, label: lbl, createdAt, transports: tr}) => ({
+        credentialId: cid,
+        label: lbl,
+        createdAt,
+        transports: tr,
+      })),
+    });
   });
 
   app.delete('/api/studio/webauthn/:credentialId', requireStudioAuth, (req, res) => {
@@ -2817,9 +3595,15 @@ async function startServer() {
       typeof req.body?.authenticatorData === 'string' ? req.body.authenticatorData : '';
     const signatureB64 =
       typeof req.body?.signature === 'string' ? req.body.signature : '';
+    const rememberMe = req.body?.rememberMe !== false;
 
     const entry = pendingChallenges.get(challengeId);
-    if (!entry || entry.mode !== 'authenticate' || entry.expiresAt < Date.now()) {
+    if (
+      !entry ||
+      entry.scope !== 'owner' ||
+      entry.mode !== 'authenticate' ||
+      entry.expiresAt < Date.now()
+    ) {
       res.status(400).json({error: 'Passkey sign-in challenge expired. Try again.'});
       return;
     }
@@ -2838,84 +3622,34 @@ async function startServer() {
       return;
     }
     const storedPasskey = store.passkeys[passkeyIdx];
-    if (!storedPasskey.publicKeyPem) {
-      res.status(400).json({
-        error: 'This passkey was registered without a public key. Sign in with password and re-register your passkey.',
-      });
+    const assertion = verifyWebAuthnAssertionPayload({
+      challengeEntry: entry,
+      storedPasskey,
+      clientDataJSONB64,
+      authenticatorDataB64,
+      signatureB64,
+    });
+    if (!assertion.ok) {
+      recordAuthFailure(req);
+      res.status(assertion.status).json({error: assertion.error});
       return;
     }
 
-    try {
-      const clientDataBuf = Buffer.from(clientDataJSONB64, 'base64url');
-      const clientData = JSON.parse(clientDataBuf.toString('utf8')) as {
-        type?: string;
-        challenge?: string;
-        origin?: string;
-      };
-      if (
-        clientData.type !== 'webauthn.get' ||
-        clientData.challenge !== entry.challenge ||
-        clientData.origin?.replace(/\/+$/, '') !== entry.expectedOrigin
-      ) {
-        recordAuthFailure(req);
-        res.status(401).json({error: 'Passkey origin or challenge verification failed.'});
-        return;
-      }
-
-      const authDataBuf = Buffer.from(authenticatorDataB64, 'base64url');
-      if (authDataBuf.length < 37) {
-        recordAuthFailure(req);
-        res.status(401).json({error: 'Invalid authenticator data length.'});
-        return;
-      }
-
-      const rpIdHash = authDataBuf.subarray(0, 32);
-      const expectedRpIdHash = crypto.createHash('sha256').update(entry.rpId).digest();
-      if (!crypto.timingSafeEqual(rpIdHash, expectedRpIdHash)) {
-        recordAuthFailure(req);
-        res.status(401).json({error: 'Passkey RP ID verification failed.'});
-        return;
-      }
-
-      const flags = authDataBuf[32];
-      const userPresent = (flags & 0x01) !== 0;
-      const userVerified = (flags & 0x04) !== 0;
-      if (!userPresent || !userVerified) {
-        recordAuthFailure(req);
-        res.status(401).json({error: 'Device biometric / user verification check was not satisfied.'});
-        return;
-      }
-
-      const signCount = authDataBuf.readUInt32BE(33);
-      const prevCount = storedPasskey.signCount ?? 0;
-      if (prevCount > 0 && signCount > 0 && signCount <= prevCount) {
-        recordAuthFailure(req);
-        res.status(401).json({error: 'Passkey counter validation failed.'});
-        return;
-      }
-
-      const clientDataHash = crypto.createHash('sha256').update(clientDataBuf).digest();
-      const signedData = Buffer.concat([authDataBuf, clientDataHash]);
-      const signatureBuf = Buffer.from(signatureB64, 'base64url');
-      const verified = crypto.verify('sha256', signedData, storedPasskey.publicKeyPem, signatureBuf);
-
-      if (!verified) {
-        recordAuthFailure(req);
-        res.status(401).json({error: 'Passkey cryptographic signature verification failed.'});
-        return;
-      }
-
-      clearAuthFailures(req);
-      if (signCount > prevCount) {
-        store.passkeys[passkeyIdx] = {...storedPasskey, signCount};
-        saveStore(store);
-      }
-
-      res.json(createStudioSession(store.studioSessionVersion));
-    } catch {
-      recordAuthFailure(req);
-      res.status(401).json({error: 'Passkey assertion verification failed.'});
+    clearAuthFailures(req);
+    if (assertion.signCount > (storedPasskey.signCount ?? 0)) {
+      store.passkeys[passkeyIdx] = {...storedPasskey, signCount: assertion.signCount};
+      saveStore(store);
     }
+
+    const session = createStudioSession(store.studioSessionVersion, rememberMe);
+    setSessionCookie(
+      req,
+      res,
+      OWNER_COOKIE_NAME,
+      session.token,
+      rememberMe ? STUDIO_SESSION_REMEMBERED_TTL_MS : STUDIO_SESSION_ABSOLUTE_TTL_MS,
+    );
+    res.json(session);
   });
 
   // Protected Owner Studio API Routes (never expose publicKeyPem to client)
@@ -3343,7 +4077,106 @@ async function startServer() {
     });
   });
 
-  app.post('/api/studio/upload', requireStudioAuth, (req, res) => {
+  // Owner Studio Customer Management & Durable Storage / Backup Routes (strictly requireStudioAuth)
+  app.get('/api/studio/customers', requireStudioAuth, (_req, res) => {
+    const store = loadStore();
+    res.json({
+      customers: store.customers.map(toPublicCustomerAccount),
+      totalCount: store.customers.length,
+    });
+  });
+
+  app.patch('/api/studio/customers/:uid', requireStudioAuth, (req, res) => {
+    const store = loadStore();
+    const idx = store.customers.findIndex((c) => c.uid === req.params.uid);
+    if (idx === -1) {
+      res.status(404).json({error: 'Customer account not found.'});
+      return;
+    }
+    const existing = store.customers[idx];
+    const nextEmailVerified =
+      typeof req.body?.emailVerified === 'boolean'
+        ? req.body.emailVerified
+        : existing.emailVerified;
+    const revokeSessions = Boolean(req.body?.revokeSessions);
+
+    store.customers[idx] = {
+      ...existing,
+      emailVerified: nextEmailVerified,
+      sessionVersion: revokeSessions ? existing.sessionVersion + 1 : existing.sessionVersion,
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore(store);
+    res.json({customer: toPublicCustomerAccount(store.customers[idx])});
+  });
+
+  app.get('/api/studio/storage/status', requireStudioAuth, async (_req, res) => {
+    const status = await getDurableStorageStatus({
+      dataDir: DATA_DIR,
+      storeFile: STORE_FILE,
+      uploadsDir: UPLOADS_DIR,
+      firebaseConfig: FIREBASE_PROJECT,
+    });
+    res.json(status);
+  });
+
+  app.post('/api/studio/storage/migrate', requireStudioAuth, async (req, res) => {
+    const dryRun = req.body?.dryRun !== false;
+    const store = loadStore();
+    const result = await migrateLocalDataToDurableStorage({
+      dryRun,
+      dataDir: DATA_DIR,
+      storeFile: STORE_FILE,
+      uploadsDir: UPLOADS_DIR,
+      firebaseConfig: FIREBASE_PROJECT,
+      mirror: {
+        games: store.games,
+        purchases: store.purchases,
+        customers: store.customers.map(toPublicCustomerAccount),
+        analyticsSummary: buildLiveAnalyticsSummary(store),
+        studioSessionVersion: store.studioSessionVersion,
+      },
+    });
+
+    if (!dryRun && result.ok && result.gameUpdates.length > 0) {
+      for (const upd of result.gameUpdates) {
+        const gIdx = store.games.findIndex((g) => g.id === upd.gameId);
+        if (gIdx >= 0) {
+          store.games[gIdx] = {
+            ...store.games[gIdx],
+            gcsObjectKey: upd.gcsObjectKey,
+            packageSha256: upd.packageSha256,
+            storageProviderLabel: `Google Cloud Storage (${getGcsConfig().bucketName})`,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+      saveStore(store);
+    }
+
+    if (!dryRun && !result.ok) {
+      res.status(409).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/studio/storage/backup', requireStudioAuth, async (_req, res) => {
+    const store = loadStore();
+    const backup = await exportIndependentBackup({
+      firebaseConfig: FIREBASE_PROJECT,
+      storeSnapshot: {
+        games: store.games,
+        purchases: store.purchases,
+        customers: store.customers.map(toPublicCustomerAccount),
+        analytics: buildLiveAnalyticsSummary(store),
+        webhookTestStatus: store.webhookTestStatus,
+      },
+    });
+    res.json(backup);
+  });
+
+  app.post('/api/studio/upload', requireStudioAuth, async (req, res) => {
     const filenameRaw = typeof req.body?.filename === 'string' ? req.body.filename : '';
     const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
     const ext = path.extname(filenameRaw).toLowerCase();
@@ -3368,20 +4201,51 @@ async function startServer() {
       return;
     }
     fs.writeFileSync(target, buffer);
+
+    const sha256 = computeSha256Hex(buffer);
+    const gcsCfg = getGcsConfig();
+    let gcsObjectKey = '';
+    if (gcsCfg.configured) {
+      const folder = ext === '.zip' ? 'releases' : 'media';
+      const candidateKey = normalizeGcsKey(gcsCfg.prefix, folder, safeName);
+      const contentType =
+        ext === '.zip'
+          ? 'application/zip'
+          : ext === '.png'
+            ? 'image/png'
+            : ext === '.webp'
+              ? 'image/webp'
+              : ext === '.mp4'
+                ? 'video/mp4'
+                : ext === '.webm'
+                  ? 'video/webm'
+                  : 'image/jpeg';
+      const gcsRes = await uploadObjectToGcs({
+        objectKey: candidateKey,
+        buffer,
+        contentType,
+      });
+      if (gcsRes.uploaded) {
+        gcsObjectKey = gcsRes.objectKey;
+      }
+    }
+
     res.status(201).json({
       url: `/uploads/${safeName}`,
       originalName: path.basename(filenameRaw),
       sizeBytes: buffer.length,
+      sha256,
+      gcsObjectKey: gcsObjectKey || undefined,
     });
   });
 
   // Strict Download-Only PWA ZIP Packaging: inspects manifest & entry HTML metadata in memory,
-  // stores the downloadable .zip archive (or attaches to external storage metadata), and NEVER hosts/serves playable HTML.
+  // stores the downloadable .zip archive privately (GCS when configured + local .data/uploads/ fallback), and NEVER hosts/serves playable HTML.
   app.post(
     '/api/studio/pwa-zip',
     requireStudioAuth,
     express.raw({type: '*/*', limit: '50mb'}),
-    (req, res) => {
+    async (req, res) => {
       const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (buffer.length < 22 || buffer.length > 50 * 1024 * 1024) {
         res.status(400).json({error: 'PWA ZIP file must be between 22 bytes and 50 MB.'});
@@ -3482,11 +4346,24 @@ async function startServer() {
       const entryFile = htmlCandidates[0] || '';
 
       ensureStorageDirs();
-      // Save ZIP archive in protected .data/uploads/ ONLY for authorized attachment delivery if owner hasn't mirrored to external storage yet
       const zipFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`;
       const zipDest = path.resolve(UPLOADS_DIR, zipFileName);
       fs.writeFileSync(zipDest, buffer);
       const zipUrl = `/uploads/${zipFileName}`;
+      const packageSha256 = computeSha256Hex(buffer);
+
+      const gcsCfg = getGcsConfig();
+      let gcsObjectKey = '';
+      if (gcsCfg.configured) {
+        const gcsRes = await uploadObjectToGcs({
+          objectKey: normalizeGcsKey(gcsCfg.prefix, 'releases', zipFileName),
+          buffer,
+          contentType: 'application/zip',
+        });
+        if (gcsRes.uploaded) {
+          gcsObjectKey = gcsRes.objectKey;
+        }
+      }
 
       const store = loadStore();
       const existingIdx = requestedGameId
@@ -3532,6 +4409,11 @@ async function startServer() {
           externalStoragePath: requestedExternalPath || existing.externalStoragePath || '',
           downloadPackageUrl: zipUrl,
           downloadPackageName: rawFilename,
+          gcsObjectKey: gcsObjectKey || existing.gcsObjectKey || '',
+          packageSha256,
+          storageProviderLabel: gcsObjectKey
+            ? `Google Cloud Storage (${gcsCfg.bucketName})`
+            : existing.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || 'Ephemeral Local (.data/uploads)',
           downloadPlatforms: Array.isArray(existing.downloadPlatforms) ? existing.downloadPlatforms : [],
           testedInstallPlatforms: sanitizeTestedInstallPlatforms(existing.testedInstallPlatforms),
           downloadFormatLabel: existing.downloadFormatLabel || 'PWA / Standalone ZIP (.zip)',
@@ -3566,11 +4448,14 @@ async function startServer() {
           payhipProductId: '',
           payhipCheckoutUrl: '',
           externalStoragePath: requestedExternalPath,
-          storageProviderLabel: process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+          storageProviderLabel: gcsObjectKey
+            ? `Google Cloud Storage (${gcsCfg.bucketName})`
+            : process.env.OWNER_STORAGE_PROVIDER?.trim() || 'Ephemeral Local (.data/uploads)',
           downloadPackageUrl: zipUrl,
           downloadPackageName: rawFilename,
+          gcsObjectKey: gcsObjectKey || '',
+          packageSha256,
           downloadPlatforms: [],
-          // Never mark platforms tested automatically — owner must verify each device and check them explicitly
           testedInstallPlatforms: [],
           downloadFormatLabel: 'PWA / Standalone ZIP (.zip)',
           hasPayhipConfig: false,
@@ -3587,6 +4472,8 @@ async function startServer() {
         pwaBundle: bundleInfo,
         zipUrl,
         zipName: rawFilename,
+        packageSha256,
+        gcsObjectKey: gcsObjectKey || undefined,
       });
     },
   );

@@ -89,6 +89,8 @@
         "hasDownloadPackage": { "type": "boolean" },
         "externalStoragePath": { "type": "string", "maxLength": 1024 },
         "downloadPackageUrl": { "type": "string", "maxLength": 1024 },
+        "gcsObjectKey": { "type": "string", "maxLength": 1024 },
+        "packageSha256": { "type": "string", "maxLength": 128 },
         "downloadPackageName": { "type": "string", "maxLength": 256 },
         "downloadPlatforms": { "type": "array" },
         "testedInstallPlatforms": { "type": "array" },
@@ -122,6 +124,7 @@
         },
         "recordedAt": { "type": "string", "maxLength": 64 },
         "refundedAt": { "type": "string", "maxLength": 64 },
+        "claimedByCustomerUid": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -159,7 +162,7 @@
         "displayName": { "type": "string", "maxLength": 120 },
         "authProvider": {
           "type": "string",
-          "enum": ["password", "google.com", "firebase"]
+          "enum": ["passcode", "passkey", "password", "firebase"]
         },
         "lastSignInAt": { "type": "string", "maxLength": 64 },
         "lastDevice": { "type": "string", "maxLength": 120 },

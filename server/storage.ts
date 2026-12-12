@@ -1,0 +1,733 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {Readable} from 'node:stream';
+import {Storage} from '@google-cloud/storage';
+import {getApps, initializeApp, type App} from 'firebase-admin/app';
+import {getFirestore, type Firestore} from 'firebase-admin/firestore';
+import type {
+  DurableStorageStatus,
+  PurchaseLedgerRecord,
+  StudioGameRecord,
+} from '../shared/types.ts';
+
+export interface FirebaseConfigSummary {
+  projectId: string;
+  firestoreDatabaseId: string;
+}
+
+export interface DurableCustomerSummary {
+  uid: string;
+  email: string;
+  displayName: string;
+  emailVerified: boolean;
+  authProvider: string;
+  passkeyCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+  lastSignInAt?: string;
+  lastDevice?: string;
+}
+
+export interface StoreMirrorPayload {
+  games: StudioGameRecord[];
+  purchases: PurchaseLedgerRecord[];
+  customers?: DurableCustomerSummary[];
+  analyticsSummary?: unknown;
+  studioCredentialHash?: string | null;
+  studioSessionVersion?: number;
+}
+
+let cachedAdminApp: App | null = null;
+let cachedFirestore: Firestore | null = null;
+let cachedStorage: Storage | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function formatCloudError(err: unknown): string {
+  if (!err) return 'Unknown cloud error';
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+export function getGcsConfig() {
+  const bucketName = (process.env.GCS_BUCKET_NAME || '').trim();
+  const backupBucketName = (process.env.GCS_BACKUP_BUCKET_NAME || bucketName || '').trim();
+  const rawPrefix = (process.env.GCS_PREFIX || 'adventure-forge').trim();
+  const prefix = rawPrefix.replace(/^\/+|\/+$/g, '') || 'adventure-forge';
+  return {
+    bucketName,
+    backupBucketName,
+    prefix,
+    configured: Boolean(bucketName),
+  };
+}
+
+export function getFirestoreAdmin(cfg: FirebaseConfigSummary): Firestore | null {
+  if (!cfg.projectId) return null;
+  try {
+    if (!cachedAdminApp) {
+      const existing = getApps();
+      cachedAdminApp =
+        existing.length > 0 ? existing[0] : initializeApp({projectId: cfg.projectId});
+    }
+    if (!cachedFirestore) {
+      cachedFirestore = cfg.firestoreDatabaseId
+        ? getFirestore(cachedAdminApp, cfg.firestoreDatabaseId)
+        : getFirestore(cachedAdminApp);
+    }
+    return cachedFirestore;
+  } catch {
+    return null;
+  }
+}
+
+export function getGcsClient(): Storage | null {
+  try {
+    if (!cachedStorage) {
+      cachedStorage = new Storage();
+    }
+    return cachedStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function computeSha256Hex(buffer: Buffer): string {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+export function normalizeGcsKey(prefix: string, folder: string, filename: string): string {
+  const cleanName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '-');
+  const cleanFolder = folder.replace(/^\/+|\/+$/g, '');
+  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
+  return [cleanPrefix, cleanFolder, cleanName].filter(Boolean).join('/');
+}
+
+function scanLocalUploads(uploadsDir: string): Array<{
+  filename: string;
+  fullPath: string;
+  sizeBytes: number;
+  sha256: string;
+}> {
+  if (!fs.existsSync(uploadsDir)) return [];
+  const entries = fs.readdirSync(uploadsDir, {withFileTypes: true});
+  const results: Array<{
+    filename: string;
+    fullPath: string;
+    sizeBytes: number;
+    sha256: string;
+  }> = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const fullPath = path.resolve(uploadsDir, entry.name);
+    if (!fullPath.startsWith(uploadsDir + path.sep)) continue;
+    try {
+      const buf = fs.readFileSync(fullPath);
+      results.push({
+        filename: entry.name,
+        fullPath,
+        sizeBytes: buf.length,
+        sha256: computeSha256Hex(buf),
+      });
+    } catch {
+      // Skip unreadable file without crashing
+    }
+  }
+  return results;
+}
+
+export async function getDurableStorageStatus(params: {
+  dataDir: string;
+  storeFile: string;
+  uploadsDir: string;
+  firebaseConfig: FirebaseConfigSummary;
+}): Promise<DurableStorageStatus> {
+  const {dataDir, storeFile, uploadsDir, firebaseConfig} = params;
+  const localUploads = scanLocalUploads(uploadsDir);
+  const localUploadsBytes = localUploads.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const gcs = getGcsConfig();
+
+  const runtimePlatform = process.env.K_SERVICE
+    ? `Google Cloud Run (${process.env.K_SERVICE})`
+    : 'Local / Container Filesystem (Ephemeral across redeployments)';
+
+  const firestoreConfigured = Boolean(
+    firebaseConfig.projectId && firebaseConfig.firestoreDatabaseId,
+  );
+  let firestoreAdminReachable = false;
+  let firestoreBlocker: string | null = null;
+
+  if (!firestoreConfigured) {
+    firestoreBlocker = 'firebase-applet-config.json is missing projectId or firestoreDatabaseId.';
+  } else {
+    const db = getFirestoreAdmin(firebaseConfig);
+    if (!db) {
+      firestoreBlocker = 'Unable to initialize Firebase Admin SDK.';
+    } else {
+      try {
+        await withTimeout(
+          db.collection('studio_games').limit(1).get(),
+          3500,
+          'Firestore Admin probe',
+        );
+        firestoreAdminReachable = true;
+      } catch (err) {
+        firestoreBlocker = formatCloudError(err);
+      }
+    }
+  }
+
+  let gcsReachable = false;
+  let gcsBlocker: string | null = null;
+  if (!gcs.configured) {
+    gcsBlocker =
+      'GCS_BUCKET_NAME is not configured. Private Cloud Storage bucket must be created and granted IAM access without billing surprises.';
+  } else {
+    const client = getGcsClient();
+    if (!client) {
+      gcsBlocker = 'Google Cloud Storage client could not initialize.';
+    } else {
+      try {
+        const [exists] = await withTimeout(
+          client.bucket(gcs.bucketName).exists(),
+          3500,
+          'GCS bucket probe',
+        );
+        if (exists) {
+          gcsReachable = true;
+        } else {
+          gcsBlocker = `Configured GCS bucket "${gcs.bucketName}" does not exist or is unreachable.`;
+        }
+      } catch (err) {
+        gcsBlocker = formatCloudError(err);
+      }
+    }
+  }
+
+  const durableReady = firestoreAdminReachable && gcsReachable;
+  let summaryMessage =
+    'Durable cloud storage is active: metadata in Firestore and binaries in Google Cloud Storage.';
+  if (!durableReady) {
+    summaryMessage =
+      'Local .data/ storage is ephemeral container storage and does NOT survive Cloud Run redeployments. Configure reachable Firestore Admin IAM and GCS_BUCKET_NAME before live deployment.';
+  }
+
+  return {
+    runtimePlatform,
+    ephemeralLocalPath: dataDir,
+    localStoreExists: fs.existsSync(storeFile),
+    localUploadsCount: localUploads.length,
+    localUploadsBytes,
+    firestoreConfigured,
+    firestoreProjectId: firebaseConfig.projectId,
+    firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+    firestoreAdminReachable,
+    firestoreBlocker,
+    gcsConfigured: gcs.configured,
+    gcsBucketName: gcs.bucketName,
+    gcsBackupBucketName: gcs.backupBucketName,
+    gcsReachable,
+    gcsBlocker,
+    durableReady,
+    summaryMessage,
+  };
+}
+
+export async function uploadObjectToGcs(params: {
+  objectKey: string;
+  buffer: Buffer;
+  contentType: string;
+  bucketOverride?: string;
+}): Promise<{
+  uploaded: boolean;
+  bucketName: string;
+  objectKey: string;
+  sha256: string;
+  sizeBytes: number;
+  error?: string;
+}> {
+  const gcs = getGcsConfig();
+  const targetBucket = (params.bucketOverride || gcs.bucketName).trim();
+  const sha256 = computeSha256Hex(params.buffer);
+
+  if (!targetBucket) {
+    return {
+      uploaded: false,
+      bucketName: '',
+      objectKey: params.objectKey,
+      sha256,
+      sizeBytes: params.buffer.length,
+      error: 'GCS_BUCKET_NAME is not configured.',
+    };
+  }
+
+  const client = getGcsClient();
+  if (!client) {
+    return {
+      uploaded: false,
+      bucketName: targetBucket,
+      objectKey: params.objectKey,
+      sha256,
+      sizeBytes: params.buffer.length,
+      error: 'Google Cloud Storage client unavailable.',
+    };
+  }
+
+  try {
+    const cleanKey = params.objectKey.replace(/^\/+/, '');
+    const file = client.bucket(targetBucket).file(cleanKey);
+    await withTimeout(
+      file.save(params.buffer, {
+        resumable: false,
+        validation: 'crc32c',
+        metadata: {
+          contentType: params.contentType,
+          cacheControl: 'private, no-store',
+          metadata: {
+            sha256,
+          },
+        },
+      }),
+      15000,
+      'GCS upload',
+    );
+
+    // Verify object exists and size matches before confirming durability
+    const [meta] = await withTimeout(file.getMetadata(), 5000, 'GCS verify metadata');
+    const remoteSize = Number(meta.size || 0);
+    if (remoteSize !== params.buffer.length) {
+      return {
+        uploaded: false,
+        bucketName: targetBucket,
+        objectKey: cleanKey,
+        sha256,
+        sizeBytes: params.buffer.length,
+        error: `Checksum/size verification mismatch (expected ${params.buffer.length} bytes, stored ${remoteSize}).`,
+      };
+    }
+
+    return {
+      uploaded: true,
+      bucketName: targetBucket,
+      objectKey: cleanKey,
+      sha256,
+      sizeBytes: params.buffer.length,
+    };
+  } catch (err) {
+    return {
+      uploaded: false,
+      bucketName: targetBucket,
+      objectKey: params.objectKey,
+      sha256,
+      sizeBytes: params.buffer.length,
+      error: formatCloudError(err),
+    };
+  }
+}
+
+export async function getGcsDownloadDelivery(params: {
+  objectKey: string;
+  downloadName: string;
+}): Promise<
+  | {mode: 'signed_url'; url: string}
+  | {mode: 'stream'; stream: Readable; sizeBytes?: number; contentType?: string}
+  | {mode: 'error'; error: string}
+> {
+  const gcs = getGcsConfig();
+  if (!gcs.bucketName) {
+    return {mode: 'error', error: 'GCS_BUCKET_NAME is not configured.'};
+  }
+  const client = getGcsClient();
+  if (!client) {
+    return {mode: 'error', error: 'GCS client unavailable.'};
+  }
+  const cleanKey = params.objectKey.replace(/^\/+/, '');
+  const file = client.bucket(gcs.bucketName).file(cleanKey);
+
+  try {
+    const [exists] = await withTimeout(file.exists(), 4000, 'GCS object exists');
+    if (!exists) {
+      return {mode: 'error', error: `Object "${cleanKey}" not found in GCS bucket.`};
+    }
+    const safeDispositionName = path
+      .basename(params.downloadName || 'game-package.zip')
+      .replace(/["\r\n]/g, '_');
+
+    try {
+      const [signedUrl] = await withTimeout(
+        file.getSignedUrl({
+          version: 'v4',
+          action: 'read',
+          expires: Date.now() + 120 * 1000,
+          responseDisposition: `attachment; filename="${safeDispositionName}"`,
+        }),
+        4000,
+        'GCS V4 signed URL',
+      );
+      return {mode: 'signed_url', url: signedUrl};
+    } catch {
+      // Runtime service account without iam.serviceAccounts.signBlob falls back to authenticated stream
+      const [meta] = await withTimeout(file.getMetadata(), 4000, 'GCS file metadata');
+      return {
+        mode: 'stream',
+        stream: file.createReadStream(),
+        sizeBytes: meta.size ? Number(meta.size) : undefined,
+        contentType: meta.contentType || 'application/zip',
+      };
+    }
+  } catch (err) {
+    return {mode: 'error', error: formatCloudError(err)};
+  }
+}
+
+export async function syncStoreToFirestoreAdmin(params: {
+  firebaseConfig: FirebaseConfigSummary;
+  mirror: StoreMirrorPayload;
+}): Promise<{synced: boolean; error?: string}> {
+  const db = getFirestoreAdmin(params.firebaseConfig);
+  if (!db) {
+    return {synced: false, error: 'Firestore Admin SDK not configured.'};
+  }
+  try {
+    // Non-destructive merge writes to studio_games, public_games, studio_purchases, customers, studio_internal
+    const batch = db.batch();
+    for (const game of params.mirror.games) {
+      const safeId = game.id.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+      if (!safeId) continue;
+      batch.set(db.collection('studio_games').doc(safeId), game, {merge: true});
+      if (game.status !== 'draft') {
+        const publicCopy = {
+          id: game.id,
+          slug: game.slug,
+          title: game.title,
+          tagline: game.tagline,
+          category: game.category,
+          status: game.status,
+          featured: game.featured,
+          vaultExclusive: game.vaultExclusive,
+          editorialBadge: game.editorialBadge || 'none',
+          description: game.description,
+          coverImage: game.coverImage,
+          heroImage: game.heroImage,
+          screenshots: game.screenshots,
+          trailerUrl: game.trailerUrl,
+          trailerPoster: game.trailerPoster,
+          pricePlaceholder: game.pricePlaceholder,
+          availabilityPlaceholder: game.availabilityPlaceholder,
+          versionPlaceholder: game.versionPlaceholder,
+          releasePlaceholder: game.releasePlaceholder,
+          supportedDevices: game.supportedDevices,
+          payhipCheckoutUrl: game.payhipCheckoutUrl,
+          hasPayhipConfig: game.hasPayhipConfig,
+          hasDownloadPackage: game.hasDownloadPackage,
+          downloadPackageName: game.downloadPackageName,
+          downloadPlatforms: game.downloadPlatforms || [],
+          testedInstallPlatforms: game.testedInstallPlatforms || [],
+          downloadFormatLabel: game.downloadFormatLabel || '',
+          storageProviderLabel: game.storageProviderLabel || '',
+          pwaBundle: game.pwaBundle ?? null,
+          updatedAt: game.updatedAt,
+        };
+        batch.set(db.collection('public_games').doc(safeId), publicCopy, {merge: true});
+      }
+    }
+
+    for (const purchase of params.mirror.purchases) {
+      const safeId = purchase.id.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+      if (!safeId) continue;
+      batch.set(db.collection('studio_purchases').doc(safeId), purchase, {merge: true});
+    }
+
+    if (Array.isArray(params.mirror.customers)) {
+      for (const customer of params.mirror.customers) {
+        const safeUid = customer.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+        if (!safeUid) continue;
+        batch.set(db.collection('customers').doc(safeUid), customer, {merge: true});
+      }
+    }
+
+    if (params.mirror.analyticsSummary) {
+      batch.set(
+        db.collection('analytics_snapshots').doc('live'),
+        params.mirror.analyticsSummary as Record<string, unknown>,
+        {merge: true},
+      );
+    }
+
+    batch.set(
+      db.collection('studio_internal').doc('auth_state'),
+      {
+        studioSessionVersion: params.mirror.studioSessionVersion ?? 1,
+        updatedAt: new Date().toISOString(),
+      },
+      {merge: true},
+    );
+
+    await withTimeout(batch.commit(), 8000, 'Firestore Admin batch sync');
+    return {synced: true};
+  } catch (err) {
+    return {synced: false, error: formatCloudError(err)};
+  }
+}
+
+export async function exportIndependentBackup(params: {
+  storeSnapshot: unknown;
+  firebaseConfig?: FirebaseConfigSummary;
+}): Promise<{
+  exportedAt: string;
+  sha256: string;
+  sizeBytes: number;
+  uploadedToGcs: boolean;
+  gcsUri: string | null;
+  error: string | null;
+  backupDocument: string;
+}> {
+  const exportedAt = new Date().toISOString();
+  const payloadObj = {
+    format: 'adventure-forge-independent-backup-v1',
+    exportedAt,
+    snapshot: params.storeSnapshot,
+  };
+  const serialized = JSON.stringify(payloadObj, null, 2);
+  const buffer = Buffer.from(serialized, 'utf8');
+  const sha256 = computeSha256Hex(buffer);
+
+  const gcs = getGcsConfig();
+  const backupBucket = gcs.backupBucketName || gcs.bucketName;
+  if (!backupBucket) {
+    return {
+      exportedAt,
+      sha256,
+      sizeBytes: buffer.length,
+      uploadedToGcs: false,
+      gcsUri: null,
+      error:
+        'GCS_BUCKET_NAME / GCS_BACKUP_BUCKET_NAME is not configured. Download the checksummed JSON backup directly.',
+      backupDocument: serialized,
+    };
+  }
+
+  const stamp = exportedAt.replace(/[:.]/g, '-');
+  const objectKey = normalizeGcsKey(gcs.prefix, 'backups', `store-backup-${stamp}.json`);
+  const uploadResult = await uploadObjectToGcs({
+    objectKey,
+    buffer,
+    contentType: 'application/json',
+    bucketOverride: backupBucket,
+  });
+
+  return {
+    exportedAt,
+    sha256,
+    sizeBytes: buffer.length,
+    uploadedToGcs: uploadResult.uploaded,
+    gcsUri: uploadResult.uploaded ? `gs://${uploadResult.bucketName}/${uploadResult.objectKey}` : null,
+    error: uploadResult.error || null,
+    backupDocument: serialized,
+  };
+}
+
+export async function migrateLocalDataToDurableStorage(params: {
+  dryRun: boolean;
+  dataDir: string;
+  storeFile: string;
+  uploadsDir: string;
+  firebaseConfig: FirebaseConfigSummary;
+  mirror: StoreMirrorPayload;
+}): Promise<{
+  ok: boolean;
+  dryRun: boolean;
+  status: DurableStorageStatus;
+  plannedFiles: Array<{
+    filename: string;
+    sizeBytes: number;
+    sha256: string;
+    targetGcsKey: string;
+    matchedGameId: string | null;
+  }>;
+  migratedFiles: Array<{
+    filename: string;
+    gcsObjectKey: string;
+    sha256: string;
+    sizeBytes: number;
+    verified: boolean;
+    matchedGameId: string | null;
+  }>;
+  gameUpdates: Array<{
+    gameId: string;
+    gcsObjectKey: string;
+    packageSha256: string;
+  }>;
+  firestoreSynced: boolean;
+  backupUri: string | null;
+  backupSha256: string | null;
+  blockers: string[];
+}> {
+  const status = await getDurableStorageStatus({
+    dataDir: params.dataDir,
+    storeFile: params.storeFile,
+    uploadsDir: params.uploadsDir,
+    firebaseConfig: params.firebaseConfig,
+  });
+
+  const gcs = getGcsConfig();
+  const localUploads = scanLocalUploads(params.uploadsDir);
+  const plannedFiles = localUploads.map((file) => {
+    const matchedGame = params.mirror.games.find(
+      (g) =>
+        (g.downloadPackageUrl && path.basename(g.downloadPackageUrl) === file.filename) ||
+        (g.coverImage && path.basename(g.coverImage) === file.filename) ||
+        (g.heroImage && path.basename(g.heroImage) === file.filename),
+    );
+    const isReleaseArchive = file.filename.toLowerCase().endsWith('.zip');
+    const folder = isReleaseArchive ? 'releases' : 'media';
+    const targetGcsKey = normalizeGcsKey(gcs.prefix, folder, file.filename);
+    return {
+      filename: file.filename,
+      sizeBytes: file.sizeBytes,
+      sha256: file.sha256,
+      targetGcsKey,
+      matchedGameId: matchedGame ? matchedGame.id : null,
+    };
+  });
+
+  const blockers: string[] = [];
+  if (status.firestoreBlocker) blockers.push(`Firestore: ${status.firestoreBlocker}`);
+  if (status.gcsBlocker) blockers.push(`GCS: ${status.gcsBlocker}`);
+
+  if (params.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      status,
+      plannedFiles,
+      migratedFiles: [],
+      gameUpdates: [],
+      firestoreSynced: false,
+      backupUri: null,
+      backupSha256: null,
+      blockers,
+    };
+  }
+
+  // Live migration: NEVER claim success unless destination GCS and Firestore are actually reachable and verified
+  if (!status.gcsReachable || !status.firestoreAdminReachable) {
+    return {
+      ok: false,
+      dryRun: false,
+      status,
+      plannedFiles,
+      migratedFiles: [],
+      gameUpdates: [],
+      firestoreSynced: false,
+      backupUri: null,
+      backupSha256: null,
+      blockers:
+        blockers.length > 0
+          ? blockers
+          : ['Durable storage services are not reachable from this runtime yet.'],
+    };
+  }
+
+  const migratedFiles: Array<{
+    filename: string;
+    gcsObjectKey: string;
+    sha256: string;
+    sizeBytes: number;
+    verified: boolean;
+    matchedGameId: string | null;
+  }> = [];
+  const gameUpdates: Array<{
+    gameId: string;
+    gcsObjectKey: string;
+    packageSha256: string;
+  }> = [];
+
+  for (const planned of plannedFiles) {
+    const fullPath = path.resolve(params.uploadsDir, planned.filename);
+    const buf = fs.readFileSync(fullPath);
+    const ext = path.extname(planned.filename).toLowerCase();
+    const contentType =
+      ext === '.zip'
+        ? 'application/zip'
+        : ext === '.png'
+          ? 'image/png'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.mp4'
+              ? 'video/mp4'
+              : ext === '.webm'
+                ? 'video/webm'
+                : 'image/jpeg';
+    const res = await uploadObjectToGcs({
+      objectKey: planned.targetGcsKey,
+      buffer: buf,
+      contentType,
+    });
+    if (!res.uploaded) {
+      blockers.push(`Upload failed for ${planned.filename}: ${res.error || 'Unknown error'}`);
+      continue;
+    }
+    migratedFiles.push({
+      filename: planned.filename,
+      gcsObjectKey: res.objectKey,
+      sha256: res.sha256,
+      sizeBytes: res.sizeBytes,
+      verified: true,
+      matchedGameId: planned.matchedGameId,
+    });
+    if (planned.matchedGameId && ext === '.zip') {
+      gameUpdates.push({
+        gameId: planned.matchedGameId,
+        gcsObjectKey: res.objectKey,
+        packageSha256: res.sha256,
+      });
+    }
+  }
+
+  const fsSync = await syncStoreToFirestoreAdmin({
+    firebaseConfig: params.firebaseConfig,
+    mirror: params.mirror,
+  });
+  if (!fsSync.synced && fsSync.error) {
+    blockers.push(`Firestore sync failed: ${fsSync.error}`);
+  }
+
+  const backupRes = await exportIndependentBackup({
+    storeSnapshot: params.mirror,
+    firebaseConfig: params.firebaseConfig,
+  });
+  if (!backupRes.uploadedToGcs && backupRes.error) {
+    blockers.push(`Backup upload failed: ${backupRes.error}`);
+  }
+
+  return {
+    ok: blockers.length === 0 && fsSync.synced && backupRes.uploadedToGcs,
+    dryRun: false,
+    status,
+    plannedFiles,
+    migratedFiles,
+    gameUpdates,
+    firestoreSynced: fsSync.synced,
+    backupUri: backupRes.gcsUri,
+    backupSha256: backupRes.sha256,
+    blockers,
+  };
+}

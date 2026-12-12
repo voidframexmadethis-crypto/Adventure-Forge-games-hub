@@ -1,35 +1,29 @@
 import {useState} from 'react';
 import type {FormEvent} from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Eye,
   EyeOff,
+  Fingerprint,
   KeyRound,
-  Library,
+  LifeBuoy,
   Lock,
-  ShieldAlert,
+  ShieldCheck,
   Sparkles,
-  User,
 } from 'lucide-react';
 import type {IntegrationReadiness} from '../../shared/types.ts';
 import {
-  auth,
-  formatFirebaseAuthError,
-  isOwnerEmail,
-  signInOwnerWithGoogle,
-  signOutCustomer,
-} from '../firebase.ts';
+  isWebAuthnSupported,
+  loginOwnerWithPasscode,
+  loginOwnerWithPasskey,
+  recoverOwnerPasscode,
+  setupOwnerPasscode,
+  type StudioSessionPayload,
+} from '../lib/localAuth.ts';
 
-export interface StudioSessionPayload {
-  token: string;
-  expiresAt: number;
-  idleExpiresAt: number;
-  idleTimeoutMs: number;
-  rememberMe?: boolean;
-}
+export type {StudioSessionPayload};
 
 interface OwnerLoginPageProps {
   integrations: IntegrationReadiness | null;
@@ -48,211 +42,104 @@ export function OwnerLoginPage({
   onNavigateToCustomerLibrary,
   onNavigateToAccount,
 }: OwnerLoginPageProps) {
-  const [googleBusy, setGoogleBusy] = useState(false);
-  const [googleError, setGoogleError] = useState<string | null>(null);
+  const needsInitialSetup = Boolean(
+    integrations && !integrations.studioPasswordConfigured && !integrations.studioEnvOverride,
+  );
+  const [mode, setMode] = useState<'login' | 'setup' | 'recover'>(() =>
+    needsInitialSetup ? 'setup' : 'login',
+  );
+  const [passcode, setPasscode] = useState('');
+  const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [showPasscode, setShowPasscode] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
 
-  // Customer account notice if authenticated user is not an authorized owner
-  const [customerNotice, setCustomerNotice] = useState<{
-    email: string;
-    displayName?: string;
-  } | null>(null);
-
-  // Collapsible Emergency / Secondary Passcode & Recovery drawer
-  const [showEmergency, setShowEmergency] = useState(false);
-  const [emergencyMode, setEmergencyMode] = useState<'passcode' | 'recover'>('passcode');
-  const [emergencyPassword, setEmergencyPassword] = useState('');
-  const [showEmergencyPassword, setShowEmergencyPassword] = useState(false);
-  const [emergencyBusy, setEmergencyBusy] = useState(false);
-  const [emergencyError, setEmergencyError] = useState<string | null>(null);
-
-  // Password Recovery state
-  const [ownerEmail, setOwnerEmail] = useState('');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [recoveryStatus, setRecoveryStatus] = useState<string | null>(null);
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
 
-  const activeOwnerUser =
-    auth.currentUser &&
-    auth.currentUser.emailVerified &&
-    isOwnerEmail(auth.currentUser.email)
-      ? auth.currentUser
-      : null;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [successNotice, setSuccessNotice] = useState<string | null>(null);
 
-  const verifyGoogleTokenForOwnerStudio = async (
-    idToken: string,
-    email?: string | null,
-    displayName?: string | null,
-  ) => {
-    const res = await fetch('/api/studio/google-login', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({idToken, rememberMe}),
-    });
+  const webAuthnAvailable = isWebAuthnSupported();
+  const effectiveMode = needsInitialSetup && mode === 'login' ? 'setup' : mode;
 
-    const data = (await res.json()) as Partial<StudioSessionPayload> & {
-      isOwner?: boolean;
-      role?: string;
-      email?: string;
-      error?: string;
-      message?: string;
-      code?: string;
-    };
-
-    if (res.ok && data.isOwner && data.token && typeof data.expiresAt === 'number') {
-      await onLoginSuccess({
-        token: data.token,
-        expiresAt: data.expiresAt,
-        idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
-        rememberMe: data.rememberMe ?? rememberMe,
-      });
-      return;
-    }
-
-    if (res.status === 403 && (data.code === 'OWNER_ACCESS_DENIED' || data.isOwner === false)) {
-      setCustomerNotice({
-        email: data.email || email || 'customer',
-        displayName: displayName || undefined,
-      });
-      return;
-    }
-
-    setGoogleError(data.error || 'Authentication verification failed.');
-  };
-
-  const handleContinueSignedInOwner = async () => {
-    if (!activeOwnerUser) return;
-    setGoogleBusy(true);
-    setGoogleError(null);
-    setCustomerNotice(null);
-    try {
-      const idToken = await activeOwnerUser.getIdToken(true);
-      await verifyGoogleTokenForOwnerStudio(
-        idToken,
-        activeOwnerUser.email,
-        activeOwnerUser.displayName,
-      );
-    } catch (err) {
-      setGoogleError(formatFirebaseAuthError(err));
-    } finally {
-      setGoogleBusy(false);
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setGoogleBusy(true);
-    setGoogleError(null);
-    setCustomerNotice(null);
-
-    try {
-      const cred = await signInOwnerWithGoogle();
-      const idToken = await cred.user.getIdToken();
-      await verifyGoogleTokenForOwnerStudio(
-        idToken,
-        cred.user.email,
-        cred.user.displayName,
-      );
-    } catch (err) {
-      const code =
-        err && typeof err === 'object' && 'code' in err
-          ? String((err as {code?: unknown}).code || '')
-          : '';
-      if (code === 'auth/redirect-initiated') return;
-      setGoogleError(formatFirebaseAuthError(err));
-    } finally {
-      setGoogleBusy(false);
-    }
-  };
-
-  const handleEmergencyPasscodeSignIn = async (e: FormEvent) => {
+  const handlePasscodeSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setEmergencyBusy(true);
-    setEmergencyError(null);
+    setError(null);
+    setSuccessNotice(null);
 
-    try {
-      const res = await fetch('/api/studio/login', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password: emergencyPassword, rememberMe}),
-      });
-
-      const data = (await res.json()) as Partial<StudioSessionPayload> & {
-        error?: string;
-        code?: string;
-      };
-
-      if (!res.ok || !data.token || typeof data.expiresAt !== 'number') {
-        setEmergencyError(data.error || 'Emergency password did not match.');
+    if (effectiveMode === 'setup') {
+      if (passcode.trim().length < 6) {
+        setError('Choose an owner passcode of at least 6 characters.');
         return;
       }
-
-      setEmergencyPassword('');
-      await onLoginSuccess({
-        token: data.token,
-        expiresAt: data.expiresAt,
-        idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-        idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
-        rememberMe: data.rememberMe ?? rememberMe,
-      });
-    } catch {
-      setEmergencyError('Unable to reach the authentication server.');
-    } finally {
-      setEmergencyBusy(false);
-    }
-  };
-
-  const handleEmergencyRecovery = async (e: FormEvent) => {
-    e.preventDefault();
-    setRecoveryStatus(null);
-    setEmergencyError(null);
-
-    if (newPassword.trim().length < 6) {
-      setEmergencyError('New owner password must be at least 6 characters.');
+      if (passcode !== confirmPasscode) {
+        setError('Passcodes do not match.');
+        return;
+      }
+    } else if (!passcode) {
+      setError('Enter your Owner Studio passcode.');
       return;
     }
 
-    setEmergencyBusy(true);
+    setBusy(true);
     try {
-      const res = await fetch('/api/studio/recover', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          ownerEmail: ownerEmail.trim(),
-          recoveryKey: recoveryKey.trim(),
-          newPassword: newPassword.trim(),
-        }),
+      const session =
+        effectiveMode === 'setup'
+          ? await setupOwnerPasscode(passcode.trim(), rememberMe)
+          : await loginOwnerWithPasscode(passcode, rememberMe);
+      setPasscode('');
+      setConfirmPasscode('');
+      await onLoginSuccess(session);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Owner Studio sign-in failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    setError(null);
+    setSuccessNotice(null);
+    setBusy(true);
+    try {
+      const session = await loginOwnerWithPasskey(rememberMe);
+      await onLoginSuccess(session);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Face ID / Touch ID passkey sign-in failed.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecoverySubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccessNotice(null);
+    setBusy(true);
+    try {
+      const message = await recoverOwnerPasscode({
+        ownerEmail: recoveryEmail.trim(),
+        recoveryKey: recoveryKey.trim(),
+        newPassword: recoveryNewPassword.trim(),
       });
-      const data = (await res.json()) as {recovered?: boolean; message?: string; error?: string};
-      if (!res.ok || !data.recovered) {
-        setEmergencyError(data.error || 'Owner password recovery failed.');
-        return;
-      }
-      setRecoveryStatus(data.message || 'Owner password updated. You can now sign in.');
-      setOwnerEmail('');
+      setRecoveryEmail('');
       setRecoveryKey('');
-      setNewPassword('');
-      setEmergencyMode('passcode');
-    } catch {
-      setEmergencyError('Unable to contact password recovery endpoint.');
+      setRecoveryNewPassword('');
+      setSuccessNotice(message);
+      setMode('login');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Owner passcode recovery failed.');
     } finally {
-      setEmergencyBusy(false);
-    }
-  };
-
-  const handleSignOutCustomerAndRetry = async () => {
-    try {
-      await signOutCustomer();
-      setCustomerNotice(null);
-      setGoogleError(null);
-    } catch {
-      // Ignore
+      setBusy(false);
     }
   };
 
   return (
     <div className="max-w-md mx-auto py-6 sm:py-12 px-4 sm:px-0 space-y-6">
-      {/* Return Navigation */}
       <button
         type="button"
         onClick={onBackToStorefront}
@@ -262,350 +149,278 @@ export function OwnerLoginPage({
         <span>Return to Storefront</span>
       </button>
 
-      {/* Main Header */}
       <div>
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-amber-400/35 bg-amber-400/10 text-xs font-semibold text-amber-300 mb-3">
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span>Unified Google Authentication</span>
+          <span>Owner Studio Portal</span>
         </div>
-        <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white [text-wrap:balance]">
-          Sign In with Google
+        <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
+          {effectiveMode === 'setup'
+            ? 'Configure Owner Passcode'
+            : effectiveMode === 'recover'
+              ? 'Recover Owner Access'
+              : 'Owner Studio Sign In'}
         </h1>
         <p className="mt-2 text-sm text-zinc-400 leading-relaxed">
-          One sign-in for all of Adventure Forge. Authorized studio owners enter Owner Studio; gamers and customers access their library and game downloads.
+          {effectiveMode === 'setup'
+            ? 'Set your private scrypt-hashed Owner Studio passcode. Customer accounts cannot access Owner Studio.'
+            : effectiveMode === 'recover'
+              ? 'Verify your server-configured owner recovery secret to rotate your Owner passcode and revoke older sessions.'
+              : 'Sign in with your server-verified Owner Passcode or iPhone Face ID / Touch ID Passkey.'}
         </p>
       </div>
 
-      {/* System Notice Banners */}
       {sessionNotice && (
         <div
           role="status"
-          className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 flex items-start gap-3 text-xs sm:text-sm text-amber-200"
+          className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 text-xs sm:text-sm text-amber-200"
         >
-          <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-          <span>{sessionNotice}</span>
+          {sessionNotice}
         </div>
       )}
 
-      {recoveryStatus && (
+      {successNotice && (
         <div
           role="status"
-          className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-4 flex items-start gap-3 text-xs sm:text-sm text-emerald-200"
+          className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs sm:text-sm text-emerald-200 flex items-start gap-2.5"
         >
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-          <span>{recoveryStatus}</span>
+          <span>{successNotice}</span>
         </div>
       )}
 
-      {/* Verified Customer Account Notice (when Google account is not an authorized owner) */}
-      {customerNotice ? (
-        <section className="rounded-2xl border-2 border-emerald-500/40 bg-[#0E1116] p-6 space-y-4">
-          <div className="flex items-start gap-3.5">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center shrink-0">
-              <User className="w-5 h-5 text-emerald-400" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="font-display text-lg font-bold text-white">
-                Customer Account Active
-              </h2>
-              <p className="text-xs text-zinc-300 mt-1 leading-relaxed">
-                Signed in as <span className="font-semibold text-emerald-300">{customerNotice.email}</span>.
-              </p>
-            </div>
-          </div>
+      {error && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs sm:text-sm text-rose-200 flex items-start gap-2.5"
+        >
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
 
-          <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-3.5 text-xs text-emerald-200 leading-relaxed space-y-1">
-            <p>
-              Your Google account is now active as a customer. You have access to your Customer Library and Payhip downloads.
-            </p>
-            <p className="text-zinc-400 text-[11px] pt-1 border-t border-emerald-500/20">
-              (Owner Studio administration is restricted to authorized studio owner emails.)
-            </p>
-          </div>
-
-          <div className="space-y-2 pt-2">
-            {onNavigateToCustomerLibrary && (
-              <button
-                type="button"
-                onClick={onNavigateToCustomerLibrary}
-                className="w-full min-h-[48px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#07080A] text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <Library className="w-4 h-4 shrink-0" />
-                <span>Open My Customer Library</span>
-              </button>
-            )}
-
-            {onNavigateToAccount && (
-              <button
-                type="button"
-                onClick={onNavigateToAccount}
-                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <User className="w-4 h-4 shrink-0" />
-                <span>View Customer Account</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleSignOutCustomerAndRetry}
-              className="w-full min-h-[44px] rounded-xl border border-white/10 text-xs font-medium text-zinc-400 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
-            >
-              Sign out &amp; switch Google account
-            </button>
-          </div>
-        </section>
-      ) : (
-        /* Primary Login Card: Prominent Google Sign-In */
-        <section className="obsidian-surface rounded-3xl border border-amber-400/25 p-6 sm:p-7 space-y-5 shadow-2xl">
-          <div className="space-y-1.5">
+      {effectiveMode !== 'recover' ? (
+        <section className="obsidian-surface rounded-3xl border border-amber-400/30 p-6 space-y-5">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Lock className="w-4 h-4 text-amber-300 shrink-0" />
               <h2 className="font-display text-lg font-bold text-white">
-                Continue with Google
+                {effectiveMode === 'setup' ? 'First-Time Owner Setup' : 'Owner Verification'}
               </h2>
             </div>
-            <p className="text-xs text-zinc-400 leading-relaxed">
-              Fast, secure authentication. No passwords to enter or manage. Works on all desktop and mobile browsers.
-            </p>
-          </div>
-
-          {googleError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200 leading-relaxed"
-            >
-              {googleError}
-            </div>
-          )}
-
-          {activeOwnerUser && (
-            <button
-              type="button"
-              disabled={googleBusy}
-              onClick={handleContinueSignedInOwner}
-              className="w-full min-h-[48px] rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 text-amber-100 font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4 text-amber-300 shrink-0" />
-              <span className="truncate">
-                Continue to Owner Studio ({activeOwnerUser.email})
-              </span>
-            </button>
-          )}
-
-          {/* Prominent Google Sign-In Action Button */}
-          <button
-            type="button"
-            disabled={googleBusy}
-            onClick={handleGoogleSignIn}
-            className="w-full min-h-[52px] rounded-xl bg-white hover:bg-zinc-100 disabled:opacity-60 text-[#1F1F1F] font-semibold text-sm sm:text-base flex items-center justify-center gap-3 transition-all shadow-lg hover:shadow-xl cursor-pointer active:scale-[0.99]"
-            aria-label="Continue with Google"
-          >
-            {/* Official Google 'G' icon */}
-            <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="#4285F4"
-                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.33 24 12 24Z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.98 0 12s.45 3.82 1.25 5.42l4.03-3.15Z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98Z"
-              />
-            </svg>
-            <span>
-              {googleBusy
-                ? 'Connecting to Google...'
-                : activeOwnerUser
-                  ? 'Switch Google Account'
-                  : 'Continue with Google'}
+            <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-300">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>HttpOnly Session</span>
             </span>
-          </button>
-
-          {/* Persistent Device Session Checkbox */}
-          <div className="pt-2">
-            <label className="inline-flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer min-h-[44px]">
-              <input
-                type="checkbox"
-                checked={rememberMe}
-                onChange={(e) => setRememberMe(e.target.checked)}
-                className="w-4 h-4 accent-amber-400 rounded"
-              />
-              <span>Remember me on this device (stays signed in)</span>
-            </label>
           </div>
 
-          {/* Role Explanation Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-3 border-t border-white/[0.08] text-xs">
-            <div className="rounded-xl border border-amber-400/20 bg-amber-500/5 p-3">
-              <span className="font-semibold text-amber-300 block mb-1">Studio Owner</span>
-              <p className="text-zinc-400 leading-relaxed text-[11px]">
-                Authorized owner accounts automatically open the full Owner Studio administration dashboard.
-              </p>
+          <form onSubmit={handlePasscodeSubmit} className="space-y-4">
+            <div>
+              <label htmlFor="owner-passcode" className="block text-xs font-medium text-zinc-300 mb-1">
+                {effectiveMode === 'setup' ? 'New Owner Passcode (min 6 characters)' : 'Owner Passcode'}
+              </label>
+              <div className="relative">
+                <input
+                  id="owner-passcode"
+                  type={showPasscode ? 'text' : 'password'}
+                  required
+                  minLength={effectiveMode === 'setup' ? 6 : 1}
+                  autoComplete={effectiveMode === 'setup' ? 'new-password' : 'current-password'}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={passcode}
+                  onChange={(e) => setPasscode(e.target.value)}
+                  placeholder={
+                    effectiveMode === 'setup' ? 'Choose a strong passcode' : 'Enter your Owner passcode'
+                  }
+                  className="w-full min-h-[46px] rounded-xl border border-amber-400/40 bg-[#07080A] pl-4 pr-12 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPasscode((prev) => !prev)}
+                  aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  {showPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
-            <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-3">
-              <span className="font-semibold text-emerald-300 block mb-1">Gamers &amp; Customers</span>
-              <p className="text-zinc-400 leading-relaxed text-[11px]">
-                Customer accounts unlock purchases, Payhip downloads, and your personalized games library.
-              </p>
-            </div>
-          </div>
-        </section>
-      )}
 
-      {/* Emergency Passcode & Recovery Drawer (Unobtrusive & Collapsible) */}
-      <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116]/80 overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setShowEmergency((prev) => !prev)}
-          className="w-full min-h-[48px] px-5 py-3 flex items-center justify-between text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
-        >
-          <span className="flex items-center gap-2">
-            <KeyRound className="w-3.5 h-3.5 text-zinc-500" />
-            <span>Owner Emergency Passcode &amp; Recovery</span>
-          </span>
-          {showEmergency ? (
-            <ChevronUp className="w-4 h-4" />
-          ) : (
-            <ChevronDown className="w-4 h-4" />
-          )}
-        </button>
-
-        {showEmergency && (
-          <div className="p-5 pt-2 border-t border-white/[0.06] space-y-4">
-            <p className="text-[11px] text-zinc-400 leading-relaxed">
-              If Google Sign-In is unavailable or you need to recover administrative credentials via server secrets (<code className="font-mono text-zinc-300">STUDIO_OWNER_EMAIL</code> and <code className="font-mono text-zinc-300">STUDIO_RECOVERY_SECRET</code>), use the emergency options below.
-            </p>
-
-            {emergencyError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200"
-              >
-                {emergencyError}
+            {effectiveMode === 'setup' && (
+              <div>
+                <label
+                  htmlFor="owner-passcode-confirm"
+                  className="block text-xs font-medium text-zinc-300 mb-1"
+                >
+                  Confirm Owner Passcode
+                </label>
+                <input
+                  id="owner-passcode-confirm"
+                  type={showPasscode ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={confirmPasscode}
+                  onChange={(e) => setConfirmPasscode(e.target.value)}
+                  placeholder="Re-enter Owner passcode"
+                  className="w-full min-h-[46px] rounded-xl border border-amber-400/40 bg-[#07080A] px-4 text-base sm:text-sm text-white focus:outline-none focus:border-amber-400"
+                />
               </div>
             )}
 
-            {emergencyMode === 'passcode' ? (
-              <form onSubmit={handleEmergencyPasscodeSignIn} className="space-y-3">
-                <div>
-                  <label
-                    htmlFor="emergency-owner-passcode"
-                    className="block text-xs font-medium text-zinc-300 mb-1"
-                  >
-                    Emergency Owner Passcode
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="emergency-owner-passcode"
-                      type={showEmergencyPassword ? 'text' : 'password'}
-                      value={emergencyPassword}
-                      onChange={(e) => setEmergencyPassword(e.target.value)}
-                      required
-                      placeholder="Enter owner passcode"
-                      className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-amber-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowEmergencyPassword((p) => !p)}
-                      aria-label={showEmergencyPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
-                    >
-                      {showEmergencyPassword ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 pt-1">
-                  <button
-                    type="submit"
-                    disabled={emergencyBusy}
-                    className="min-h-[42px] px-4 rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-amber-200 text-xs font-semibold disabled:opacity-60 transition-colors cursor-pointer"
-                  >
-                    {emergencyBusy ? 'Verifying...' : 'Sign In with Passcode'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEmergencyError(null);
-                      setEmergencyMode('recover');
-                    }}
-                    className="text-xs text-sky-400 hover:text-sky-300 min-h-[44px] px-2 flex items-center cursor-pointer"
-                  >
-                    Recover Passcode
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <form onSubmit={handleEmergencyRecovery} className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">
-                    Emergency Owner Recovery
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEmergencyError(null);
-                      setEmergencyMode('passcode');
-                    }}
-                    className="text-xs text-zinc-400 hover:text-white min-h-[44px] px-2 flex items-center cursor-pointer"
-                  >
-                    Back to Passcode
-                  </button>
-                </div>
-
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer min-h-[44px]">
                 <input
-                  type="email"
-                  required
-                  value={ownerEmail}
-                  onChange={(e) => setOwnerEmail(e.target.value)}
-                  placeholder="Configured Owner Email (STUDIO_OWNER_EMAIL)"
-                  className="w-full min-h-[42px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="w-4 h-4 accent-amber-400 rounded"
                 />
+                <span>Keep me signed in (30 days)</span>
+              </label>
 
-                <input
-                  type="password"
-                  required
-                  value={recoveryKey}
-                  onChange={(e) => setRecoveryKey(e.target.value)}
-                  placeholder="Recovery Secret (STUDIO_RECOVERY_SECRET)"
-                  className="w-full min-h-[42px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-                />
-
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="New Owner Passcode (min 6 characters)"
-                  className="w-full min-h-[42px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-                />
-
+              {effectiveMode === 'login' && integrations?.studioRecoveryConfigured && (
                 <button
-                  type="submit"
-                  disabled={emergencyBusy}
-                  className="w-full min-h-[42px] rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-semibold disabled:opacity-60 transition-colors cursor-pointer"
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setMode('recover');
+                  }}
+                  className="text-xs font-medium text-amber-300 hover:text-amber-200 cursor-pointer min-h-[44px]"
                 >
-                  {emergencyBusy ? 'Resetting...' : 'Reset Passcode via Server Secret'}
+                  Recover passcode
                 </button>
-              </form>
-            )}
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full min-h-[50px] rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-[#07080A] font-extrabold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-lg"
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span>
+                {busy
+                  ? 'Verifying...'
+                  : effectiveMode === 'setup'
+                    ? 'Save Passcode & Open Studio'
+                    : 'Sign In to Owner Studio'}
+              </span>
+            </button>
+          </form>
+
+          {effectiveMode === 'login' && (
+            <div className="pt-4 border-t border-white/[0.08] space-y-3">
+              <button
+                type="button"
+                disabled={busy || !webAuthnAvailable}
+                onClick={() => void handlePasskeySignIn()}
+                className="w-full min-h-[48px] rounded-xl border border-sky-400/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 text-sky-200 font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Fingerprint className="w-4 h-4 shrink-0" />
+                <span>
+                  {integrations?.studioPasskeyEnrolled
+                    ? 'Sign In with Face ID / Touch ID Passkey'
+                    : 'Sign In with Enrolled Passkey'}
+                </span>
+              </button>
+              <p className="text-[11px] text-zinc-500 leading-relaxed">
+                {webAuthnAvailable
+                  ? integrations?.studioPasskeyEnrolled
+                    ? 'WebAuthn ECDSA / RSA signature challenges are verified cryptographically by the server.'
+                    : 'Enroll an iPhone Face ID or Touch ID passkey inside Studio → Security after signing in.'
+                  : 'WebAuthn passkeys are unavailable in this browser; use your Owner passcode.'}
+              </p>
+            </div>
+          )}
+        </section>
+      ) : (
+        <section className="obsidian-surface rounded-3xl border border-amber-400/30 p-6 space-y-5">
+          <div className="flex items-center gap-2">
+            <LifeBuoy className="w-4 h-4 text-amber-300 shrink-0" />
+            <h2 className="font-display text-lg font-bold text-white">Reset Owner Passcode</h2>
           </div>
-        )}
-      </section>
+
+          <form onSubmit={handleRecoverySubmit} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1">
+                Configured Owner Email
+              </label>
+              <input
+                type="email"
+                required
+                value={recoveryEmail}
+                onChange={(e) => setRecoveryEmail(e.target.value)}
+                placeholder="owner@domain.com"
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1">
+                Server Recovery Secret
+              </label>
+              <input
+                type="password"
+                required
+                value={recoveryKey}
+                onChange={(e) => setRecoveryKey(e.target.value)}
+                placeholder="STUDIO_RECOVERY_SECRET"
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1">
+                New Owner Passcode (min 6 characters)
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={recoveryNewPassword}
+                onChange={(e) => setRecoveryNewPassword(e.target.value)}
+                placeholder="New Owner passcode"
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="flex gap-2.5">
+              <button
+                type="submit"
+                disabled={busy}
+                className="flex-1 min-h-[46px] rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-[#07080A] font-bold text-sm cursor-pointer"
+              >
+                {busy ? 'Resetting...' : 'Reset Owner Passcode'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setMode('login');
+                }}
+                className="min-h-[46px] px-4 rounded-xl border border-white/15 text-xs font-semibold text-zinc-300 hover:text-white cursor-pointer"
+              >
+                Back
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {(onNavigateToAccount || onNavigateToCustomerLibrary) && (
+        <div className="text-center text-xs text-zinc-500">
+          Looking for your game purchases?{' '}
+          <button
+            type="button"
+            onClick={onNavigateToAccount || onNavigateToCustomerLibrary}
+            className="text-amber-300 hover:text-amber-200 underline cursor-pointer"
+          >
+            Go to Customer Account
+          </button>
+        </div>
+      )}
     </div>
   );
 }

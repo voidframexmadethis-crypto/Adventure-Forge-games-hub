@@ -336,7 +336,7 @@ export function StudioAnalyticsDashboard({
                 <span>
                   {cloudConnected
                     ? `Cloud Persisted${lastCloudSyncedAt ? ` · Synced ${new Date(lastCloudSyncedAt).toLocaleTimeString()}` : ''}`
-                    : 'Local Runtime (Connect Google Cloud Storage above to persist across restarts)'}
+                    : 'Local Runtime (Configure Cloud Firestore & GCS in Durable Storage above)'}
                 </span>
               </span>
             </div>

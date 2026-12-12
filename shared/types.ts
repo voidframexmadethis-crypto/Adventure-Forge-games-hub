@@ -61,6 +61,8 @@ export interface StudioGameRecord extends PublicGameListing {
   payhipProductId: string;
   externalStoragePath: string;
   downloadPackageUrl: string;
+  gcsObjectKey?: string;
+  packageSha256?: string;
   pwaBundle?: PwaBundleInfo | null;
 }
 
@@ -76,6 +78,7 @@ export interface PurchaseLedgerRecord {
   recordedAt: string;
   updatedAt?: string;
   refundedAt?: string;
+  claimedByCustomerUid?: string;
 }
 
 export interface WebhookTestStatus {
@@ -93,7 +96,8 @@ export interface CustomerAccountRecord {
   email: string;
   emailVerified: boolean;
   displayName: string;
-  authProvider: 'password' | 'google.com' | 'firebase';
+  authProvider: 'passcode' | 'passkey' | 'password' | 'firebase';
+  passkeyCount?: number;
   lastSignInAt?: string;
   lastDevice?: string;
   createdAt?: string;
@@ -114,6 +118,26 @@ export interface CustomerPurchaseMatch {
   downloadAvailable: boolean;
 }
 
+export interface DurableStorageStatus {
+  runtimePlatform: string;
+  ephemeralLocalPath: string;
+  localStoreExists: boolean;
+  localUploadsCount: number;
+  localUploadsBytes: number;
+  firestoreConfigured: boolean;
+  firestoreProjectId: string;
+  firestoreDatabaseId: string;
+  firestoreAdminReachable: boolean;
+  firestoreBlocker: string | null;
+  gcsConfigured: boolean;
+  gcsBucketName: string;
+  gcsBackupBucketName: string;
+  gcsReachable: boolean;
+  gcsBlocker: string | null;
+  durableReady: boolean;
+  summaryMessage: string;
+}
+
 export interface IntegrationReadiness {
   payhipWebhookEndpointReady: boolean;
   payhipVerificationMode: 'payload_and_replay_validation';
@@ -128,12 +152,14 @@ export interface IntegrationReadiness {
   studioRecoveryConfigured: boolean;
   customerAuthConfigured: boolean;
   customerAuthProvider?: string;
+  customerPasskeySupported?: boolean;
   customerEmailVerificationRequired?: boolean;
   customerCloudProfilesEnabled?: boolean;
   studioEnvOverride: boolean;
   studioPasswordConfigured: boolean;
-  studioGoogleAuthConfigured?: boolean;
-  authorizedOwnerGoogleEmails?: string[];
+  gcsConfigured?: boolean;
+  firestoreConfigured?: boolean;
+  durableStorageReady?: boolean;
 }
 
 export type AnalyticsEventType =

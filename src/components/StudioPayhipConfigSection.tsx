@@ -48,6 +48,15 @@ function toSafeCheckoutHref(rawUrl: string): string | null {
   return null;
 }
 
+function ownerAuthHeaders(studioToken: string, includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  if (studioToken && studioToken !== 'cookie_session') {
+    headers.Authorization = `Bearer ${studioToken}`;
+  }
+  return headers;
+}
+
 export function StudioPayhipConfigSection({
   studioToken,
   games,
@@ -132,7 +141,8 @@ export function StudioPayhipConfigSection({
     try {
       const res = await fetch('/api/studio/payhip/test-webhook', {
         method: 'POST',
-        headers: {Authorization: `Bearer ${studioToken}`},
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
       });
       if (res.status === 401) {
         onUnauthorized();
@@ -186,10 +196,8 @@ export function StudioPayhipConfigSection({
       const storageTrimmed = draft.externalStoragePath.trim();
       const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({
           title: draft.title.trim() || game.title,
           externalStoragePath: storageTrimmed,
@@ -240,10 +248,8 @@ export function StudioPayhipConfigSection({
     try {
       const res = await fetch('/api/studio/games', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({
           title: newGameDraft.title.trim(),
           status: 'draft',

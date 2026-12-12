@@ -127,6 +127,7 @@ service cloud.firestore {
           'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
           'supportedDevices', 'payhipProductId', 'payhipCheckoutUrl', 'hasPayhipConfig',
           'hasDownloadPackage', 'externalStoragePath', 'downloadPackageUrl',
+          'gcsObjectKey', 'packageSha256',
           'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
           'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle',
           'ownerId', 'createdAt', 'updatedAt'
@@ -165,6 +166,8 @@ service cloud.firestore {
         (!('hasDownloadPackage' in data) || data.hasDownloadPackage is bool) &&
         (!('externalStoragePath' in data) || (data.externalStoragePath is string && data.externalStoragePath.size() <= 1024)) &&
         (!('downloadPackageUrl' in data) || (data.downloadPackageUrl is string && data.downloadPackageUrl.size() <= 1024)) &&
+        (!('gcsObjectKey' in data) || (data.gcsObjectKey is string && data.gcsObjectKey.size() <= 1024)) &&
+        (!('packageSha256' in data) || (data.packageSha256 is string && data.packageSha256.size() <= 128)) &&
         (!('downloadPackageName' in data) || (data.downloadPackageName is string && data.downloadPackageName.size() <= 256)) &&
         (!('downloadPlatforms' in data) || (
           data.downloadPlatforms is list &&
@@ -192,7 +195,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'customerEmail', 'gameId', 'gameTitle', 'payhipProductId',
           'payhipTransactionId', 'status', 'source', 'recordedAt', 'refundedAt',
-          'ownerId', 'createdAt', 'updatedAt'
+          'claimedByCustomerUid', 'ownerId', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == purchaseId && data.id.size() <= 128 &&
         data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 254 &&
@@ -204,6 +207,7 @@ service cloud.firestore {
         data.source in ['payhip_webhook', 'studio_manual'] &&
         data.recordedAt is string && data.recordedAt.size() <= 64 &&
         (!('refundedAt' in data) || data.refundedAt == null || (data.refundedAt is string && data.refundedAt.size() <= 64)) &&
+        (!('claimedByCustomerUid' in data) || (data.claimedByCustomerUid is string && data.claimedByCustomerUid.size() <= 128)) &&
         data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -245,11 +249,16 @@ service cloud.firestore {
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         data.emailVerified is bool &&
         data.displayName is string && data.displayName.size() <= 120 &&
-        data.authProvider in ['password', 'google.com', 'firebase'] &&
+        data.authProvider in ['passcode', 'passkey', 'password', 'firebase'] &&
         (!('lastSignInAt' in data) || (data.lastSignInAt is string && data.lastSignInAt.size() <= 64)) &&
         (!('lastDevice' in data) || (data.lastDevice is string && data.lastDevice.size() <= 120)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    // Server-only internal auth state (Admin SDK only — never exposed to browser clients)
+    match /studio_internal/{docId} {
+      allow read, write: if false;
     }
 
     // Connection check document (read-only ping)
@@ -315,6 +324,7 @@ service cloud.firestore {
           'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
           'supportedDevices', 'payhipProductId', 'payhipCheckoutUrl', 'hasPayhipConfig',
           'hasDownloadPackage', 'externalStoragePath', 'downloadPackageUrl',
+          'gcsObjectKey', 'packageSha256',
           'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
           'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle', 'updatedAt'
         ]);
@@ -339,7 +349,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'customerEmail', 'gameId', 'gameTitle', 'payhipProductId',
-          'payhipTransactionId', 'status', 'source', 'recordedAt', 'refundedAt', 'updatedAt'
+          'payhipTransactionId', 'status', 'source', 'recordedAt', 'refundedAt',
+          'claimedByCustomerUid', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(purchaseId);
     }

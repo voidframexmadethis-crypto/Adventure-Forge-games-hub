@@ -1,8 +1,5 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import type {ChangeEvent, FormEvent} from 'react';
-import {onAuthStateChanged} from 'firebase/auth';
-import type {User} from 'firebase/auth';
-import type {DocumentData, QueryDocumentSnapshot} from 'firebase/firestore';
 import {
   AlertCircle,
   BarChart3,
@@ -14,6 +11,7 @@ import {
   Cloud,
   Copy,
   Crown,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -24,7 +22,6 @@ import {
   Library,
   Link2,
   LogOut,
-  MessageSquare,
   Plus,
   Receipt,
   RefreshCw,
@@ -38,6 +35,7 @@ import {
 } from 'lucide-react';
 import type {
   CustomerAccountRecord,
+  DurableStorageStatus,
   GameCategory,
   GameListingStatus,
   IntegrationReadiness,
@@ -48,24 +46,10 @@ import type {
   TargetPlatformKey,
 } from '../../shared/types.ts';
 import {
-  auth,
-  isOwnerEmail,
-  signInOwnerWithGoogle,
-  signOutOwnerCloud,
-  STUDIO_OWNER_CLOUD_EMAIL,
-} from '../firebase.ts';
-import {
-  deleteGameFromCloud,
-  getCustomerCloudCount,
-  isVerifiedOwnerCloudUser,
-  loadAnalyticsSnapshotFromCloud,
-  loadCustomersPageFromCloud,
-  loadPurchasesFromCloud,
-  loadStudioGamesFromCloud,
-  saveAnalyticsSnapshotToCloud,
-  saveGameToCloud,
-  savePurchaseToCloud,
-} from '../lib/studioCloudSync.ts';
+  base64UrlToBuffer,
+  bufferToBase64Url,
+  revokeAllOwnerSessions,
+} from '../lib/localAuth.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from './OwnerLoginPage.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
@@ -95,24 +79,13 @@ interface PasskeyMeta {
 
 type StudioTab = StudioLaunchTab;
 
-function bufferToBase64Url(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+function ownerAuthHeaders(studioToken: string, includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  if (studioToken && studioToken !== 'cookie_session') {
+    headers.Authorization = `Bearer ${studioToken}`;
   }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function base64UrlToBuffer(value: string): ArrayBuffer {
-  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-  const pad = '='.repeat((4 - (base64.length % 4)) % 4);
-  const bin = atob(base64 + pad);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return bytes.buffer;
+  return headers;
 }
 
 function formatRemainingTime(expiresAt: number): string {
@@ -233,292 +206,35 @@ export function OwnerStudioPage({
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
-  // Cloud Firestore Persistent Office Storage & Retry Queue state
-  const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
-  const [cloudSyncing, setCloudSyncing] = useState(false);
-  const [cloudError, setCloudError] = useState<string | null>(null);
-  const [lastCloudSyncedAt, setLastCloudSyncedAt] = useState<string | null>(null);
-  const [cloudCustomerCount, setCloudCustomerCount] = useState<number | null>(null);
-  const [cloudPendingCount, setCloudPendingCount] = useState<number>(() => {
-    try {
-      const raw = localStorage.getItem('af_pending_cloud_sync_v1');
-      if (!raw) return 0;
-      const parsed = JSON.parse(raw) as {
-        gameIds?: unknown[];
-        deletedGameIds?: unknown[];
-        purchaseIds?: unknown[];
-      };
-      return (
-        (Array.isArray(parsed.gameIds) ? parsed.gameIds.length : 0) +
-        (Array.isArray(parsed.deletedGameIds) ? parsed.deletedGameIds.length : 0) +
-        (Array.isArray(parsed.purchaseIds) ? parsed.purchaseIds.length : 0)
-      );
-    } catch {
-      return 0;
-    }
-  });
+  // Durable Storage, Migration & Independent Backup state
+  const [storageStatus, setStorageStatus] = useState<DurableStorageStatus | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [migratingStorage, setMigratingStorage] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [storageFeedback, setStorageFeedback] = useState<string | null>(null);
+  const [migrationReport, setMigrationReport] = useState<{
+    ok: boolean;
+    dryRun: boolean;
+    plannedFilesCount: number;
+    migratedFilesCount: number;
+    firestoreSynced: boolean;
+    backupSha256: string | null;
+    blockers: string[];
+  } | null>(null);
+  const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
+  const [revokingAllSessions, setRevokingAllSessions] = useState(false);
 
-  // Paginated Registered Customers (Firestore cursor pagination) & Purchase Ledger search/page state
-  const [customerPageRows, setCustomerPageRows] = useState<CustomerAccountRecord[]>([]);
-  const [customerCursorStack, setCustomerCursorStack] = useState<
-    Array<QueryDocumentSnapshot<DocumentData> | null>
-  >([null]);
-  const [customerPageIndex, setCustomerPageIndex] = useState(0);
-  const [customerNextCursor, setCustomerNextCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
-  const [customerHasMore, setCustomerHasMore] = useState(false);
+  // Server-managed Registered Customers & Purchase Ledger search/page state
+  const [customers, setCustomers] = useState<CustomerAccountRecord[]>([]);
+  const [customersTotalCount, setCustomersTotalCount] = useState<number>(0);
   const [customersLoading, setCustomersLoading] = useState(false);
+  const [customerUpdatingUid, setCustomerUpdatingUid] = useState<string | null>(null);
   const [customerSearch, setCustomerSearch] = useState('');
   const [purchaseSearch, setPurchaseSearch] = useState('');
   const [purchasePageIndex, setPurchasePageIndex] = useState(0);
 
   const [confirmDeleteGameId, setConfirmDeleteGameId] = useState<string | null>(null);
   const [deletingGameId, setDeletingGameId] = useState<string | null>(null);
-  const autoCloudSyncedUidRef = useRef<string | null>(null);
-  const cloudAnalyticsRestoredRef = useRef<boolean>(false);
-
-  const cloudVerifiedOwner = Boolean(
-    cloudUser &&
-      cloudUser.emailVerified &&
-      isOwnerEmail(cloudUser.email),
-  );
-
-  type PendingCloudQueue = {
-    gameIds: string[];
-    deletedGameIds: string[];
-    purchaseIds: string[];
-    gamesById?: Record<string, StudioGameRecord>;
-    purchasesById?: Record<string, PurchaseLedgerRecord>;
-  };
-
-  const readPendingCloudQueue = useCallback((): PendingCloudQueue => {
-    try {
-      const raw = localStorage.getItem('af_pending_cloud_sync_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw) as {
-          gameIds?: unknown;
-          deletedGameIds?: unknown;
-          purchaseIds?: unknown;
-          gamesById?: unknown;
-          purchasesById?: unknown;
-        };
-        const gamesById =
-          parsed.gamesById && typeof parsed.gamesById === 'object' && !Array.isArray(parsed.gamesById)
-            ? (parsed.gamesById as Record<string, StudioGameRecord>)
-            : {};
-        const purchasesById =
-          parsed.purchasesById &&
-          typeof parsed.purchasesById === 'object' &&
-          !Array.isArray(parsed.purchasesById)
-            ? (parsed.purchasesById as Record<string, PurchaseLedgerRecord>)
-            : {};
-        return {
-          gameIds: Array.isArray(parsed.gameIds) ? parsed.gameIds.map(String) : [],
-          deletedGameIds: Array.isArray(parsed.deletedGameIds)
-            ? parsed.deletedGameIds.map(String)
-            : [],
-          purchaseIds: Array.isArray(parsed.purchaseIds) ? parsed.purchaseIds.map(String) : [],
-          gamesById,
-          purchasesById,
-        };
-      }
-    } catch {
-      // Fallback to empty queue
-    }
-    return {
-      gameIds: [],
-      deletedGameIds: [],
-      purchaseIds: [],
-      gamesById: {},
-      purchasesById: {},
-    };
-  }, []);
-
-  const writePendingCloudQueue = useCallback((queue: PendingCloudQueue) => {
-    const normalized: PendingCloudQueue = {
-      gameIds: queue.gameIds,
-      deletedGameIds: queue.deletedGameIds,
-      purchaseIds: queue.purchaseIds,
-      ...(queue.gamesById && Object.keys(queue.gamesById).length > 0
-        ? {gamesById: queue.gamesById}
-        : {}),
-      ...(queue.purchasesById && Object.keys(queue.purchasesById).length > 0
-        ? {purchasesById: queue.purchasesById}
-        : {}),
-    };
-    try {
-      localStorage.setItem('af_pending_cloud_sync_v1', JSON.stringify(normalized));
-    } catch {
-      // Ignore storage quota issues
-    }
-    setCloudPendingCount(
-      normalized.gameIds.length +
-        normalized.deletedGameIds.length +
-        normalized.purchaseIds.length,
-    );
-  }, []);
-
-  const pushGameToCloudWithQueue = useCallback(
-    async (game: StudioGameRecord): Promise<boolean> => {
-      if (!isVerifiedOwnerCloudUser()) return false;
-      try {
-        await saveGameToCloud(game);
-        const q = readPendingCloudQueue();
-        if (q.gameIds.includes(game.id) || q.gamesById?.[game.id]) {
-          const nextGamesById = {...(q.gamesById || {})};
-          delete nextGamesById[game.id];
-          writePendingCloudQueue({
-            ...q,
-            gameIds: q.gameIds.filter((id) => id !== game.id),
-            gamesById: nextGamesById,
-          });
-        }
-        setLastCloudSyncedAt(new Date().toISOString());
-        setCloudError(null);
-        return true;
-      } catch (err) {
-        const q = readPendingCloudQueue();
-        const nextGamesById = {...(q.gamesById || {}), [game.id]: game};
-        writePendingCloudQueue({
-          ...q,
-          gameIds: q.gameIds.includes(game.id) ? q.gameIds : [...q.gameIds, game.id],
-          gamesById: nextGamesById,
-        });
-        setCloudError(
-          err instanceof Error
-            ? `Cloud sync deferred for “${game.title}” (will retry): ${err.message}`
-            : `Cloud sync deferred for “${game.title}” — click Sync Cloud Now to retry.`,
-        );
-        return false;
-      }
-    },
-    [readPendingCloudQueue, writePendingCloudQueue],
-  );
-
-  const deleteGameFromCloudWithQueue = useCallback(
-    async (gameId: string): Promise<boolean> => {
-      if (!isVerifiedOwnerCloudUser()) return false;
-      try {
-        await deleteGameFromCloud(gameId);
-        const q = readPendingCloudQueue();
-        const nextGamesById = {...(q.gamesById || {})};
-        delete nextGamesById[gameId];
-        writePendingCloudQueue({
-          ...q,
-          gameIds: q.gameIds.filter((id) => id !== gameId),
-          deletedGameIds: q.deletedGameIds.filter((id) => id !== gameId),
-          gamesById: nextGamesById,
-        });
-        setLastCloudSyncedAt(new Date().toISOString());
-        setCloudError(null);
-        return true;
-      } catch (err) {
-        const q = readPendingCloudQueue();
-        const nextGamesById = {...(q.gamesById || {})};
-        delete nextGamesById[gameId];
-        writePendingCloudQueue({
-          ...q,
-          gameIds: q.gameIds.filter((id) => id !== gameId),
-          deletedGameIds: q.deletedGameIds.includes(gameId)
-            ? q.deletedGameIds
-            : [...q.deletedGameIds, gameId],
-          gamesById: nextGamesById,
-        });
-        setCloudError(
-          err instanceof Error
-            ? `Cloud delete deferred (will retry): ${err.message}`
-            : 'Cloud delete deferred — click Sync Cloud Now to retry.',
-        );
-        return false;
-      }
-    },
-    [readPendingCloudQueue, writePendingCloudQueue],
-  );
-
-  const pushPurchaseToCloudWithQueue = useCallback(
-    async (purchase: PurchaseLedgerRecord): Promise<boolean> => {
-      if (!isVerifiedOwnerCloudUser()) return false;
-      try {
-        await savePurchaseToCloud(purchase);
-        const q = readPendingCloudQueue();
-        if (q.purchaseIds.includes(purchase.id) || q.purchasesById?.[purchase.id]) {
-          const nextPurchasesById = {...(q.purchasesById || {})};
-          delete nextPurchasesById[purchase.id];
-          writePendingCloudQueue({
-            ...q,
-            purchaseIds: q.purchaseIds.filter((id) => id !== purchase.id),
-            purchasesById: nextPurchasesById,
-          });
-        }
-        setLastCloudSyncedAt(new Date().toISOString());
-        setCloudError(null);
-        return true;
-      } catch (err) {
-        const q = readPendingCloudQueue();
-        const nextPurchasesById = {...(q.purchasesById || {}), [purchase.id]: purchase};
-        writePendingCloudQueue({
-          ...q,
-          purchaseIds: q.purchaseIds.includes(purchase.id)
-            ? q.purchaseIds
-            : [...q.purchaseIds, purchase.id],
-          purchasesById: nextPurchasesById,
-        });
-        setCloudError(
-          err instanceof Error
-            ? `Purchase cloud sync deferred (will retry): ${err.message}`
-            : 'Purchase cloud sync deferred — click Sync Cloud Now to retry.',
-        );
-        return false;
-      }
-    },
-    [readPendingCloudQueue, writePendingCloudQueue],
-  );
-
-  const loadCustomerAccountsPage = useCallback(
-    async (
-      targetPageIndex: number,
-      cursor: QueryDocumentSnapshot<DocumentData> | null,
-      stackOverride?: Array<QueryDocumentSnapshot<DocumentData> | null>,
-    ) => {
-      if (!isVerifiedOwnerCloudUser()) return;
-      setCustomersLoading(true);
-      try {
-        const [page, totalCount] = await Promise.all([
-          loadCustomersPageFromCloud({pageSize: 25, cursor}),
-          targetPageIndex === 0 ? getCustomerCloudCount() : Promise.resolve(null),
-        ]);
-        setCustomerPageRows(page.customers);
-        setCustomerHasMore(page.hasMore);
-        setCustomerNextCursor(page.nextCursor);
-        setCustomerPageIndex(targetPageIndex);
-        if (stackOverride) {
-          setCustomerCursorStack(stackOverride);
-        }
-        if (typeof totalCount === 'number') {
-          setCloudCustomerCount(totalCount);
-        }
-      } catch (err) {
-        setCloudError(
-          err instanceof Error
-            ? `Unable to load customer accounts: ${err.message}`
-            : 'Unable to load paginated customer accounts.',
-        );
-      } finally {
-        setCustomersLoading(false);
-      }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCloudUser(user);
-      if (!user) {
-        autoCloudSyncedUidRef.current = null;
-        cloudAnalyticsRestoredRef.current = false;
-      }
-    });
-    return () => unsubscribe();
-  }, []);
 
   useEffect(() => {
     setRemainingText(formatRemainingTime(sessionExpiresAt));
@@ -532,7 +248,8 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     try {
       const res = await fetch('/api/studio/games', {
-        headers: {Authorization: `Bearer ${studioToken}`},
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -556,13 +273,234 @@ export function OwnerStudioPage({
     }
   }, [studioToken, onLogout, purchaseGameId]);
 
+  const fetchCustomers = useCallback(async () => {
+    if (!studioToken) return;
+    setCustomersLoading(true);
+    try {
+      const res = await fetch('/api/studio/customers', {
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {
+        customers?: CustomerAccountRecord[];
+        totalCount?: number;
+      };
+      if (res.ok && Array.isArray(data.customers)) {
+        setCustomers(data.customers);
+        setCustomersTotalCount(
+          typeof data.totalCount === 'number' ? data.totalCount : data.customers.length,
+        );
+      }
+    } catch {
+      setStudioStatus('Unable to load registered customer accounts.');
+    } finally {
+      setCustomersLoading(false);
+    }
+  }, [studioToken, onLogout]);
+
+  const fetchStorageStatus = useCallback(async () => {
+    if (!studioToken) return;
+    setStorageLoading(true);
+    try {
+      const res = await fetch('/api/studio/storage/status', {
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as DurableStorageStatus;
+        setStorageStatus(data);
+      }
+    } catch {
+      // Non-fatal storage status probe failure
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [studioToken, onLogout]);
+
+  const handleRunStorageMigration = async (dryRun: boolean) => {
+    if (!studioToken) return;
+    setMigratingStorage(true);
+    setStorageFeedback(null);
+    try {
+      const res = await fetch('/api/studio/storage/migrate', {
+        method: 'POST',
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
+        body: JSON.stringify({dryRun}),
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {
+        ok: boolean;
+        dryRun: boolean;
+        status?: DurableStorageStatus;
+        plannedFiles?: unknown[];
+        migratedFiles?: unknown[];
+        firestoreSynced?: boolean;
+        backupSha256?: string | null;
+        blockers?: string[];
+      };
+      if (data.status) {
+        setStorageStatus(data.status);
+      }
+      const plannedCount = Array.isArray(data.plannedFiles) ? data.plannedFiles.length : 0;
+      const migratedCount = Array.isArray(data.migratedFiles) ? data.migratedFiles.length : 0;
+      const blockers = Array.isArray(data.blockers) ? data.blockers : [];
+      setMigrationReport({
+        ok: Boolean(data.ok),
+        dryRun: Boolean(data.dryRun),
+        plannedFilesCount: plannedCount,
+        migratedFilesCount: migratedCount,
+        firestoreSynced: Boolean(data.firestoreSynced),
+        backupSha256: data.backupSha256 || null,
+        blockers,
+      });
+      if (data.dryRun) {
+        setStorageFeedback(
+          `Dry run complete: ${plannedCount} local upload(s) inspected.${
+            blockers.length > 0 ? ` ${blockers.length} cloud blocker(s) detected.` : ''
+          }`,
+        );
+      } else if (data.ok) {
+        setStorageFeedback(
+          `Verified migration complete: ${migratedCount} upload(s) checksummed to GCS and catalog synced to Firestore.`,
+        );
+        await fetchStudioData();
+      } else {
+        setStorageFeedback(
+          blockers[0] ||
+            'Migration stayed safely in read-only mode because GCS/Firestore access is not yet granted.',
+        );
+      }
+    } catch {
+      setStorageFeedback('Unable to check durable storage migration right now.');
+    } finally {
+      setMigratingStorage(false);
+    }
+  };
+
+  const handleExportIndependentBackup = async () => {
+    if (!studioToken) return;
+    setExportingBackup(true);
+    setStorageFeedback(null);
+    try {
+      const res = await fetch('/api/studio/storage/backup', {
+        method: 'POST',
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {
+        exportedAt?: string;
+        sha256?: string;
+        sizeBytes?: number;
+        uploadedToGcs?: boolean;
+        gcsUri?: string | null;
+        error?: string | null;
+        backupDocument?: string;
+      };
+      if (!res.ok || !data.backupDocument) {
+        setStorageFeedback(data.error || 'Could not generate independent backup.');
+        return;
+      }
+      const blob = new Blob([data.backupDocument], {type: 'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `adventure-forge-backup-${(data.exportedAt || new Date().toISOString()).slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setLastBackupAt(data.exportedAt || new Date().toISOString());
+      setStorageFeedback(
+        `Independent JSON backup downloaded (SHA-256: ${data.sha256?.slice(0, 16)}...).${
+          data.uploadedToGcs && data.gcsUri
+            ? ` Also stored in ${data.gcsUri}.`
+            : data.error
+              ? ` Note: ${data.error}`
+              : ''
+        }`,
+      );
+    } catch {
+      setStorageFeedback('Network error exporting independent backup.');
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleUpdateCustomerRecord = async (
+    uid: string,
+    patch: {emailVerified?: boolean; revokeSessions?: boolean},
+  ) => {
+    if (!studioToken) return;
+    setCustomerUpdatingUid(uid);
+    try {
+      const res = await fetch(`/api/studio/customers/${encodeURIComponent(uid)}`, {
+        method: 'PATCH',
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
+        body: JSON.stringify(patch),
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {customer?: CustomerAccountRecord; error?: string};
+      if (!res.ok || !data.customer) {
+        setStudioStatus(data.error || 'Could not update customer account.');
+        return;
+      }
+      setCustomers((prev) => prev.map((c) => (c.uid === uid ? data.customer! : c)));
+      setStudioStatus(
+        patch.revokeSessions
+          ? `Revoked all active sessions for ${data.customer.email}.`
+          : `Updated verification status for ${data.customer.email}.`,
+      );
+    } catch {
+      setStudioStatus('Network error updating customer account.');
+    } finally {
+      setCustomerUpdatingUid(null);
+    }
+  };
+
+  const handleRevokeAllOwnerSessions = async () => {
+    if (!studioToken) return;
+    setRevokingAllSessions(true);
+    try {
+      await revokeAllOwnerSessions(studioToken, false);
+      onLogout('All Owner Studio sessions have been revoked. Sign in again to continue.');
+    } catch (err) {
+      setStudioStatus(
+        err instanceof Error ? err.message : 'Unable to revoke Owner Studio sessions.',
+      );
+    } finally {
+      setRevokingAllSessions(false);
+    }
+  };
+
   const fetchAnalytics = useCallback(async () => {
     if (!studioToken) return;
     setAnalyticsLoading(true);
     setAnalyticsError(null);
     try {
       const res = await fetch('/api/studio/analytics', {
-        headers: {Authorization: `Bearer ${studioToken}`},
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -574,22 +512,6 @@ export function OwnerStudioPage({
         return;
       }
       setAnalyticsData(data.analytics);
-      const hasAnyActivity =
-        data.analytics.lastUpdatedAt !== null ||
-        data.analytics.totals.pageViews > 0 ||
-        data.analytics.totals.gameViews > 0 ||
-        data.analytics.totals.checkoutClicks > 0 ||
-        data.analytics.totals.trailerPlays > 0 ||
-        data.analytics.totals.authorizedDownloads > 0;
-      if (isVerifiedOwnerCloudUser() && cloudAnalyticsRestoredRef.current && hasAnyActivity) {
-        saveAnalyticsSnapshotToCloud(data.analytics)
-          .then(() => {
-            setLastCloudSyncedAt(new Date().toISOString());
-          })
-          .catch(() => {
-            // Keep studio UI responsive even if passive background backup hits a transient error
-          });
-      }
     } catch {
       setAnalyticsError('Unable to reach server analytics endpoint right now.');
     } finally {
@@ -597,276 +519,14 @@ export function OwnerStudioPage({
     }
   }, [studioToken, onLogout]);
 
-  const syncStudioWithCloud = useCallback(
-    async (options?: {manual?: boolean}) => {
-      if (!studioToken || !isVerifiedOwnerCloudUser()) return;
-      setCloudSyncing(true);
-      setCloudError(null);
-      try {
-        // 1. Flush any deferred cloud deletes or pending local writes first
-        const queue = readPendingCloudQueue();
-        let flushedAnyDeletes = false;
-        if (queue.deletedGameIds.length > 0) {
-          const remainingDeletes: string[] = [];
-          for (const deletedId of queue.deletedGameIds) {
-            try {
-              await deleteGameFromCloud(deletedId);
-              flushedAnyDeletes = true;
-            } catch {
-              remainingDeletes.push(deletedId);
-            }
-          }
-          const nextGamesById = {...(queue.gamesById || {})};
-          remainingDeletes.forEach((id) => {
-            delete nextGamesById[id];
-          });
-          queue.deletedGameIds = remainingDeletes;
-          queue.gameIds = queue.gameIds.filter((id) => !remainingDeletes.includes(id));
-          queue.gamesById = nextGamesById;
-          writePendingCloudQueue(queue);
-        }
-
-        const [cloudGames, cloudPurchases, cloudAnalytics, customerCount, firstCustomerPage] =
-          await Promise.all([
-            loadStudioGamesFromCloud(),
-            loadPurchasesFromCloud(),
-            loadAnalyticsSnapshotFromCloud(),
-            getCustomerCloudCount(),
-            loadCustomersPageFromCloud({pageSize: 25, cursor: null}),
-          ]);
-
-        setCloudCustomerCount(
-          typeof customerCount === 'number' ? customerCount : firstCustomerPage.customers.length,
-        );
-        setCustomerPageRows(firstCustomerPage.customers);
-        setCustomerHasMore(firstCustomerPage.hasMore);
-        setCustomerNextCursor(firstCustomerPage.nextCursor);
-        setCustomerPageIndex(0);
-        setCustomerCursorStack([null]);
-
-        // Exclude any games still awaiting deferred cloud deletion and include queued snapshots so deferred writes survive server restarts
-        const freshQueue = readPendingCloudQueue();
-        const pendingDeleteSet = new Set(freshQueue.deletedGameIds);
-        const queuedGameSnapshots = Object.values(freshQueue.gamesById || {}).filter(
-          (g) => !pendingDeleteSet.has(g.id),
-        );
-        const queuedPurchaseSnapshots = Object.values(freshQueue.purchasesById || {});
-        const filteredCloudGames = [
-          ...cloudGames.filter((g) => !pendingDeleteSet.has(g.id)),
-          ...queuedGameSnapshots,
-        ];
-        const combinedCloudPurchases = [...cloudPurchases, ...queuedPurchaseSnapshots];
-
-        // 2. Bidirectionally merge cloud games & purchases (plus queued snapshots) with the server runtime store
-        const syncRes = await fetch('/api/studio/sync-from-cloud', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${studioToken}`,
-          },
-          body: JSON.stringify({games: filteredCloudGames, purchases: combinedCloudPurchases}),
-        });
-        if (syncRes.status === 401) {
-          onLogout('Your Owner Studio session expired. Please sign in again.');
-          return;
-        }
-        const syncData = (await syncRes.json()) as {
-          games?: StudioGameRecord[];
-          purchases?: PurchaseLedgerRecord[];
-          mergedGamesCount?: number;
-          mergedPurchasesCount?: number;
-        };
-
-        const mergedGames = Array.isArray(syncData.games) ? syncData.games : [];
-        const mergedPurchases = Array.isArray(syncData.purchases) ? syncData.purchases : [];
-        if (Array.isArray(syncData.games)) {
-          setGames(syncData.games);
-        }
-        if (Array.isArray(syncData.purchases)) {
-          setPurchases(syncData.purchases);
-        }
-
-        // 3. Push any local-only, queued, or newer/changed games & purchases (including refunds) to Cloud Firestore
-        const currentQueue = readPendingCloudQueue();
-        const queuedGameSet = new Set(currentQueue.gameIds);
-        const queuedPurchaseSet = new Set(currentQueue.purchaseIds);
-
-        const cloudGameById = new Map(
-          cloudGames.filter((g) => !pendingDeleteSet.has(g.id)).map((g) => [g.id, g]),
-        );
-        const nextQueuedGames = new Set<string>();
-        const nextQueuedGamesById: Record<string, StudioGameRecord> = {};
-        for (const game of mergedGames) {
-          const remote = cloudGameById.get(game.id);
-          const localTs = Date.parse(game.updatedAt) || 0;
-          const remoteTs = remote ? Date.parse(remote.updatedAt) || 0 : 0;
-          if (!remote || queuedGameSet.has(game.id) || localTs > remoteTs) {
-            try {
-              await saveGameToCloud(game);
-            } catch {
-              nextQueuedGames.add(game.id);
-              nextQueuedGamesById[game.id] = game;
-            }
-          }
-        }
-
-        const cloudPurchaseById = new Map(cloudPurchases.map((p) => [p.id, p]));
-        const nextQueuedPurchases = new Set<string>();
-        const nextQueuedPurchasesById: Record<string, PurchaseLedgerRecord> = {};
-        for (const purchase of mergedPurchases) {
-          const remote = cloudPurchaseById.get(purchase.id);
-          const localTs = Date.parse(purchase.updatedAt || purchase.recordedAt) || 0;
-          const remoteTs = remote ? Date.parse(remote.updatedAt || remote.recordedAt) || 0 : 0;
-          const differsInFields = Boolean(
-            remote &&
-              (remote.status !== purchase.status ||
-                remote.gameId !== purchase.gameId ||
-                remote.customerEmail.toLowerCase() !== purchase.customerEmail.toLowerCase() ||
-                Boolean(remote.refundedAt) !== Boolean(purchase.refundedAt)),
-          );
-          if (!remote || queuedPurchaseSet.has(purchase.id) || differsInFields || localTs > remoteTs) {
-            try {
-              await savePurchaseToCloud(purchase);
-            } catch {
-              nextQueuedPurchases.add(purchase.id);
-              nextQueuedPurchasesById[purchase.id] = purchase;
-            }
-          }
-        }
-
-        writePendingCloudQueue({
-          gameIds: Array.from(nextQueuedGames),
-          deletedGameIds: currentQueue.deletedGameIds,
-          purchaseIds: Array.from(nextQueuedPurchases),
-          gamesById: nextQueuedGamesById,
-          purchasesById: nextQueuedPurchasesById,
-        });
-
-        // 4. Sync analytics bidirectionally (safe merge after restart + preserves post-reset baseline)
-        const aRes = await fetch('/api/studio/analytics', {
-          headers: {Authorization: `Bearer ${studioToken}`},
-        });
-        if (aRes.ok) {
-          const aJson = (await aRes.json()) as {analytics?: LiveAnalyticsSummary};
-          let latestAnalytics = aJson.analytics;
-          if (latestAnalytics) {
-            const cloudHasData = Boolean(
-              cloudAnalytics &&
-                (cloudAnalytics.lastUpdatedAt !== null ||
-                  cloudAnalytics.totals.pageViews > 0 ||
-                  cloudAnalytics.totals.gameViews > 0 ||
-                  cloudAnalytics.totals.checkoutClicks > 0 ||
-                  cloudAnalytics.totals.trailerPlays > 0 ||
-                  cloudAnalytics.totals.authorizedDownloads > 0 ||
-                  cloudAnalytics.recentEvents.length > 0),
-            );
-
-            if (cloudHasData && cloudAnalytics) {
-              const restoreRes = await fetch('/api/studio/analytics/restore', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${studioToken}`,
-                },
-                body: JSON.stringify({analytics: cloudAnalytics}),
-              });
-              if (restoreRes.ok) {
-                const restoredJson = (await restoreRes.json()) as {
-                  analytics?: LiveAnalyticsSummary;
-                };
-                if (restoredJson.analytics) {
-                  latestAnalytics = restoredJson.analytics;
-                }
-              }
-            }
-            setAnalyticsData(latestAnalytics);
-            await saveAnalyticsSnapshotToCloud(latestAnalytics);
-            cloudAnalyticsRestoredRef.current = true;
-          }
-        }
-
-        if ((syncData.mergedGamesCount ?? 0) > 0 || flushedAnyDeletes) {
-          await onRefreshCatalog();
-        }
-        const nowIso = new Date().toISOString();
-        setLastCloudSyncedAt(nowIso);
-        const remainingPending =
-          nextQueuedGames.size + currentQueue.deletedGameIds.length + nextQueuedPurchases.size;
-        if (remainingPending > 0) {
-          setCloudError(
-            `${remainingPending} item(s) could not finish syncing to Cloud Firestore. Click Sync Cloud Now to retry.`,
-          );
-        } else if (options?.manual) {
-          setStudioStatus(
-            `Cloud storage synced (${mergedGames.length} game listing${
-              mergedGames.length === 1 ? '' : 's'
-            } and ${mergedPurchases.length} purchase record${
-              mergedPurchases.length === 1 ? '' : 's'
-            } backed up to Firestore).`,
-          );
-        }
-      } catch (err) {
-        setCloudError(
-          err instanceof Error
-            ? `Cloud sync error: ${err.message}`
-            : 'Unable to sync studio data with Cloud Firestore.',
-        );
-      } finally {
-        setCloudSyncing(false);
-      }
-    },
-    [
-      studioToken,
-      onLogout,
-      onRefreshCatalog,
-      readPendingCloudQueue,
-      writePendingCloudQueue,
-    ],
-  );
-
-  const handleConnectCloudStorage = async () => {
-    setCloudError(null);
-    try {
-      const cred = await signInOwnerWithGoogle();
-      const email = (cred.user.email || '').toLowerCase();
-      if (!cred.user.emailVerified || !isOwnerEmail(email)) {
-        setCloudError(
-          `Signed in as ${cred.user.email || 'unknown'}. Persistent cloud storage requires an authorized studio owner Google account (${STUDIO_OWNER_CLOUD_EMAIL}).`,
-        );
-        return;
-      }
-      await syncStudioWithCloud({manual: true});
-    } catch (err) {
-      setCloudError(
-        err instanceof Error
-          ? `Google cloud sign-in did not complete: ${err.message}`
-          : 'Google cloud sign-in was cancelled.',
-      );
-    }
-  };
-
-  const handleDisconnectCloudStorage = async () => {
-    await signOutOwnerCloud();
-    autoCloudSyncedUidRef.current = null;
-    cloudAnalyticsRestoredRef.current = false;
-    setLastCloudSyncedAt(null);
-    setCloudCustomerCount(null);
-    setCustomerPageRows([]);
-    setCustomerCursorStack([null]);
-    setCustomerNextCursor(null);
-    setCustomerPageIndex(0);
-    setCustomerHasMore(false);
-    setStudioStatus('Disconnected Google Cloud Storage.');
-  };
-
   const handleResetAnalytics = async () => {
     if (!studioToken) return;
     setAnalyticsError(null);
-    let resetSnapshot: LiveAnalyticsSummary | null = null;
     try {
       const res = await fetch('/api/studio/analytics/reset', {
         method: 'POST',
-        headers: {Authorization: `Bearer ${studioToken}`},
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -877,48 +537,21 @@ export function OwnerStudioPage({
         setAnalyticsError(data.error || 'Could not reset analytics counters.');
         return;
       }
-      resetSnapshot = data.analytics;
       setAnalyticsData(data.analytics);
+      setStudioStatus('Live analytics counters reset to 0.');
     } catch {
       setAnalyticsError('Network error while resetting analytics.');
-      return;
     }
-
-    if (resetSnapshot && isVerifiedOwnerCloudUser()) {
-      try {
-        await saveAnalyticsSnapshotToCloud(resetSnapshot);
-        setLastCloudSyncedAt(new Date().toISOString());
-        setCloudError(null);
-      } catch (err) {
-        setCloudError(
-          err instanceof Error
-            ? `Analytics reset locally, but Cloud Firestore backup failed: ${err.message}`
-            : 'Analytics reset locally, but Cloud Firestore backup failed. Click Sync Cloud Now to retry.',
-        );
-        return;
-      }
-    }
-    setStudioStatus('Live analytics counters reset to 0.');
   };
 
   useEffect(() => {
     if (studioToken) {
       void fetchStudioData();
       void fetchAnalytics();
+      void fetchCustomers();
+      void fetchStorageStatus();
     }
-  }, [studioToken, fetchStudioData, fetchAnalytics]);
-
-  useEffect(() => {
-    if (
-      studioToken &&
-      cloudVerifiedOwner &&
-      cloudUser &&
-      autoCloudSyncedUidRef.current !== cloudUser.uid
-    ) {
-      autoCloudSyncedUidRef.current = cloudUser.uid;
-      void syncStudioWithCloud();
-    }
-  }, [studioToken, cloudVerifiedOwner, cloudUser, syncStudioWithCloud]);
+  }, [studioToken, fetchStudioData, fetchAnalytics, fetchCustomers, fetchStorageStatus]);
 
   useEffect(() => {
     if (studioToken && tab === 'analytics') {
@@ -936,10 +569,8 @@ export function OwnerStudioPage({
     try {
       const challengeRes = await fetch('/api/studio/webauthn/challenge', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({mode: 'register'}),
       });
       if (challengeRes.status === 401) {
@@ -1000,10 +631,8 @@ export function OwnerStudioPage({
 
       const regRes = await fetch('/api/studio/webauthn/register', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({
           challengeId: challengeData.challengeId,
           credentialId: bufferToBase64Url(cred.rawId),
@@ -1042,7 +671,8 @@ export function OwnerStudioPage({
     try {
       const res = await fetch(`/api/studio/webauthn/${encodeURIComponent(credentialId)}`, {
         method: 'DELETE',
-        headers: {Authorization: `Bearer ${studioToken}`},
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -1073,10 +703,8 @@ export function OwnerStudioPage({
     try {
       const res = await fetch('/api/studio/change-password', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({currentPassword, newPassword: nextPassword.trim()}),
       });
       if (res.status === 401) {
@@ -1167,8 +795,8 @@ export function OwnerStudioPage({
     setStudioStatus(null);
     try {
       const headers: Record<string, string> = {
+        ...ownerAuthHeaders(studioToken),
         'Content-Type': 'application/octet-stream',
-        Authorization: `Bearer ${studioToken}`,
         'X-Filename': file.name,
         'X-Publish': options?.publishNow ? 'true' : 'false',
       };
@@ -1182,6 +810,7 @@ export function OwnerStudioPage({
       const res = await fetch('/api/studio/pwa-zip', {
         method: 'POST',
         headers,
+        credentials: 'include',
         body: file,
       });
       if (res.status === 401) {
@@ -1198,11 +827,8 @@ export function OwnerStudioPage({
         return;
       }
 
-      let cloudSaved = false;
-      if (isVerifiedOwnerCloudUser()) {
-        cloudSaved = await pushGameToCloudWithQueue(data.game);
-      }
       await fetchStudioData();
+      await fetchStorageStatus();
       await onRefreshCatalog();
 
       if (options?.syncEditor) {
@@ -1230,11 +856,9 @@ export function OwnerStudioPage({
         })${
           data.game.status === 'published' ? ' — Published to storefront.' : ' — Saved as Draft.'
         }${
-          isVerifiedOwnerCloudUser()
-            ? cloudSaved
-              ? ' Saved to Cloud.'
-              : ' Cloud sync queued for retry.'
-            : ''
+          data.game.gcsObjectKey
+            ? ' Stored in Google Cloud Storage.'
+            : ' Stored locally on container disk (see Durable Storage status).'
         }`,
       );
     } catch {
@@ -1251,10 +875,8 @@ export function OwnerStudioPage({
     try {
       const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({status: nextStatus}),
       });
       if (res.status === 401) {
@@ -1263,16 +885,10 @@ export function OwnerStudioPage({
       }
       const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
       if (res.ok && data.game) {
-        let cloudSaved = false;
-        if (isVerifiedOwnerCloudUser()) {
-          cloudSaved = await pushGameToCloudWithQueue(data.game);
-        }
         await fetchStudioData();
         await onRefreshCatalog();
         setStudioStatus(
-          `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'}.${
-            isVerifiedOwnerCloudUser() && !cloudSaved ? ' (Cloud sync queued for retry.)' : ''
-          }`,
+          `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'}.`,
         );
       }
     } catch {
@@ -1287,7 +903,8 @@ export function OwnerStudioPage({
     try {
       const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
         method: 'DELETE',
-        headers: {Authorization: `Bearer ${studioToken}`},
+        headers: ownerAuthHeaders(studioToken),
+        credentials: 'include',
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -1296,9 +913,6 @@ export function OwnerStudioPage({
       if (!res.ok) {
         setStudioStatus(`Could not delete “${game.title}”.`);
         return;
-      }
-      if (isVerifiedOwnerCloudUser()) {
-        await deleteGameFromCloudWithQueue(game.id);
       }
       setConfirmDeleteGameId(null);
       if (form.id === game.id) {
@@ -1333,10 +947,8 @@ export function OwnerStudioPage({
 
       const res = await fetch('/api/studio/upload', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({filename: file.name, dataBase64: base64}),
       });
       if (res.status === 401) {
@@ -1420,10 +1032,8 @@ export function OwnerStudioPage({
         : '/api/studio/games';
       const res = await fetch(url, {
         method: isEdit ? 'PUT' : 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify(payload),
       });
       if (res.status === 401) {
@@ -1435,21 +1045,11 @@ export function OwnerStudioPage({
         setStudioStatus(data.error || 'Failed to save game.');
         return;
       }
-      let cloudSaved = false;
-      if (isVerifiedOwnerCloudUser()) {
-        cloudSaved = await pushGameToCloudWithQueue(data.game);
-      }
       await fetchStudioData();
       await onRefreshCatalog();
       setForm((prev) => ({...prev, id: data.game!.id, status: data.game!.status}));
       setStudioStatus(
-        `${data.game.status === 'published' ? 'Published' : 'Saved'} “${data.game.title}” (${data.game.status})${
-          isVerifiedOwnerCloudUser()
-            ? cloudSaved
-              ? ' & synced to Cloud Storage.'
-              : ' (Cloud sync queued for retry).'
-            : '.'
-        }`,
+        `${data.game.status === 'published' ? 'Published' : 'Saved'} “${data.game.title}” (${data.game.status}).`,
       );
     } catch {
       setStudioStatus('Network error while saving game.');
@@ -1465,10 +1065,8 @@ export function OwnerStudioPage({
     try {
       const res = await fetch('/api/studio/purchases', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({
           customerEmail: purchaseEmail,
           gameId: purchaseGameId,
@@ -1484,19 +1082,11 @@ export function OwnerStudioPage({
         setStudioStatus(data.error || 'Could not record purchase.');
         return;
       }
-      let cloudSaved = false;
-      if (data.purchase && isVerifiedOwnerCloudUser()) {
-        cloudSaved = await pushPurchaseToCloudWithQueue(data.purchase);
-      }
       setPurchaseEmail('');
       setPurchaseTxnId('');
       await fetchStudioData();
       void fetchAnalytics();
-      setStudioStatus(
-        `Purchase ledger entry added${
-          isVerifiedOwnerCloudUser() && !cloudSaved ? ' (Cloud sync queued for retry).' : '.'
-        }`,
-      );
+      setStudioStatus('Purchase ledger entry added.');
     } catch {
       setStudioStatus('Network error recording purchase.');
     }
@@ -1510,21 +1100,15 @@ export function OwnerStudioPage({
     try {
       const res = await fetch(`/api/studio/purchases/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${studioToken}`,
-        },
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
         body: JSON.stringify({status}),
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
         return;
       }
-      const data = (await res.json()) as {purchase?: PurchaseLedgerRecord};
       if (res.ok) {
-        if (data.purchase && isVerifiedOwnerCloudUser()) {
-          await pushPurchaseToCloudWithQueue(data.purchase);
-        }
         await fetchStudioData();
         void fetchAnalytics();
       }
@@ -1592,113 +1176,130 @@ export function OwnerStudioPage({
         </div>
       )}
 
-      {/* Office Cloud Persistent Storage Bar */}
+      {/* Durable Storage, Migration Readiness & Independent Backup Bar */}
       <section
-        aria-label="Office Cloud Persistent Storage"
-        className={`obsidian-surface rounded-2xl border px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-          cloudVerifiedOwner ? 'border-emerald-500/30' : 'border-amber-400/35'
+        aria-label="Durable Storage and Independent Backups"
+        className={`obsidian-surface rounded-2xl border px-5 py-4 space-y-4 ${
+          storageStatus?.durableReady ? 'border-emerald-500/35' : 'border-amber-400/35'
         }`}
       >
-        <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-          <div
-            className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-              cloudVerifiedOwner
-                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
-            }`}
-          >
-            {cloudVerifiedOwner ? (
-              <Cloud className="w-5 h-5" />
-            ) : (
-              <AlertCircle className="w-5 h-5" />
-            )}
-          </div>
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-white">
-              {cloudVerifiedOwner
-                ? 'Office Cloud Persistent Storage Active'
-                : 'Connect Google Cloud Storage to Save Games Permanently'}
-            </p>
-            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-              {cloudVerifiedOwner ? (
-                <>
-                  Signed in as{' '}
-                  <span className="font-mono text-emerald-300">{cloudUser?.email}</span>. Game
-                  listings, Payhip settings, purchase ledger, and analytics sync to Firestore across
-                  restarts.
-                  {lastCloudSyncedAt && (
-                    <span className="text-zinc-500 font-mono tabular-nums">
-                      {' '}
-                      · Synced {new Date(lastCloudSyncedAt).toLocaleTimeString()}
-                    </span>
-                  )}
-                  {cloudPendingCount > 0 && (
-                    <span className="text-amber-300 font-mono tabular-nums">
-                      {' '}
-                      · {cloudPendingCount} pending retry
-                    </span>
-                  )}
-                </>
-              ) : cloudUser ? (
-                <>
-                  Signed in as{' '}
-                  <span className="font-mono text-amber-300">{cloudUser.email}</span>. Sign in with{' '}
-                  <span className="font-mono text-zinc-200">{STUDIO_OWNER_CLOUD_EMAIL}</span> to
-                  persist Studio games and analytics to Cloud Firestore.
-                </>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+            <div
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                storageStatus?.durableReady
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
+              }`}
+            >
+              {storageStatus?.durableReady ? (
+                <Cloud className="w-5 h-5" />
               ) : (
-                <>
-                  Connect <span className="font-mono text-zinc-200">{STUDIO_OWNER_CLOUD_EMAIL}</span>{' '}
-                  so your uploaded games, Payhip links, purchase ledger, and live analytics survive
-                  restarts and stay synced everywhere.
-                </>
+                <AlertCircle className="w-5 h-5" />
               )}
-            </p>
-            {cloudError && <p className="mt-1.5 text-xs text-rose-300">{cloudError}</p>}
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white">
+                {storageStatus?.durableReady
+                  ? 'Durable Storage Active (Firestore + Google Cloud Storage)'
+                  : 'Ephemeral Container Fallback (.data/) — Durable Cloud Storage Pending'}
+              </p>
+              <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                {storageStatus?.summaryMessage ||
+                  'Checking Firestore and Google Cloud Storage readiness...'}
+                {storageStatus
+                  ? ` Local files: ${storageStatus.localUploadsCount} (${(
+                      storageStatus.localUploadsBytes /
+                      1024 /
+                      1024
+                    ).toFixed(2)} MB).`
+                  : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={storageLoading}
+              onClick={() => void fetchStorageStatus()}
+              className="min-h-[40px] px-3.5 rounded-full border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={migratingStorage}
+              onClick={() => void handleRunStorageMigration(true)}
+              className="min-h-[40px] px-3.5 rounded-full border border-sky-400/40 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>{migratingStorage ? 'Checking...' : 'Check Migration (Dry Run)'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={migratingStorage || !storageStatus?.durableReady}
+              onClick={() => void handleRunStorageMigration(false)}
+              title={
+                storageStatus?.durableReady
+                  ? 'Copy local uploads to GCS and sync metadata to Firestore without deleting originals'
+                  : 'Requires Firestore IAM & GCS_BUCKET_NAME before live migration can run'
+              }
+              className="min-h-[40px] px-3.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>Run Safe Migration</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={exportingBackup}
+              onClick={() => void handleExportIndependentBackup()}
+              className="gold-pill-button min-h-[40px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{exportingBackup ? 'Exporting...' : 'Download JSON Backup'}</span>
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {cloudVerifiedOwner ? (
-            <>
-              <button
-                type="button"
-                disabled={cloudSyncing}
-                onClick={() => void syncStudioWithCloud({manual: true})}
-                className={`min-h-[42px] px-4 rounded-full border text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                  cloudPendingCount > 0
-                    ? 'border-amber-400/50 bg-amber-400/15 hover:bg-amber-400/25 text-amber-200'
-                    : 'border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200'
-                }`}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${cloudSyncing ? 'animate-spin' : ''}`} />
-                <span>
-                  {cloudSyncing
-                    ? 'Syncing...'
-                    : cloudPendingCount > 0
-                      ? `Retry Cloud Sync (${cloudPendingCount})`
-                      : 'Sync Cloud Now'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDisconnectCloudStorage()}
-                className="min-h-[42px] px-3.5 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Disconnect
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleConnectCloudStorage()}
-              className="gold-pill-button min-h-[44px] px-5 rounded-full text-xs sm:text-sm font-extrabold text-[#07080A] inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Cloud className="w-4 h-4 shrink-0" />
-              <span>{cloudUser ? 'Switch Google Account' : 'Connect Google Cloud'}</span>
-            </button>
-          )}
-        </div>
+        {(storageStatus?.firestoreBlocker || storageStatus?.gcsBlocker || storageFeedback || migrationReport) && (
+          <div className="pt-3 border-t border-white/[0.07] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">
+                Firestore ({storageStatus?.firestoreProjectId || 'unconfigured'})
+              </p>
+              <p className={storageStatus?.firestoreAdminReachable ? 'text-emerald-300' : 'text-amber-300'}>
+                {storageStatus?.firestoreAdminReachable
+                  ? 'Reachable via Admin SDK'
+                  : storageStatus?.firestoreBlocker || 'Not reachable from runtime'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">
+                Google Cloud Storage ({storageStatus?.gcsBucketName || 'GCS_BUCKET_NAME unset'})
+              </p>
+              <p className={storageStatus?.gcsReachable ? 'text-emerald-300' : 'text-amber-300'}>
+                {storageStatus?.gcsReachable
+                  ? 'Bucket reachable & writable'
+                  : storageStatus?.gcsBlocker || 'Not configured'}
+              </p>
+            </div>
+            {storageFeedback && (
+              <div className="md:col-span-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3.5 py-2 text-amber-200">
+                {storageFeedback}
+              </div>
+            )}
+            {migrationReport && migrationReport.blockers.length > 0 && (
+              <div className="md:col-span-2 rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-3.5 py-2 text-rose-200">
+                Migration blockers: {migrationReport.blockers.join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Studio Navigation Bar + Highlighted Analytics & Library Link Controls */}
@@ -1781,11 +1382,9 @@ export function OwnerStudioPage({
           }}
           onSelectExistingGame={(game) => populateFormFromGame(game)}
           onSubmitGame={handleSaveGame}
-          onUploadCompleted={async (updatedGame) => {
-            if (updatedGame && isVerifiedOwnerCloudUser()) {
-              await pushGameToCloudWithQueue(updatedGame);
-            }
+          onUploadCompleted={async () => {
             await fetchStudioData();
+            await fetchStorageStatus();
             await onRefreshCatalog();
           }}
           onStatusMessage={setStudioStatus}
@@ -1806,8 +1405,8 @@ export function OwnerStudioPage({
           analyticsData={analyticsData}
           loading={analyticsLoading}
           error={analyticsError}
-          cloudConnected={cloudVerifiedOwner}
-          lastCloudSyncedAt={lastCloudSyncedAt}
+          cloudConnected={Boolean(storageStatus?.firestoreAdminReachable)}
+          lastCloudSyncedAt={lastBackupAt}
           onRefresh={() => void fetchAnalytics()}
           onReset={handleResetAnalytics}
         />
@@ -2063,11 +1662,6 @@ export function OwnerStudioPage({
           studioToken={studioToken}
           games={games}
           integrations={integrations}
-          onGameSaved={async (savedGame) => {
-            if (isVerifiedOwnerCloudUser()) {
-              await pushGameToCloudWithQueue(savedGame);
-            }
-          }}
           onRefreshAll={async () => {
             await fetchStudioData();
             await onRefreshCatalog();
@@ -2829,12 +2423,12 @@ export function OwnerStudioPage({
 
           const normalizedCustomerQuery = customerSearch.trim().toLowerCase();
           const filteredCustomers = normalizedCustomerQuery
-            ? customerPageRows.filter(
+            ? customers.filter(
                 (c) =>
                   c.email.toLowerCase().includes(normalizedCustomerQuery) ||
                   c.displayName.toLowerCase().includes(normalizedCustomerQuery),
               )
-            : customerPageRows;
+            : customers;
 
           return (
             <div className="space-y-6">
@@ -3000,174 +2594,146 @@ export function OwnerStudioPage({
                 )}
               </div>
 
-              {/* Paginated Verified Customer Accounts Directory (Firestore Cursor Pagination — No Cap) */}
+              {/* Server-Managed Registered Customer Accounts Directory */}
               <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
                 <div className="p-5 sm:p-6 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
                     <Users className="w-5 h-5 text-sky-400 shrink-0" />
                     <div>
                       <h3 className="font-display text-lg font-semibold text-white">
-                        Verified Customer Accounts
-                        {cloudCustomerCount !== null ? ` (${cloudCustomerCount})` : ''}
+                        Registered Customer Accounts ({customersTotalCount})
                       </h3>
                       <p className="text-xs text-zinc-400">
-                        Loaded in pages of 25 directly from Cloud Firestore with no account cap.
+                        Approve verification or revoke sessions independently from Owner Studio.
                       </p>
                     </div>
                   </div>
 
-                  {cloudVerifiedOwner && (
-                    <button
-                      type="button"
-                      disabled={customersLoading}
-                      onClick={() => void loadCustomerAccountsPage(0, null, [null])}
-                      className="min-h-[40px] px-3.5 rounded-xl border border-white/10 hover:border-sky-400/40 text-xs font-medium text-zinc-200 inline-flex items-center gap-2 cursor-pointer disabled:opacity-60 self-start sm:self-auto"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${customersLoading ? 'animate-spin' : ''}`} />
-                      <span>{customersLoading ? 'Loading...' : 'Refresh Directory'}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={customersLoading}
+                    onClick={() => void fetchCustomers()}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-white/10 hover:border-sky-400/40 text-xs font-medium text-zinc-200 inline-flex items-center gap-2 cursor-pointer disabled:opacity-60 self-start sm:self-auto"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${customersLoading ? 'animate-spin' : ''}`} />
+                    <span>{customersLoading ? 'Loading...' : 'Refresh Directory'}</span>
+                  </button>
                 </div>
 
-                {!cloudVerifiedOwner ? (
-                  <div className="p-6 text-xs text-zinc-400 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <span>
-                      Connect Google Cloud Owner Storage above ({STUDIO_OWNER_CLOUD_EMAIL}) to browse paginated customer accounts in Firestore.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleConnectCloudStorage()}
-                      className="min-h-[38px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs font-bold text-[#07080A] shrink-0 cursor-pointer"
-                    >
-                      Connect Google Cloud
-                    </button>
+                <div className="p-4 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="relative flex-1 max-w-sm">
+                    <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={customerSearch}
+                      onChange={(e) => setCustomerSearch(e.target.value)}
+                      placeholder="Filter by customer email or name..."
+                      className="w-full min-h-[40px] rounded-xl border border-white/10 bg-[#07080A] pl-10 pr-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+                  <span className="text-xs font-mono text-zinc-400 tabular-nums">
+                    Showing {filteredCustomers.length} of {customersTotalCount}
+                  </span>
+                </div>
+
+                {filteredCustomers.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-zinc-400">
+                    {customersLoading
+                      ? 'Loading registered customer accounts...'
+                      : customers.length === 0
+                        ? 'No registered customer accounts yet.'
+                        : 'No customers match your filter.'}
                   </div>
                 ) : (
-                  <>
-                    <div className="p-4 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="relative flex-1 max-w-sm">
-                        <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          type="search"
-                          value={customerSearch}
-                          onChange={(e) => setCustomerSearch(e.target.value)}
-                          placeholder="Filter current page by customer email or name..."
-                          className="w-full min-h-[40px] rounded-xl border border-white/10 bg-[#07080A] pl-10 pr-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
-                        />
-                      </div>
-                      <span className="text-xs font-mono text-zinc-400 tabular-nums">
-                        Page {customerPageIndex + 1} · {customerPageRows.length} on page
-                        {cloudCustomerCount !== null ? ` · ${cloudCustomerCount} total` : ''}
-                      </span>
-                    </div>
+                  <div className="divide-y divide-white/[0.07]">
+                    {filteredCustomers.map((c) => {
+                      const customerEmailLower = c.email.trim().toLowerCase();
+                      const customerOrders = purchases.filter(
+                        (p) => p.customerEmail.trim().toLowerCase() === customerEmailLower,
+                      );
+                      const verifiedCount = customerOrders.filter(
+                        (p) => p.status === 'verified',
+                      ).length;
+                      const refundedCount = customerOrders.filter(
+                        (p) => p.status === 'refunded',
+                      ).length;
+                      const busy = customerUpdatingUid === c.uid;
 
-                    {filteredCustomers.length === 0 ? (
-                      <div className="p-8 text-center text-sm text-zinc-400">
-                        {customersLoading
-                          ? 'Loading verified customer accounts...'
-                          : customerPageRows.length === 0
-                            ? 'No verified customer accounts recorded on this page yet.'
-                            : 'No customers on this page match your filter.'}
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-white/[0.07]">
-                        {filteredCustomers.map((c) => {
-                          const customerEmailLower = c.email.trim().toLowerCase();
-                          const customerOrders = purchases.filter(
-                            (p) => p.customerEmail.trim().toLowerCase() === customerEmailLower,
-                          );
-                          const verifiedCount = customerOrders.filter(
-                            (p) => p.status === 'verified',
-                          ).length;
-                          const refundedCount = customerOrders.filter(
-                            (p) => p.status === 'refunded',
-                          ).length;
-
-                          return (
-                            <div
-                              key={c.uid}
-                              className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                            >
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold text-white truncate">
-                                  {c.displayName || c.email}{' '}
-                                  <span className="text-xs font-mono font-normal text-sky-300">
-                                    ({c.email})
-                                  </span>
-                                </p>
-                                <p className="mt-0.5 text-xs font-mono text-zinc-400 truncate">
-                                  Provider: {c.authProvider} · Last Device:{' '}
-                                  {c.lastDevice || 'Web Browser'}
-                                  {c.lastSignInAt
-                                    ? ` · Last Sign-In: ${new Date(c.lastSignInAt).toLocaleDateString()}`
-                                    : ''}
-                                </p>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs font-mono">
-                                <span className="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
-                                  {verifiedCount} verified
+                      return (
+                        <div
+                          key={c.uid}
+                          className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="text-sm font-semibold text-white truncate">
+                                {c.displayName || c.email}{' '}
+                                <span className="text-xs font-mono font-normal text-sky-300">
+                                  ({c.email})
                                 </span>
-                                {refundedCount > 0 && (
-                                  <span className="px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300">
-                                    {refundedCount} refunded
-                                  </span>
-                                )}
-                              </div>
+                              </p>
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${
+                                  c.emailVerified
+                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                    : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
+                                }`}
+                              >
+                                {c.emailVerified ? 'Verified' : 'Awaiting Receipt/Approval'}
+                              </span>
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
+                            <p className="mt-0.5 text-xs font-mono text-zinc-400 truncate">
+                              Auth: {c.authProvider} · Passkeys: {c.passkeyCount ?? 0} · Device:{' '}
+                              {c.lastDevice || 'Web Browser'}
+                              {c.lastSignInAt
+                                ? ` · Last Sign-In: ${new Date(c.lastSignInAt).toLocaleDateString()}`
+                                : ''}
+                            </p>
+                          </div>
 
-                    {(customerPageIndex > 0 || customerHasMore) && (
-                      <div className="p-4 border-t border-white/[0.07] flex items-center justify-between gap-3">
-                        <button
-                          type="button"
-                          disabled={customerPageIndex === 0 || customersLoading}
-                          onClick={() => {
-                            const prevIdx = Math.max(0, customerPageIndex - 1);
-                            const prevCursor = customerCursorStack[prevIdx] ?? null;
-                            void loadCustomerAccountsPage(
-                              prevIdx,
-                              prevCursor,
-                              customerCursorStack.slice(0, prevIdx + 1),
-                            );
-                          }}
-                          className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <ChevronLeft className="w-3.5 h-3.5" />
-                          <span>Previous 25</span>
-                        </button>
-                        <span className="text-xs font-mono text-zinc-400 tabular-nums">
-                          Page {customerPageIndex + 1}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={!customerHasMore || !customerNextCursor || customersLoading}
-                          onClick={() => {
-                            if (!customerNextCursor) return;
-                            const nextIdx = customerPageIndex + 1;
-                            const nextStack = [
-                              ...customerCursorStack.slice(0, nextIdx),
-                              customerNextCursor,
-                            ];
-                            void loadCustomerAccountsPage(nextIdx, customerNextCursor, nextStack);
-                          }}
-                          className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <span>Next 25</span>
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-                  </>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
+                            <span className="font-mono px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
+                              {verifiedCount} verified
+                            </span>
+                            {refundedCount > 0 && (
+                              <span className="font-mono px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300">
+                                {refundedCount} refunded
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleUpdateCustomerRecord(c.uid, {
+                                  emailVerified: !c.emailVerified,
+                                })
+                              }
+                              className="min-h-[36px] px-3 rounded-lg border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              {c.emailVerified ? 'Unverify' : 'Approve Account'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleUpdateCustomerRecord(c.uid, {revokeSessions: true})
+                              }
+                              className="min-h-[36px] px-3 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-200 font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              Revoke Sessions
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </section>
             </div>
           );
         })()}
 
-      {/* TAB 4: Payhip Webhooks & Face ID Passkey Enrollment */}
+      {/* TAB 4: Security, Passkeys & Durable Storage Status */}
       {tab === 'security' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-4">
@@ -3178,7 +2744,7 @@ export function OwnerStudioPage({
               </h2>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Enroll a platform passkey on your iPhone or Mac. Only the public credential identifier is stored; biometric verification remains strictly inside your device’s Secure Enclave.
+              Enroll a platform passkey on your iPhone or Mac. Only the public credential SPKI key is stored and verified cryptographically; biometric verification remains strictly inside your device’s Secure Enclave.
             </p>
             <input
               type="text"
@@ -3278,17 +2844,37 @@ export function OwnerStudioPage({
                 </button>
               </form>
             )}
+
+            <div className="pt-4 border-t border-white/[0.08] space-y-2.5">
+              <p className="text-xs font-semibold text-white">Session Revocation</p>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Immediately invalidate every active Owner Studio session and cookie across all devices.
+              </p>
+              <button
+                type="button"
+                disabled={revokingAllSessions}
+                onClick={() => void handleRevokeAllOwnerSessions()}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-60 text-xs font-semibold text-rose-200 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>
+                  {revokingAllSessions
+                    ? 'Revoking All Sessions...'
+                    : 'Sign Out All Devices (Revoke Sessions)'}
+                </span>
+              </button>
+            </div>
           </section>
 
           <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-4">
             <div className="flex items-center gap-2.5">
               <ShieldCheck className="w-5 h-5 text-emerald-400" />
               <h2 className="font-display text-lg font-semibold text-white">
-                Payhip Checkout &amp; Owner External Storage
+                Payhip Checkout &amp; Durable Storage
               </h2>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks (no Payhip API key or signing secret required). Store all game ZIP/PWA archives in your external storage (<span className="font-mono text-zinc-200">OWNER_STORAGE_BASE_URL</span>, <span className="font-mono text-zinc-200">OWNER_STORAGE_SIGNING_SECRET</span>).
+              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks. Game ZIP packages belong in private Google Cloud Storage (<span className="font-mono text-zinc-200">GCS_BUCKET_NAME</span>) or signed external storage (<span className="font-mono text-zinc-200">OWNER_STORAGE_BASE_URL</span>).
             </p>
             <dl className="divide-y divide-white/[0.07] text-xs">
               <div className="py-3 flex justify-between gap-4">
@@ -3318,9 +2904,39 @@ export function OwnerStudioPage({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Webhook Protection Mode</dt>
-                <dd className="text-sky-300 text-right">
-                  Payload, Replay &amp; Product Match (No API Key Signature)
+                <dt className="text-zinc-400">Owner Studio Auth</dt>
+                <dd className="text-emerald-400 font-medium text-right">
+                  Scrypt Passcode + WebAuthn Passkeys (owner_studio)
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Customer Authentication</dt>
+                <dd className="text-emerald-400 font-medium text-right">
+                  Scrypt Passcodes + Face ID Passkeys (customer)
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Firestore Metadata Store</dt>
+                <dd
+                  className={
+                    storageStatus?.firestoreAdminReachable ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
+                  }
+                >
+                  {storageStatus?.firestoreAdminReachable
+                    ? 'Connected (Admin SDK)'
+                    : 'Configured (Pending IAM Access)'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Google Cloud Storage Bucket</dt>
+                <dd
+                  className={
+                    storageStatus?.gcsReachable ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
+                  }
+                >
+                  {storageStatus?.gcsReachable
+                    ? storageStatus.gcsBucketName
+                    : 'Staged (Pending Bucket & IAM)'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
@@ -3335,39 +2951,9 @@ export function OwnerStudioPage({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Storage Signing Secret</dt>
-                <dd className={integrations?.externalStorageSigningConfigured ? 'text-emerald-400' : 'text-amber-300'}>
-                  {integrations?.externalStorageSigningConfigured ? 'Configured on Server' : 'Not Configured'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
                 <dt className="text-zinc-400">WebAuthn RP ID</dt>
                 <dd className={integrations?.studioPasskeyRpConfigured ? 'text-emerald-400' : 'text-amber-300'}>
-                  {integrations?.studioPasskeyRpConfigured ? 'Configured on Server' : 'Using Preview Host'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Customer Authentication</dt>
-                <dd className={integrations?.customerAuthConfigured ? 'text-emerald-400 font-medium text-right' : 'text-amber-300 text-right'}>
-                  {integrations?.customerAuthConfigured
-                    ? 'Firebase Auth (Google Live · Enable Email/Password in Console)'
-                    : 'Not Configured'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Email Verification &amp; Recovery</dt>
-                <dd className={integrations?.customerEmailVerificationRequired ? 'text-emerald-400' : 'text-amber-300'}>
-                  {integrations?.customerEmailVerificationRequired
-                    ? 'Enforced on Server & Firestore'
-                    : 'Pending'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Customer Cloud Records</dt>
-                <dd className={integrations?.customerCloudProfilesEnabled ? 'text-emerald-400' : 'text-amber-300'}>
-                  {integrations?.customerCloudProfilesEnabled
-                    ? `Firestore /customers${cloudCustomerCount !== null ? ` (${cloudCustomerCount} Verified)` : ''}`
-                    : 'Not Configured'}
+                  {integrations?.studioPasskeyRpConfigured ? 'Configured on Server' : 'Using Request Host'}
                 </dd>
               </div>
             </dl>

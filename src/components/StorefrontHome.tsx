@@ -126,7 +126,7 @@ export function StorefrontHome({
               Your official game releases will appear here.
             </h1>
             <p className="mt-4 text-sm sm:text-base text-zinc-400 leading-relaxed">
-              No games are currently published in the store. Sign in to Owner Studio to upload and publish your games, or sign in with your customer Google account to access your Library.
+              No games are currently published in the store. Sign in to Owner Studio to upload and publish your games, or sign in with your customer account to access your Library.
             </p>
             <div className="mt-7 flex flex-wrap items-center gap-3">
               <button
@@ -354,7 +354,7 @@ export function StorefrontHome({
                 Secure Payhip checkout with instant cross-device Library access.
               </h2>
               <p className="mt-2.5 text-sm text-zinc-400 leading-relaxed max-w-2xl">
-                Every Adventure Forge title includes authorized owner-storage downloads across iPhone, iPad, Android, Windows, Mac, and Xbox—unlocked automatically after Google sign-in and Payhip checkout verification.
+                Every Adventure Forge title includes authorized owner-storage downloads across iPhone, iPad, Android, Windows, Mac, and Xbox—unlocked automatically after customer account sign-in and Payhip checkout verification.
               </p>
             </div>
 
