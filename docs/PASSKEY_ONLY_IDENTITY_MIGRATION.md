@@ -121,7 +121,7 @@ The following details were confirmed directly in the current branch and must be 
 - `package.json` defines `build` as `vite build`; `server.ts` is a separate Express/Node server started by `tsx server.ts` or `node server.ts`.
 - `server.ts` uses Node filesystem persistence (`.data/store.json`, backups, and uploads), Node crypto APIs, Express middleware, and in-memory challenge/session maps.
 - The repository root listing contains no `wrangler.toml`, `wrangler.jsonc`, or Worker entrypoint/adapter. The live storefront is on Cloudflare Workers, but the repository alone does not identify how its `/api/*` requests are currently served.
-- A Cloudflare pull-request build comment for commit `9be1086` reported **Failed / Not deployed**. The preview must be made buildable and its logs understood before treating any branch change as deployable.
+- The owner has confirmed that the Cloudflare deployments are successful. Do not treat the earlier build-status interpretation as a deployment blocker. Continue to verify the actual production API routing and storage bindings independently; a successful static storefront deployment does not, by itself, prove that the Express API routes or durable identity storage are connected.
 - Therefore, do not put customer identities or passkey records into the current filesystem/in-memory store and assume they will persist on Cloudflare Workers. First establish the actual persistent backend available to this Worker (for example, an existing supported database binding) and the secure route from that backend to the existing Firestore database.
 
 ### Implementation order after the audit
