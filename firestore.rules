@@ -32,7 +32,7 @@ service cloud.firestore {
         (
           ('email' in request.auth.token) &&
           request.auth.token.email is string &&
-          request.auth.token.email.lower() == 'tyroxmadethis@gmail.com'
+          request.auth.token.email.lower() in ['glennbucky@gmail.com', 'tyroxmadethis@gmail.com']
         ) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );

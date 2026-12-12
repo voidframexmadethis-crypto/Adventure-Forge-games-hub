@@ -34,6 +34,7 @@ import {
   handleFirestoreError,
   OperationType,
   STUDIO_OWNER_CLOUD_EMAIL,
+  isOwnerEmail,
 } from '../firebase.ts';
 
 function clampString(val: unknown, maxLen: number): string {
@@ -51,7 +52,7 @@ function timestampToIso(val: unknown): string {
 export function isVerifiedOwnerCloudUser(): boolean {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return false;
-  return (user.email || '').toLowerCase() === STUDIO_OWNER_CLOUD_EMAIL;
+  return isOwnerEmail(user.email);
 }
 
 export async function fetchPublicGamesFromCloud(): Promise<PublicGameListing[]> {

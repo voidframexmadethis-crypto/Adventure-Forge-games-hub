@@ -287,7 +287,7 @@ export function StudioPayhipConfigSection({
   return (
     <div className="space-y-6">
       {/* 1. Payhip Webhook Connection & Payload Validation */}
-      <section className="rounded-3xl border border-white/[0.08] bg-[#0E1116] p-5 sm:p-8 space-y-6">
+      <section className="obsidian-surface rounded-3xl border border-amber-400/20 p-5 sm:p-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-1.5">
             <p className="text-xs font-medium text-amber-300 flex items-center gap-1.5">
@@ -459,7 +459,7 @@ export function StudioPayhipConfigSection({
           <button
             type="button"
             onClick={() => setShowAddForm((prev) => !prev)}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
+            className="gold-pill-button min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full px-5 text-sm font-extrabold text-[#07080A] transition-all whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
           >
             <Plus className="w-4 h-4 shrink-0" />
             <span>{showAddForm ? 'Hide New Game Form' : 'New Game Payhip Config'}</span>
@@ -470,7 +470,7 @@ export function StudioPayhipConfigSection({
         {showAddForm && (
           <form
             onSubmit={handleCreateGameConfig}
-            className="rounded-3xl border border-emerald-500/30 bg-[#0E1116] p-5 sm:p-7 space-y-5"
+            className="obsidian-surface rounded-3xl border border-amber-400/30 p-5 sm:p-7 space-y-5"
           >
             <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
               <div>
@@ -493,7 +493,7 @@ export function StudioPayhipConfigSection({
                   onChange={(e) =>
                     setNewGameDraft({...newGameDraft, title: e.target.value})
                   }
-                  placeholder="e.g. Greasing Gears"
+                  placeholder="Enter your game title"
                   className="w-full min-h-[48px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-base sm:text-sm text-white focus:outline-none focus:border-emerald-400"
                 />
               </div>
@@ -605,7 +605,7 @@ export function StudioPayhipConfigSection({
                 <form
                   key={game.id}
                   onSubmit={(e) => void handleSaveGameConfig(e, game)}
-                  className="rounded-3xl border border-white/[0.08] bg-[#0E1116] p-5 sm:p-7 space-y-5"
+                  className="obsidian-surface rounded-3xl border border-white/[0.09] p-5 sm:p-7 space-y-5"
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
                     <div className="min-w-0">
@@ -756,7 +756,7 @@ export function StudioPayhipConfigSection({
                     <button
                       type="submit"
                       disabled={savingGameId === game.id}
-                      className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-6 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="gold-pill-button min-h-[48px] inline-flex items-center justify-center gap-2 rounded-full disabled:opacity-60 px-6 text-sm font-extrabold text-[#07080A] transition-all whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Save className="w-4 h-4 shrink-0" />
                       <span>

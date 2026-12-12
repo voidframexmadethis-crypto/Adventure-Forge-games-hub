@@ -130,10 +130,10 @@ export function CustomerLibraryPage({
     <div className="space-y-8">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-emerald-400">
+          <p className="text-xs font-semibold text-amber-300">
             Cross-Device Downloads &amp; Verified Library Delivery
           </p>
-          <h1 className="mt-1 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white">
+          <h1 className="mt-1 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
             My Library
           </h1>
           <p className="mt-2 text-sm text-zinc-400 max-w-2xl">
@@ -147,7 +147,7 @@ export function CustomerLibraryPage({
               type="button"
               disabled={purchasesLoading}
               onClick={() => void onRefreshCustomer()}
-              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] px-4 text-xs sm:text-sm font-medium text-zinc-200 transition-colors cursor-pointer disabled:opacity-60"
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.04] hover:border-amber-400/40 px-4 text-xs sm:text-sm font-medium text-zinc-200 transition-colors cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-4 h-4 ${purchasesLoading ? 'animate-spin' : ''}`} />
               <span>{purchasesLoading ? 'Syncing...' : 'Sync Purchases'}</span>
@@ -156,7 +156,7 @@ export function CustomerLibraryPage({
           <button
             type="button"
             onClick={onOpenAccount}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-5 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="gold-pill-button min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full px-5 text-sm font-extrabold text-[#07080A] transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <UserCheck className="w-4 h-4 shrink-0" />
             <span>{isSignedIn ? 'Manage Account' : 'Customer Sign In'}</span>
@@ -166,13 +166,13 @@ export function CustomerLibraryPage({
 
       {/* Unauthenticated Gate */}
       {!isSignedIn && (
-        <div className="rounded-3xl border border-amber-400/25 bg-[#0E1116] p-6 sm:p-8">
+        <div className="obsidian-surface rounded-3xl border border-amber-400/30 p-6 sm:p-8">
           <div className="flex items-start gap-4">
-            <div className="w-11 h-11 rounded-2xl border border-amber-400/25 bg-amber-400/10 flex items-center justify-center shrink-0">
+            <div className="w-11 h-11 rounded-2xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center shrink-0">
               <Lock className="w-5 h-5 text-amber-300" />
             </div>
             <div className="space-y-2">
-              <h2 className="font-display text-xl font-semibold text-white">
+              <h2 className="font-display text-xl font-bold text-white">
                 Sign In to Access Your Purchased Games
               </h2>
               <p className="text-sm text-zinc-300 leading-relaxed max-w-2xl">
@@ -182,14 +182,14 @@ export function CustomerLibraryPage({
                 <button
                   type="button"
                   onClick={onOpenAccount}
-                  className="min-h-[48px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold text-white transition-colors cursor-pointer"
+                  className="gold-pill-button min-h-[48px] px-6 rounded-full text-sm font-extrabold text-[#07080A] transition-all cursor-pointer"
                 >
                   Sign In / Create Account
                 </button>
                 <button
                   type="button"
                   onClick={onBrowseDiscover}
-                  className="min-h-[48px] px-5 rounded-xl border border-white/10 hover:border-sky-400/40 text-sm font-medium text-zinc-300 hover:text-sky-300 transition-colors cursor-pointer"
+                  className="min-h-[48px] px-5 rounded-full border border-white/15 bg-white/[0.04] hover:border-amber-400/40 text-sm font-medium text-zinc-300 hover:text-amber-200 transition-colors cursor-pointer"
                 >
                   Browse Storefront Catalog
                 </button>
@@ -354,7 +354,7 @@ export function CustomerLibraryPage({
                 Verifying your Payhip purchases...
               </div>
             ) : unlockedGames.length === 0 ? (
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-8 text-center space-y-4">
+              <div className="obsidian-surface rounded-3xl border border-white/[0.08] p-8 text-center space-y-4">
                 <p className="text-base font-semibold text-white">
                   No verified game purchases found for {customerUser?.email} yet
                 </p>
@@ -365,21 +365,21 @@ export function CustomerLibraryPage({
                   <button
                     type="button"
                     onClick={onBrowseDiscover}
-                    className="min-h-[44px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold text-white cursor-pointer"
+                    className="gold-pill-button min-h-[44px] px-6 rounded-full text-sm font-extrabold text-[#07080A] cursor-pointer"
                   >
                     Discover Games
                   </button>
                   <button
                     type="button"
                     onClick={onOpenAccount}
-                    className="min-h-[44px] px-5 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-sm font-medium text-zinc-200 cursor-pointer"
+                    className="min-h-[44px] px-5 rounded-full border border-white/15 bg-white/5 hover:border-amber-400/40 text-sm font-medium text-zinc-200 cursor-pointer"
                   >
                     View Purchase History
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="divide-y divide-white/[0.07] rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
+              <div className="divide-y divide-white/[0.07] obsidian-surface rounded-3xl border border-white/[0.08] overflow-hidden">
                 {unlockedGames.map((game) => {
                   const tested = Array.isArray(game.testedInstallPlatforms)
                     ? game.testedInstallPlatforms
@@ -402,7 +402,7 @@ export function CustomerLibraryPage({
                             <button
                               type="button"
                               onClick={() => onSelectGame(game.id)}
-                              className="font-display text-lg font-bold text-white hover:text-sky-300 transition-colors text-left truncate block cursor-pointer"
+                              className="font-display text-lg font-bold text-white hover:text-amber-300 transition-colors text-left truncate block cursor-pointer"
                             >
                               {game.title}
                             </button>
@@ -423,7 +423,7 @@ export function CustomerLibraryPage({
                           <button
                             type="button"
                             onClick={() => setExpandedInstallId(isExpanded ? null : game.id)}
-                            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl border border-white/10 hover:border-sky-400/40 text-xs font-semibold text-zinc-200 hover:text-white cursor-pointer"
+                            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-full border border-white/15 hover:border-amber-400/45 text-xs font-semibold text-zinc-200 hover:text-amber-200 cursor-pointer"
                           >
                             <span>Install Guide</span>
                             {isExpanded ? (
@@ -437,7 +437,7 @@ export function CustomerLibraryPage({
                             type="button"
                             disabled={downloadingId === game.id}
                             onClick={() => void handleAuthorizedDownload(game)}
-                            className="min-h-[44px] inline-flex items-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-bold text-white cursor-pointer transition-colors"
+                            className="gold-pill-button min-h-[44px] inline-flex items-center gap-2 px-5 rounded-full disabled:opacity-60 text-xs font-extrabold text-[#07080A] cursor-pointer transition-all"
                           >
                             <Download className="w-4 h-4 shrink-0" />
                             <span>

@@ -1,4 +1,5 @@
 import {useRef, useState} from 'react';
+import {motion} from 'motion/react';
 import {ArrowRight, Film, Play, X} from 'lucide-react';
 import type {PublicGameListing} from '../../shared/types.ts';
 import {reportAnalyticsEvent} from '../lib/analytics.ts';
@@ -14,10 +15,18 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
   const playedTrailersRef = useRef<Set<string>>(new Set());
 
   return (
-    <div className="space-y-8">
+    <motion.div
+      initial={{opacity: 0, y: 8}}
+      animate={{opacity: 1, y: 0}}
+      transition={{duration: 0.3, ease: [0.22, 1, 0.36, 1]}}
+      className="space-y-8"
+    >
       <div>
-        <p className="text-xs font-medium text-sky-400">Cinematics & Previews</p>
-        <h1 className="mt-1 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white">
+        <p className="text-xs font-semibold text-amber-300 inline-flex items-center gap-1.5">
+          <Film className="w-3.5 h-3.5" />
+          <span>Cinematics &amp; Gameplay Reels</span>
+        </p>
+        <h1 className="mt-1 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
           Game Trailers
         </h1>
         <p className="mt-2 text-sm text-zinc-400 max-w-2xl">
@@ -26,7 +35,7 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
       </div>
 
       {games.length === 0 ? (
-        <div className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-10 text-center">
+        <div className="obsidian-surface rounded-3xl border border-white/[0.08] p-10 text-center">
           <p className="font-display text-lg font-semibold text-white">
             No game trailers uploaded yet
           </p>
@@ -36,80 +45,80 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {games.map((game) => {
-          const hasVideo = Boolean(game.trailerUrl.trim());
-          return (
-            <article
-              key={game.id}
-              className="rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden flex flex-col"
-            >
-              <div className="relative aspect-video w-full bg-[#151921] overflow-hidden group">
-                <ResilientImage
-                  src={game.trailerPoster || game.heroImage}
-                  alt={`${game.title} trailer preview`}
-                  fallbackTitle={game.title}
-                  className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
-                <button
-                  type="button"
-                  onClick={() => setActiveTrailerGame(game)}
-                  aria-label={`Preview trailer for ${game.title}`}
-                  className="absolute inset-0 flex flex-col items-center justify-center gap-3 cursor-pointer"
-                >
-                  <span className="w-14 h-14 rounded-full border border-white/25 bg-black/65 backdrop-blur-md flex items-center justify-center text-white group-hover:bg-emerald-600 group-hover:border-emerald-400 transition-colors">
-                    <Play className="w-6 h-6 ml-0.5" />
-                  </span>
-                  <span className="text-xs font-medium text-zinc-200 px-3 py-1 rounded-lg bg-black/60 backdrop-blur-sm">
-                    {hasVideo ? 'Play Trailer Video' : 'Preview Trailer Stage (Upload in Studio)'}
-                  </span>
-                </button>
-              </div>
-
-              <div className="p-5 flex items-center justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-xs text-zinc-400">
-                    <span>{game.category}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{hasVideo ? 'Video Ready' : 'Trailer Slot Ready'}</span>
-                  </div>
-                  <h2 className="mt-1 font-display text-lg font-semibold text-white truncate">
-                    {game.title}
-                  </h2>
+          {games.map((game) => {
+            const hasVideo = Boolean(game.trailerUrl.trim());
+            return (
+              <article
+                key={game.id}
+                className="obsidian-card-depth rounded-2xl border border-white/[0.09] overflow-hidden flex flex-col"
+              >
+                <div className="relative aspect-video w-full bg-[#121620] overflow-hidden group">
+                  <ResilientImage
+                    src={game.trailerPoster || game.heroImage}
+                    alt={`${game.title} trailer preview`}
+                    fallbackTitle={game.title}
+                    className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                  <button
+                    type="button"
+                    onClick={() => setActiveTrailerGame(game)}
+                    aria-label={`Preview trailer for ${game.title}`}
+                    className="absolute inset-0 flex flex-col items-center justify-center gap-3 cursor-pointer"
+                  >
+                    <span className="w-15 h-15 rounded-full border border-amber-300/60 bg-black/65 backdrop-blur-md flex items-center justify-center text-amber-300 group-hover:bg-amber-400 group-hover:text-[#07080A] transition-all shadow-[0_0_24px_-4px_rgba(245,196,81,0.5)]">
+                      <Play className="w-6 h-6 ml-0.5" />
+                    </span>
+                    <span className="text-xs font-semibold text-zinc-100 px-3.5 py-1.5 rounded-full border border-white/15 bg-black/65 backdrop-blur-sm">
+                      {hasVideo ? 'Play Trailer Video' : 'Preview Trailer Stage'}
+                    </span>
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => onSelectGame(game.id)}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-white/10 hover:border-sky-400/40 text-xs font-medium text-zinc-200 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <span>Game Page</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </article>
-          );
-        })}
+                <div className="p-5 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs text-zinc-400">
+                      <span className="text-amber-300 font-medium">{game.category}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{hasVideo ? 'Video Ready' : 'Poster Preview'}</span>
+                    </div>
+                    <h2 className="mt-1 font-display text-lg font-bold text-white truncate">
+                      {game.title}
+                    </h2>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onSelectGame(game.id)}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-4 rounded-full border border-amber-400/35 hover:border-amber-300 hover:bg-amber-400/10 text-xs font-semibold text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>Game Page</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
 
       {/* Theater Modal */}
       {activeTrailerGame && (
         <div
-          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
           aria-label={`${activeTrailerGame.title} trailer player`}
           onClick={() => setActiveTrailerGame(null)}
         >
           <div
-            className="w-full max-w-4xl rounded-2xl border border-white/10 bg-[#0E1116] overflow-hidden shadow-2xl"
+            className="w-full max-w-4xl rounded-3xl border border-amber-400/30 bg-[#0C0F16] overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.08]">
               <div className="flex items-center gap-2.5 min-w-0">
-                <Film className="w-4 h-4 text-sky-400 shrink-0" />
-                <span className="font-display text-base font-semibold text-white truncate">
+                <Film className="w-4 h-4 text-amber-300 shrink-0" />
+                <span className="font-display text-base font-bold text-white truncate">
                   {activeTrailerGame.title} — Trailer Showcase
                 </span>
               </div>
@@ -152,13 +161,13 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
                   fallbackTitle={activeTrailerGame.title}
                   className="absolute inset-0 w-full h-full object-cover opacity-30"
                 />
-                <div className="relative z-10 max-w-md rounded-2xl border border-white/10 bg-[#0E1116]/90 backdrop-blur-md p-6">
-                  <p className="text-xs font-medium text-amber-300">Trailer Media Not Attached Yet</p>
+                <div className="relative z-10 max-w-md rounded-2xl border border-amber-400/25 bg-[#0D1017]/90 backdrop-blur-md p-6">
+                  <p className="text-xs font-semibold text-amber-300">Trailer Media Not Attached Yet</p>
                   <h3 className="mt-2 font-display text-xl font-bold text-white">
                     {activeTrailerGame.title}
                   </h3>
                   <p className="mt-2 text-sm text-zinc-300 leading-relaxed">
-                    Upload an MP4 or WebM trailer file (or paste a hosted video URL) inside Owner Studio to stream this title’s trailer directly in the theater.
+                    Upload an MP4 or WebM trailer inside Owner Studio Uploader to stream gameplay footage here.
                   </p>
                   <button
                     type="button"
@@ -167,7 +176,7 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
                       setActiveTrailerGame(null);
                       onSelectGame(id);
                     }}
-                    className="mt-5 min-h-[44px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold text-white cursor-pointer"
+                    className="gold-pill-button mt-5 min-h-[44px] px-5 rounded-full text-sm font-bold text-[#07080A] cursor-pointer"
                   >
                     Open Game Page
                   </button>
@@ -177,6 +186,6 @@ export function TrailersPage({games, onSelectGame}: TrailersPageProps) {
           </div>
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }

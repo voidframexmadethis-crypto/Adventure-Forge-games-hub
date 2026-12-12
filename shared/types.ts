@@ -132,6 +132,8 @@ export interface IntegrationReadiness {
   customerCloudProfilesEnabled?: boolean;
   studioEnvOverride: boolean;
   studioPasswordConfigured: boolean;
+  studioGoogleAuthConfigured?: boolean;
+  authorizedOwnerGoogleEmails?: string[];
 }
 
 export type AnalyticsEventType =

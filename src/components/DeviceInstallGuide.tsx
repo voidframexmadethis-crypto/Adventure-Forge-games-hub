@@ -157,22 +157,22 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
   return (
     <section
       aria-label={`Device download and installation guide for ${game.title}`}
-      className={`rounded-2xl border border-white/[0.08] bg-[#0E1116] ${
+      className={`obsidian-surface rounded-3xl border border-white/[0.09] ${
         compact ? 'p-4 sm:p-5 space-y-4' : 'p-6 sm:p-8 space-y-5'
       }`}
     >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div>
-          <p className="text-xs font-medium text-sky-400">Device Installation & PWA Guide</p>
+          <p className="text-xs font-semibold text-amber-300">Device Installation &amp; PWA Guide</p>
           <h3
-            className={`mt-1 font-display font-semibold text-white ${
+            className={`mt-1 font-display font-bold text-white ${
               compact ? 'text-base' : 'text-xl'
             }`}
           >
-            Platform-Specific Download & Install Instructions
+            Platform-Specific Download &amp; Install Instructions
           </h3>
         </div>
-        <span className="text-xs text-zinc-400">
+        <span className="text-xs font-mono text-zinc-400 tabular-nums">
           Tested on {testedPlatforms.length} of 6 platforms
         </span>
       </div>
@@ -190,10 +190,10 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
               role="tab"
               aria-selected={selected}
               onClick={() => setSelectedPlatform(spec.key)}
-              className={`min-h-[44px] px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              className={`min-h-[44px] px-2.5 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                 selected
-                  ? 'border-sky-400/60 bg-sky-500/15 text-white'
-                  : 'border-white/10 bg-[#07080A] text-zinc-400 hover:text-white hover:border-white/20'
+                  ? 'border-amber-400/70 bg-amber-400/15 text-amber-200 shadow-[0_0_16px_-6px_rgba(245,196,81,0.45)]'
+                  : 'border-white/10 bg-[#07080A] text-zinc-400 hover:text-white hover:border-amber-400/35'
               }`}
             >
               <Icon
@@ -209,7 +209,7 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
 
       {/* Strict Tested-Platform Gate */}
       {isPlatformTested ? (
-        <div className="rounded-xl border border-emerald-500/25 bg-[#07080A] p-4 sm:p-5 space-y-3">
+        <div className="rounded-2xl border border-emerald-500/25 bg-[#07080A] p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-semibold text-emerald-300 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -235,8 +235,8 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
           </ol>
 
           {isPwaPackage && activeSpec.pwaStep && (
-            <div className="mt-3 pt-3 border-t border-white/[0.07] flex items-start gap-2.5 text-xs text-sky-200">
-              <Share className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+            <div className="mt-3 pt-3 border-t border-white/[0.07] flex items-start gap-2.5 text-xs text-amber-200">
+              <Share className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
               <p className="leading-relaxed">
                 <span className="font-semibold text-white">Add to Home Screen / PWA: </span>
                 {activeSpec.pwaStep}

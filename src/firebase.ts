@@ -3,16 +3,18 @@ import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import type {User} from 'firebase/auth';
+import type {User, UserCredential} from 'firebase/auth';
 import {doc, getDocFromServer, getFirestore} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -23,15 +25,24 @@ export const db = getFirestore(app, (firebaseConfig as {firestoreDatabaseId?: st
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({prompt: 'select_account'});
-googleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
-googleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
-googleProvider.addScope('https://www.googleapis.com/auth/gmail.addons.current.message.readonly');
 
 if (typeof window !== 'undefined') {
   void setPersistence(auth, browserLocalPersistence).catch(() => undefined);
 }
 
-export const STUDIO_OWNER_CLOUD_EMAIL = 'tyroxmadethis@gmail.com';
+export const AUTHORIZED_STUDIO_OWNER_EMAILS = [
+  'glennbucky@gmail.com',
+  'tyroxmadethis@gmail.com',
+];
+
+export const STUDIO_OWNER_CLOUD_EMAIL = 'glennbucky@gmail.com';
+export const ACTIVE_FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+
+export function isOwnerEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return AUTHORIZED_STUDIO_OWNER_EMAILS.includes(normalized);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -102,9 +113,22 @@ export function formatFirebaseAuthError(error: unknown): string {
     error && typeof error === 'object' && 'code' in error
       ? String((error as {code?: unknown}).code || '')
       : '';
+  const hostname =
+    typeof window !== 'undefined' && window.location?.hostname
+      ? window.location.hostname
+      : 'this domain';
+
   switch (code) {
+    case 'auth/unauthorized-domain':
+      return `Google Sign-In was blocked for "${hostname}" on Firebase project "${firebaseConfig.projectId || 'unknown'}". Hard-refresh this page to clear any cached bundle, or verify "${hostname}" is listed in Firebase Console → Authentication → Settings → Authorized domains.`;
+    case 'auth/operation-not-allowed':
+      return 'This sign-in provider is not enabled yet in Firebase Console (Authentication → Sign-in method). Enable Google Sign-In in Firebase Console.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in method. Sign in with that method first.';
+    case 'auth/user-disabled':
+      return 'This Google account has been disabled in Firebase Authentication.';
     case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Try signing in or using Password Recovery.';
+      return 'An account with this email already exists. Try signing in instead.';
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/weak-password':
@@ -112,25 +136,72 @@ export function formatFirebaseAuthError(error: unknown): string {
     case 'auth/user-not-found':
     case 'auth/wrong-password':
     case 'auth/invalid-credential':
-      return 'Invalid email or password. Please verify your credentials or reset your password.';
+      return 'Invalid credentials. Please verify your email or use Continue with Google.';
     case 'auth/too-many-requests':
       return 'Too many attempts. Please wait a few minutes before trying again.';
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
       return 'Google Sign-In window was closed before completing authentication.';
     case 'auth/popup-blocked':
-      return 'Sign-in popup was blocked by your browser. Allow popups for this site and try again.';
-    case 'auth/operation-not-allowed':
-      return 'Email/Password sign-in is not yet enabled in this project’s Firebase Console (Authentication → Sign-in method). Use "Continue with Google" right below, or enable Email/Password in Firebase Console.';
+      return 'Sign-in popup was blocked by your browser. Allow popups for this site (or Safari Settings → Block Pop-ups off) and try again.';
+    case 'auth/operation-not-supported-in-this-environment':
+    case 'auth/web-storage-unsupported':
+      return 'Your browser environment does not allow third-party storage/popups here. Open in a standard browser tab and ensure cookies are enabled.';
     case 'auth/network-request-failed':
-      return 'Network connection interrupted while contacting authentication services.';
+      return 'Network connection interrupted while contacting Google authentication services.';
     default:
       return error instanceof Error ? error.message : 'Authentication request failed.';
   }
 }
 
+async function signInWithGoogleWithFallback(): Promise<UserCredential> {
+  try {
+    return await signInWithPopup(auth, googleProvider);
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as {code?: unknown}).code || '')
+        : '';
+    const isTopLevelWindow =
+      typeof window !== 'undefined' &&
+      (() => {
+        try {
+          return window.self === window.top;
+        } catch {
+          return false;
+        }
+      })();
+
+    // On standalone iOS Safari / Mobile Safari where popups are blocked or unsupported,
+    // fall back to full-page redirect when not embedded in an iframe.
+    if (
+      isTopLevelWindow &&
+      (code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      throw Object.assign(new Error('Redirecting to Google Sign-In...'), {
+        code: 'auth/redirect-initiated',
+      });
+    }
+    throw err;
+  }
+}
+
+export async function completeGoogleRedirectIfPending(): Promise<{
+  credential: UserCredential | null;
+  error: unknown;
+}> {
+  try {
+    const credential = await getRedirectResult(auth);
+    return {credential, error: null};
+  } catch (error) {
+    return {credential: null, error};
+  }
+}
+
 export async function signInOwnerWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+  return signInWithGoogleWithFallback();
 }
 
 export async function signOutOwnerCloud() {
@@ -163,7 +234,7 @@ export async function signInCustomerWithEmail(email: string, password: string) {
 }
 
 export async function signInCustomerWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+  return signInWithGoogleWithFallback();
 }
 
 export async function resendCustomerVerificationEmail(): Promise<void> {

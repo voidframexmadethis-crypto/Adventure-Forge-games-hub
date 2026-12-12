@@ -1,3 +1,4 @@
+import {motion} from 'motion/react';
 import {Lock, Sparkles} from 'lucide-react';
 import type {PublicGameListing} from '../../shared/types.ts';
 import {GameCard} from './GameCard.tsx';
@@ -11,32 +12,37 @@ export function VaultPage({games, onSelectGame}: VaultPageProps) {
   const vaultGames = games.filter((g) => g.vaultExclusive || g.status === 'upcoming');
 
   return (
-    <div className="space-y-10">
-      <section className="rounded-3xl border border-amber-400/20 bg-[#0E1116] p-6 sm:p-10 lg:p-12">
+    <motion.div
+      initial={{opacity: 0, y: 8}}
+      animate={{opacity: 1, y: 0}}
+      transition={{duration: 0.3, ease: [0.22, 1, 0.36, 1]}}
+      className="space-y-9"
+    >
+      <section className="obsidian-surface rounded-3xl border border-amber-400/30 p-6 sm:p-10 lg:p-12">
         <div className="max-w-2xl">
-          <div className="flex items-center gap-2 text-xs font-medium text-amber-300">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
             <Sparkles className="w-3.5 h-3.5" />
             <span>Adventure Forge Collector Series</span>
           </div>
-          <h1 className="mt-2 font-display text-3xl sm:text-5xl font-bold tracking-tight text-white [text-wrap:balance]">
+          <h1 className="mt-2 font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance]">
             Exclusive Vault
           </h1>
           <p className="mt-4 text-sm sm:text-base text-zinc-300 leading-relaxed">
-            Limited editions, upcoming release previews, and collector download packages managed by Adventure Forge. Vault entitlements unlock verified package downloads after Payhip purchase confirmation.
+            Limited editions, upcoming release previews, and collector download packages managed by Adventure Forge. Vault entitlements unlock verified downloads after Payhip checkout verification.
           </p>
           <div className="mt-6 flex items-center gap-2 text-xs text-zinc-400">
-            <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Lock className="w-4 h-4 text-amber-300 shrink-0" />
             <span>Entitlement checks enforced server-side before issuing authorized download URLs.</span>
           </div>
         </div>
       </section>
 
       <section aria-labelledby="vault-listings">
-        <h2 id="vault-listings" className="font-display text-2xl font-bold text-white mb-6">
-          Vault & Upcoming Editions
+        <h2 id="vault-listings" className="font-display text-2xl font-bold text-white mb-5">
+          Vault &amp; Upcoming Editions
         </h2>
         {vaultGames.length === 0 ? (
-          <div className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-10 text-center">
+          <div className="obsidian-surface rounded-3xl border border-white/[0.08] p-10 text-center">
             <p className="font-display text-lg font-semibold text-white">
               Exclusive Vault is empty
             </p>
@@ -52,6 +58,6 @@ export function VaultPage({games, onSelectGame}: VaultPageProps) {
           </div>
         )}
       </section>
-    </div>
+    </motion.div>
   );
 }

@@ -325,11 +325,11 @@ export function StudioAnalyticsDashboard({
   return (
     <div className="space-y-6">
       {/* Header & Controls Toolbar */}
-      <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-5">
+      <section className="obsidian-surface rounded-3xl border border-amber-400/20 p-6 space-y-5">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-              <span className="text-emerald-300 font-medium">Owner Studio / Live Analytics</span>
+              <span className="text-amber-300 font-semibold">Owner Studio / Live Analytics</span>
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1.5">
                 <Cloud className={`w-3.5 h-3.5 ${cloudConnected ? 'text-emerald-400' : 'text-zinc-500'}`} />
@@ -412,7 +412,7 @@ export function StudioAnalyticsDashboard({
                   onClick={() => setTimeRange(item.key)}
                   className={`min-h-[36px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     timeRange === item.key
-                      ? 'bg-emerald-500 text-[#07080A]'
+                      ? 'gold-pill-button text-[#07080A]'
                       : 'text-zinc-400 hover:text-white'
                   }`}
                 >

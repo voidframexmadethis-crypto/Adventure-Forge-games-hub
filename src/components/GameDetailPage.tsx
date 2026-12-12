@@ -1,8 +1,10 @@
 import {useEffect, useRef, useState} from 'react';
+import {motion} from 'motion/react';
 import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Crown,
   Download,
   ExternalLink,
   Film,
@@ -11,11 +13,14 @@ import {
   Lock,
   ShoppingBag,
   Smartphone,
+  Star,
   X,
 } from 'lucide-react';
 import type {PublicGameListing} from '../../shared/types.ts';
 import {reportAnalyticsEvent} from '../lib/analytics.ts';
+import {computeRatingSummary, useReviewsStore} from '../lib/reviews.ts';
 import {DeviceInstallGuide} from './DeviceInstallGuide.tsx';
+import {GameReviewsSection} from './GameReviewsSection.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
 
 interface GameDetailPageProps {
@@ -24,6 +29,7 @@ interface GameDetailPageProps {
   onNavigateAccount: () => void;
   customerToken?: string | null;
   customerEmail?: string | null;
+  customerDisplayName?: string | null;
   customerEmailVerified?: boolean;
 }
 
@@ -54,12 +60,16 @@ export function GameDetailPage({
   onNavigateAccount,
   customerToken,
   customerEmail,
+  customerDisplayName,
   customerEmailVerified,
 }: GameDetailPageProps) {
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [notice, setNotice] = useState<ActionNoticeState | null>(null);
   const [checkingDownload, setCheckingDownload] = useState(false);
   const trailerTrackedRef = useRef(false);
+
+  const {reviews} = useReviewsStore();
+  const ratingSummary = computeRatingSummary(reviews.filter((r) => r.gameId === game.id));
 
   useEffect(() => {
     trailerTrackedRef.current = false;
@@ -140,54 +150,77 @@ export function GameDetailPage({
   };
 
   return (
-    <div className="space-y-10">
+    <motion.div
+      initial={{opacity: 0, y: 8}}
+      animate={{opacity: 1, y: 0}}
+      transition={{duration: 0.3, ease: [0.22, 1, 0.36, 1]}}
+      className="space-y-9"
+    >
       <button
         type="button"
         onClick={onBack}
-        className="min-h-[44px] inline-flex items-center gap-2 text-sm font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
+        className="min-h-[44px] inline-flex items-center gap-2 text-sm font-medium text-zinc-400 hover:text-amber-300 transition-colors cursor-pointer"
       >
         <ArrowLeft className="w-4 h-4" />
         <span>Back to Storefront</span>
       </button>
 
-      {/* Hero Artwork + Custom Store Purchase & Authorized Download Module */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-        <div className="lg:col-span-7 rounded-3xl border border-white/[0.08] bg-[#0E1116] overflow-hidden relative min-h-[260px] sm:min-h-[380px]">
+      {/* Hero Artwork + Purchase & Authorized Download Module */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-stretch">
+        <div className="lg:col-span-7 rounded-3xl border border-amber-400/25 bg-[#0C0E14] overflow-hidden relative min-h-[260px] sm:min-h-[400px] shadow-2xl">
           <ResilientImage
-            src={game.coverImage}
+            src={game.heroImage || game.coverImage}
             alt={`${game.title} large cover artwork`}
             fallbackTitle={game.title}
             priority
             className="w-full h-full object-cover"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#07080A]/80 via-transparent to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#06070A]/85 via-transparent to-transparent" />
         </div>
 
-        <div className="lg:col-span-5 rounded-3xl border border-white/[0.08] bg-[#0E1116] p-6 sm:p-8 flex flex-col justify-between">
+        <div className="lg:col-span-5 obsidian-surface rounded-3xl border border-amber-400/25 p-6 sm:p-8 flex flex-col justify-between">
           <div>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-              <span className="text-amber-300 font-medium">{game.category}</span>
-              <span aria-hidden="true">·</span>
-              <span>{game.status === 'upcoming' ? 'Upcoming Release' : 'Download Release'}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
+              <div className="flex items-center gap-2">
+                <span className="text-amber-300 font-semibold">{game.category}</span>
+                <span aria-hidden="true">·</span>
+                <span>{game.status === 'upcoming' ? 'Upcoming Release' : 'Download Release'}</span>
+              </div>
+
+              {ratingSummary.count > 0 && (
+                <span className="inline-flex items-center gap-1 text-amber-300 font-semibold tabular-nums">
+                  <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300" />
+                  <span>{ratingSummary.average.toFixed(1)}</span>
+                  <span className="text-zinc-400 font-normal">({ratingSummary.count})</span>
+                </span>
+              )}
             </div>
 
             {game.editorialBadge && game.editorialBadge !== 'none' && (
-              <div className="mb-3 inline-flex items-center gap-2 px-3.5 py-1 rounded-xl border border-amber-400/50 bg-amber-500/15 text-xs font-bold text-amber-300">
-                <span>{game.editorialBadge === 'game_of_the_year' ? '👑 Game of the Year Award' : game.editorialBadge === 'game_of_the_month' ? '◆ Game of the Month Pick' : '★ Game of the Week Selection'}</span>
+              <div className="mt-3 inline-flex items-center gap-1.5 text-xs font-bold text-amber-300">
+                <Crown className="w-4 h-4 shrink-0" />
+                <span>
+                  {game.editorialBadge === 'game_of_the_year'
+                    ? 'Game of the Year Award'
+                    : game.editorialBadge === 'game_of_the_month'
+                      ? 'Game of the Month Pick'
+                      : 'Game of the Week Selection'}
+                </span>
               </div>
             )}
-            <h1 className="mt-2 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance]">
+
+            <h1 className="mt-2 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white [text-wrap:balance]">
               {game.title}
             </h1>
 
-            <p className="mt-3 text-sm sm:text-base text-zinc-300 leading-relaxed">
+            <p className="mt-2.5 text-sm sm:text-base text-zinc-300 leading-relaxed">
               {game.tagline}
             </p>
 
             <dl className="mt-6 grid grid-cols-1 gap-3 pt-5 border-t border-white/[0.07] text-sm">
               <div className="flex items-center justify-between gap-4">
                 <dt className="text-zinc-400">Price</dt>
-                <dd className="font-mono text-xs text-amber-200 tabular-nums text-right">
+                <dd className="font-mono text-sm font-bold text-amber-200 tabular-nums text-right">
                   {game.pricePlaceholder || 'Not set'}
                 </dd>
               </div>
@@ -216,8 +249,8 @@ export function GameDetailPage({
             </dl>
           </div>
 
-          <div className="mt-8 space-y-3">
-            {/* Custom Store-Designed Buy Now Button */}
+          <div className="mt-7 space-y-3">
+            {/* Custom Gold Buy Now Button */}
             {safeCheckoutUrl ? (
               <a
                 href={safeCheckoutUrl}
@@ -230,14 +263,14 @@ export function GameDetailPage({
                     gameId: game.id,
                   })
                 }
-                className="w-full min-h-[52px] flex items-center justify-between gap-3 rounded-xl border border-amber-400/60 bg-gradient-to-r from-amber-400 via-amber-300 to-amber-400 hover:brightness-105 px-5 py-3 text-[#07080A] shadow-lg transition-all"
+                className="gold-pill-button w-full min-h-[50px] flex items-center justify-between gap-3 rounded-full px-5 py-3 text-[#07080A] transition-all"
               >
-                <span className="inline-flex items-center gap-2 text-sm font-bold">
+                <span className="inline-flex items-center gap-2 text-sm font-extrabold">
                   <ShoppingBag className="w-4 h-4 shrink-0" />
                   <span>Buy Now</span>
                   <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-75" />
                 </span>
-                <span className="font-mono text-sm font-extrabold tabular-nums px-2.5 py-0.5 rounded-lg bg-[#07080A] text-amber-300">
+                <span className="font-mono text-xs font-extrabold tabular-nums px-2.5 py-0.5 rounded-full bg-[#07080A] text-amber-300">
                   {hasPrice ? game.pricePlaceholder : 'Checkout'}
                 </span>
               </a>
@@ -245,13 +278,13 @@ export function GameDetailPage({
               <button
                 type="button"
                 onClick={handleUnconfiguredCheckout}
-                className="w-full min-h-[52px] flex items-center justify-between gap-3 rounded-xl border border-amber-400/60 bg-gradient-to-r from-amber-400 via-amber-300 to-amber-400 hover:brightness-105 px-5 py-3 text-[#07080A] shadow-lg transition-all cursor-pointer"
+                className="gold-pill-button w-full min-h-[50px] flex items-center justify-between gap-3 rounded-full px-5 py-3 text-[#07080A] transition-all cursor-pointer"
               >
-                <span className="inline-flex items-center gap-2 text-sm font-bold">
+                <span className="inline-flex items-center gap-2 text-sm font-extrabold">
                   <ShoppingBag className="w-4 h-4 shrink-0" />
                   <span>Buy Now</span>
                 </span>
-                <span className="font-mono text-sm font-extrabold tabular-nums px-2.5 py-0.5 rounded-lg bg-[#07080A] text-amber-300">
+                <span className="font-mono text-xs font-extrabold tabular-nums px-2.5 py-0.5 rounded-full bg-[#07080A] text-amber-300">
                   {hasPrice ? game.pricePlaceholder : 'Checkout Pending'}
                 </span>
               </button>
@@ -261,7 +294,7 @@ export function GameDetailPage({
               type="button"
               onClick={handleDownloadGame}
               disabled={checkingDownload}
-              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-emerald-200 transition-colors cursor-pointer"
+              className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-emerald-200 transition-colors cursor-pointer"
             >
               <Download className="w-4 h-4 shrink-0" />
               <span>
@@ -275,7 +308,7 @@ export function GameDetailPage({
                 ? customerEmailVerified
                   ? `Signed in as ${customerEmail} (Verified).`
                   : `Signed in as ${customerEmail} (Verify email to unlock downloads).`
-                : 'Sign in with your verified purchase email to download.'}{' '}
+                : 'Sign in with Google to verify ownership and download.'}{' '}
               Package delivery: <span className="text-zinc-200">{storageLabel}</span>.
               {downloadPlatforms.length > 0 ? ` Targets: ${downloadPlatforms.join(', ')}.` : ''}
             </p>
@@ -287,15 +320,15 @@ export function GameDetailPage({
       <DeviceInstallGuide game={game} />
 
       {/* Description & Version / Release Metadata */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        <div className="lg:col-span-7 rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 sm:p-8">
-          <h2 className="font-display text-xl font-semibold text-white">About {game.title}</h2>
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-7">
+        <div className="lg:col-span-7 obsidian-surface rounded-3xl border border-white/[0.08] p-6 sm:p-8">
+          <h2 className="font-display text-xl font-bold text-white">About {game.title}</h2>
           <p className="mt-3 text-sm sm:text-base text-zinc-300 leading-relaxed whitespace-pre-line">
             {game.description || 'No description added yet.'}
           </p>
 
-          <h3 className="mt-8 font-display text-lg font-semibold text-white">
-            Supported Devices & Controls
+          <h3 className="mt-8 font-display text-lg font-bold text-white">
+            Supported Devices &amp; Controls
           </h3>
           {game.supportedDevices.length === 0 ? (
             <p className="mt-3 text-xs text-zinc-500">No supported device notes configured yet.</p>
@@ -308,7 +341,7 @@ export function GameDetailPage({
                 >
                   <div className="flex items-center gap-2.5 text-sm font-medium text-white">
                     {item.platform.toLowerCase().includes('iphone') ? (
-                      <Smartphone className="w-4 h-4 text-sky-400 shrink-0" />
+                      <Smartphone className="w-4 h-4 text-amber-300 shrink-0" />
                     ) : (
                       <Gamepad2 className="w-4 h-4 text-emerald-400 shrink-0" />
                     )}
@@ -321,9 +354,9 @@ export function GameDetailPage({
           )}
         </div>
 
-        <div className="lg:col-span-5 rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 sm:p-8">
-          <h2 className="font-display text-xl font-semibold text-white">
-            Release & Storage Details
+        <div className="lg:col-span-5 obsidian-surface rounded-3xl border border-white/[0.08] p-6 sm:p-8">
+          <h2 className="font-display text-xl font-bold text-white">
+            Release &amp; Storage Details
           </h2>
           <dl className="mt-4 divide-y divide-white/[0.07] text-sm">
             <div className="py-3.5 flex items-center justify-between gap-4">
@@ -340,7 +373,7 @@ export function GameDetailPage({
             </div>
             <div className="py-3.5 flex items-center justify-between gap-4">
               <dt className="text-zinc-400">Game Identifier</dt>
-              <dd className="font-mono text-xs text-sky-300 tabular-nums text-right">
+              <dd className="font-mono text-xs text-amber-300 tabular-nums text-right">
                 {game.id}
               </dd>
             </div>
@@ -372,19 +405,19 @@ export function GameDetailPage({
       {/* Trailer / Video Section */}
       <section
         aria-labelledby="trailer-section-title"
-        className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 sm:p-8"
+        className="obsidian-surface rounded-3xl border border-white/[0.08] p-6 sm:p-8"
       >
         <div className="flex items-center justify-between gap-4 mb-5">
           <div>
-            <p className="text-xs font-medium text-sky-400">Trailer & Footage</p>
+            <p className="text-xs font-semibold text-amber-300">Trailer &amp; Footage</p>
             <h2
               id="trailer-section-title"
-              className="mt-1 font-display text-xl font-semibold text-white"
+              className="mt-1 font-display text-xl font-bold text-white"
             >
               Official Game Trailer
             </h2>
           </div>
-          <Film className="w-5 h-5 text-zinc-500" />
+          <Film className="w-5 h-5 text-amber-300/70" />
         </div>
 
         {game.trailerUrl.trim() ? (
@@ -415,10 +448,10 @@ export function GameDetailPage({
               fallbackTitle={game.title}
               className="absolute inset-0 w-full h-full object-cover opacity-40"
             />
-            <div className="relative z-10 text-center max-w-md p-6 rounded-2xl border border-white/10 bg-[#0E1116]/90 backdrop-blur-md mx-4">
-              <p className="text-xs font-medium text-amber-300">Trailer Video Placeholder</p>
+            <div className="relative z-10 text-center max-w-md p-6 rounded-2xl border border-amber-400/20 bg-[#0D1017]/90 backdrop-blur-md mx-4">
+              <p className="text-xs font-semibold text-amber-300">Trailer Slot Ready</p>
               <p className="mt-2 text-sm text-zinc-300 leading-relaxed">
-                Upload an MP4/WebM trailer or attach a video stream URL inside the Owner Studio to display trailer footage here.
+                Upload an MP4/WebM trailer or attach a video stream URL inside Owner Studio Uploader to display gameplay footage here.
               </p>
             </div>
           </div>
@@ -427,7 +460,7 @@ export function GameDetailPage({
 
       {/* Screenshots Gallery */}
       <section aria-labelledby="gallery-title">
-        <h2 id="gallery-title" className="font-display text-xl font-semibold text-white mb-4">
+        <h2 id="gallery-title" className="font-display text-xl font-bold text-white mb-4">
           Screenshots Gallery
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -436,7 +469,7 @@ export function GameDetailPage({
               key={`${src}-${idx}`}
               type="button"
               onClick={() => setLightboxIdx(idx)}
-              className="group relative aspect-[4/3] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0E1116] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              className="group relative aspect-[4/3] overflow-hidden rounded-2xl border border-white/[0.09] bg-[#0D1017] cursor-pointer hover:border-amber-400/45 transition-colors"
             >
               <ResilientImage
                 src={src}
@@ -448,6 +481,14 @@ export function GameDetailPage({
           ))}
         </div>
       </section>
+
+      {/* Five-Star Customer Ratings, Written Reviews & Developer Replies */}
+      <GameReviewsSection
+        gameId={game.id}
+        gameTitle={game.title}
+        customerEmail={customerEmail}
+        customerDisplayName={customerDisplayName}
+      />
 
       {/* Screenshot Lightbox Modal */}
       {lightboxIdx !== null && (
@@ -467,7 +508,7 @@ export function GameDetailPage({
             >
               <X className="w-6 h-6" />
             </button>
-            <div className="aspect-video rounded-2xl overflow-hidden border border-white/10 bg-[#0E1116]">
+            <div className="aspect-video rounded-2xl overflow-hidden border border-amber-400/25 bg-[#0D1017]">
               <ResilientImage
                 src={screenshots[lightboxIdx]}
                 alt={`${game.title} screenshot ${lightboxIdx + 1}`}
@@ -481,7 +522,7 @@ export function GameDetailPage({
                   onClick={() =>
                     setLightboxIdx((lightboxIdx - 1 + screenshots.length) % screenshots.length)
                   }
-                  className="min-h-[44px] px-4 rounded-xl border border-white/15 bg-white/5 text-sm text-white flex items-center gap-2 cursor-pointer"
+                  className="min-h-[44px] px-4 rounded-full border border-white/15 bg-white/5 text-sm text-white flex items-center gap-2 cursor-pointer"
                 >
                   <ChevronLeft className="w-4 h-4" />
                   Previous
@@ -492,7 +533,7 @@ export function GameDetailPage({
                 <button
                   type="button"
                   onClick={() => setLightboxIdx((lightboxIdx + 1) % screenshots.length)}
-                  className="min-h-[44px] px-4 rounded-xl border border-white/15 bg-white/5 text-sm text-white flex items-center gap-2 cursor-pointer"
+                  className="min-h-[44px] px-4 rounded-full border border-white/15 bg-white/5 text-sm text-white flex items-center gap-2 cursor-pointer"
                 >
                   Next
                   <ChevronRight className="w-4 h-4" />
@@ -513,12 +554,12 @@ export function GameDetailPage({
           onClick={() => setNotice(null)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0E1116] p-6 shadow-2xl"
+            className="w-full max-w-md rounded-3xl border border-amber-400/25 bg-[#0D1017] p-6 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-4">
               <div>
-                <p className="text-xs font-medium text-amber-300 flex items-center gap-1.5">
+                <p className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
                   <Lock className="w-3.5 h-3.5" />
                   <span>{notice.badge}</span>
                 </p>
@@ -547,7 +588,7 @@ export function GameDetailPage({
                   href={notice.payhipUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-amber-400 hover:bg-amber-300 px-4 text-sm font-bold text-[#07080A] transition-colors"
+                  className="gold-pill-button flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full px-4 text-sm font-extrabold text-[#07080A] transition-all"
                 >
                   <span>Proceed to Payhip</span>
                   <ExternalLink className="w-4 h-4" />
@@ -559,7 +600,7 @@ export function GameDetailPage({
                     setNotice(null);
                     onNavigateAccount();
                   }}
-                  className="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 text-sm font-semibold text-white cursor-pointer"
+                  className="flex-1 min-h-[44px] rounded-full bg-emerald-600 hover:bg-emerald-500 px-4 text-sm font-semibold text-white cursor-pointer"
                 >
                   Customer Account Status
                 </button>
@@ -567,7 +608,7 @@ export function GameDetailPage({
               <button
                 type="button"
                 onClick={() => setNotice(null)}
-                className="min-h-[44px] px-4 rounded-xl border border-white/10 hover:bg-white/5 text-sm font-medium text-zinc-300 cursor-pointer"
+                className="min-h-[44px] px-4 rounded-full border border-white/10 hover:bg-white/5 text-sm font-medium text-zinc-300 cursor-pointer"
               >
                 Close
               </button>
@@ -575,6 +616,6 @@ export function GameDetailPage({
           </div>
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }

@@ -494,6 +494,38 @@ interface StoreState {
   webhookTestStatus: WebhookTestStatus;
   webhookReplayEntries?: WebhookReplayEntry[];
   analytics?: StoreAnalyticsState;
+  authorizedOwnerEmails?: string[];
+}
+
+const DEFAULT_OWNER_EMAILS: readonly string[] = [
+  'glennbucky@gmail.com',
+  'tyroxmadethis@gmail.com',
+];
+
+function isAuthorizedOwnerEmail(
+  email: string | undefined | null,
+  store: StoreState,
+): boolean {
+  if (!email || typeof email !== 'string') return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+
+  const envOwner = process.env.STUDIO_OWNER_EMAIL?.trim().toLowerCase();
+  if (envOwner && normalized === envOwner) return true;
+
+  if (DEFAULT_OWNER_EMAILS.includes(normalized)) return true;
+
+  if (Array.isArray(store.authorizedOwnerEmails)) {
+    if (
+      store.authorizedOwnerEmails.some(
+        (e) => typeof e === 'string' && e.trim().toLowerCase() === normalized,
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 const DEFAULT_WEBHOOK_TEST_STATUS: WebhookTestStatus = {
@@ -584,6 +616,11 @@ function parseStoreJson(raw: string): StoreState {
     webhookTestStatus,
     webhookReplayEntries,
     analytics: sanitizeAnalyticsState(parsed.analytics),
+    authorizedOwnerEmails: Array.isArray(parsed.authorizedOwnerEmails)
+      ? parsed.authorizedOwnerEmails.filter(
+          (e): e is string => typeof e === 'string' && Boolean(e.trim()),
+        )
+      : [...DEFAULT_OWNER_EMAILS],
   };
 }
 
@@ -617,6 +654,7 @@ function loadStore(): StoreState {
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
       webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
+      authorizedOwnerEmails: [...DEFAULT_OWNER_EMAILS],
     };
     writeAtomicJsonFile(STORE_FILE, initial);
     return initial;
@@ -651,6 +689,7 @@ function loadStore(): StoreState {
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
       webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
+      authorizedOwnerEmails: [...DEFAULT_OWNER_EMAILS],
     };
     saveStore(fallback);
     return fallback;
@@ -1289,6 +1328,8 @@ async function startServer() {
       studioPasswordConfigured: Boolean(
         process.env.STUDIO_OWNER_PASSCODE?.trim() || store.studioCredentialHash,
       ),
+      studioGoogleAuthConfigured: Boolean(FIREBASE_PROJECT.projectId),
+      authorizedOwnerGoogleEmails: store.authorizedOwnerEmails || [...DEFAULT_OWNER_EMAILS],
     };
     res.json(status);
   });
@@ -2330,6 +2371,167 @@ async function startServer() {
 
     clearAuthFailures(req);
     res.json(createStudioSession(store.studioSessionVersion, rememberMe));
+  });
+
+  // Google Sign-In for Owner Studio:
+  // Cryptographically verifies Google/Firebase ID token server-side using public x509 certs.
+  // Never trusts client-supplied email alone.
+  app.post('/api/studio/google-login', async (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({
+        error: 'Too many failed sign-in attempts. Wait 15 minutes and try again.',
+      });
+      return;
+    }
+
+    const idToken =
+      typeof req.body?.idToken === 'string'
+        ? req.body.idToken.trim()
+        : extractBearerToken(req);
+    const rememberMe = req.body?.rememberMe !== false;
+
+    if (!idToken) {
+      res.status(400).json({
+        error: 'Google ID token is required.',
+        code: 'ID_TOKEN_REQUIRED',
+      });
+      return;
+    }
+
+    const verified = await verifyFirebaseIdToken(idToken);
+    if (!verified || !verified.email) {
+      recordAuthFailure(req);
+      res.status(401).json({
+        error: 'Unable to cryptographically verify Google sign-in. Please try again.',
+        code: 'GOOGLE_TOKEN_INVALID',
+      });
+      return;
+    }
+
+    if (!verified.emailVerified) {
+      res.status(403).json({
+        error: 'Your Google account email must be verified.',
+        code: 'EMAIL_NOT_VERIFIED',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const authorized = isAuthorizedOwnerEmail(verified.email, store);
+
+    if (!authorized) {
+      recordAuthFailure(req);
+      res.status(403).json({
+        error: `Google account (${verified.email}) is not authorized for Owner Studio administration.`,
+        code: 'OWNER_ACCESS_DENIED',
+        email: verified.email,
+        displayName: verified.displayName,
+        isOwner: false,
+        role: 'customer',
+        message:
+          'This Google account is signed in as a Customer. To access Owner Studio, sign in with an authorized owner Google account.',
+      });
+      return;
+    }
+
+    clearAuthFailures(req);
+    const session = createStudioSession(store.studioSessionVersion, rememberMe);
+    res.json({
+      success: true,
+      role: 'owner',
+      isOwner: true,
+      email: verified.email,
+      displayName: verified.displayName,
+      ...session,
+    });
+  });
+
+  // Unified Google Authentication Endpoint for both Owners and Customers:
+  // Returns isOwner: true + studioSession if authorized owner;
+  // returns isOwner: false + role: 'customer' if verified customer.
+  app.post('/api/auth/google-authenticate', async (req, res) => {
+    const idToken =
+      typeof req.body?.idToken === 'string'
+        ? req.body.idToken.trim()
+        : extractBearerToken(req);
+    const rememberMe = req.body?.rememberMe !== false;
+
+    if (!idToken) {
+      res.status(400).json({
+        error: 'Google ID token is required.',
+        code: 'ID_TOKEN_REQUIRED',
+      });
+      return;
+    }
+
+    const verified = await verifyFirebaseIdToken(idToken);
+    if (!verified || !verified.email) {
+      res.status(401).json({
+        error: 'Unable to cryptographically verify Google sign-in. Please try again.',
+        code: 'GOOGLE_TOKEN_INVALID',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const authorized = isAuthorizedOwnerEmail(verified.email, store);
+
+    if (authorized && verified.emailVerified) {
+      clearAuthFailures(req);
+      const session = createStudioSession(store.studioSessionVersion, rememberMe);
+      res.json({
+        authenticated: true,
+        role: 'owner',
+        isOwner: true,
+        email: verified.email,
+        displayName: verified.displayName,
+        session,
+      });
+    } else {
+      res.json({
+        authenticated: true,
+        role: 'customer',
+        isOwner: false,
+        email: verified.email,
+        displayName: verified.displayName,
+        message: 'Signed in successfully with Google as Customer.',
+      });
+    }
+  });
+
+  // Authorized Owner Google Emails Management (Protected by requireStudioAuth)
+  app.get('/api/studio/authorized-emails', requireStudioAuth, (_req, res) => {
+    const store = loadStore();
+    res.json({
+      emails: store.authorizedOwnerEmails || [...DEFAULT_OWNER_EMAILS],
+    });
+  });
+
+  app.post('/api/studio/authorized-emails', requireStudioAuth, (req, res) => {
+    const emailsRaw = req.body?.emails;
+    if (!Array.isArray(emailsRaw)) {
+      res.status(400).json({error: 'Array of email strings is required.'});
+      return;
+    }
+    const store = loadStore();
+    const normalized = Array.from(
+      new Set(
+        emailsRaw
+          .filter((e): e is string => typeof e === 'string')
+          .map((e) => e.trim().toLowerCase())
+          .filter((e) => e.includes('@') && e.length <= 128),
+      ),
+    );
+    if (normalized.length === 0) {
+      res.status(400).json({error: 'At least one valid owner email is required.'});
+      return;
+    }
+    store.authorizedOwnerEmails = normalized;
+    saveStore(store);
+    res.json({
+      success: true,
+      emails: store.authorizedOwnerEmails,
+    });
   });
 
   app.get('/api/studio/session', requireStudioAuth, (req, res) => {

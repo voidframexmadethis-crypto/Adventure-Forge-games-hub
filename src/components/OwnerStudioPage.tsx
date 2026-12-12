@@ -13,6 +13,7 @@ import {
   Clock,
   Cloud,
   Copy,
+  Crown,
   ExternalLink,
   Eye,
   EyeOff,
@@ -23,6 +24,7 @@ import {
   Library,
   Link2,
   LogOut,
+  MessageSquare,
   Plus,
   Receipt,
   RefreshCw,
@@ -31,6 +33,7 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  UploadCloud,
   Users,
 } from 'lucide-react';
 import type {
@@ -44,14 +47,9 @@ import type {
   StudioGameRecord,
   TargetPlatformKey,
 } from '../../shared/types.ts';
-import coverVaultEdition from '../assets/images/cover_vault_edition_1796823198302.jpg';
-import heroGreasingGears from '../assets/images/hero_greasing_gears_1796823197107.jpg';
-import heroSurvivalIsland from '../assets/images/hero_survival_island_1796823197170.jpg';
-import heroUpcomingForge from '../assets/images/hero_upcoming_forge_1796823197221.jpg';
-import screenshotGarageEngine from '../assets/images/screenshot_garage_engine_1796823197850.jpg';
-import screenshotIslandCamp from '../assets/images/screenshot_island_camp_1796823197755.jpg';
 import {
   auth,
+  isOwnerEmail,
   signInOwnerWithGoogle,
   signOutOwnerCloud,
   STUDIO_OWNER_CLOUD_EMAIL,
@@ -68,14 +66,20 @@ import {
   saveGameToCloud,
   savePurchaseToCloud,
 } from '../lib/studioCloudSync.ts';
+import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from './OwnerLoginPage.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
 import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
+import {StudioReviewsManager} from './StudioReviewsManager.tsx';
+import {StudioUploaderView} from './StudioUploaderView.tsx';
+import type {UploaderFormState} from './StudioUploaderView.tsx';
 
 interface OwnerStudioPageProps {
   studioToken: string;
   sessionExpiresAt: number;
+  initialTab?: StudioLaunchTab;
+  onTabChange?: (tab: StudioLaunchTab) => void;
   onSessionUpdated: (session: StudioSessionPayload) => void;
   onLogout: (reason?: string) => void;
   integrations: IntegrationReadiness | null;
@@ -89,23 +93,7 @@ interface PasskeyMeta {
   transports: string[];
 }
 
-type StudioTab =
-  | 'listings'
-  | 'analytics'
-  | 'payhip'
-  | 'library_urls'
-  | 'editor'
-  | 'purchases'
-  | 'security';
-
-const STUDIO_ARTWORK_PRESETS: ReadonlyArray<{label: string; url: string}> = [
-  {label: 'Greasing Gears', url: heroGreasingGears},
-  {label: 'Survival Island', url: heroSurvivalIsland},
-  {label: 'Upcoming Forge', url: heroUpcomingForge},
-  {label: 'Vault Edition', url: coverVaultEdition},
-  {label: 'Garage Engine', url: screenshotGarageEngine},
-  {label: 'Island Camp', url: screenshotIslandCamp},
-];
+type StudioTab = StudioLaunchTab;
 
 function bufferToBase64Url(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -137,12 +125,12 @@ function formatRemainingTime(expiresAt: number): string {
   return `${mins}m`;
 }
 
-const EMPTY_FORM = {
+const EMPTY_FORM: UploaderFormState = {
   id: '',
   title: '',
   tagline: '',
-  category: 'Simulation' as GameCategory,
-  status: 'draft' as GameListingStatus,
+  category: 'Simulation',
+  status: 'draft',
   featured: false,
   vaultExclusive: false,
   description: '',
@@ -162,10 +150,10 @@ const EMPTY_FORM = {
   storageProviderLabel: '',
   downloadPackageUrl: '',
   downloadPackageName: '',
-  downloadPlatforms: [] as string[],
-  testedInstallPlatforms: [] as TargetPlatformKey[],
+  downloadPlatforms: [],
+  testedInstallPlatforms: [],
   downloadFormatLabel: '',
-  editorialBadge: 'none' as 'none' | 'game_of_the_week' | 'game_of_the_month' | 'game_of_the_year',
+  editorialBadge: 'none',
 };
 
 const PLATFORM_PACKAGE_OPTIONS = [
@@ -191,12 +179,14 @@ const TESTED_INSTALL_TARGET_OPTIONS: ReadonlyArray<{
 export function OwnerStudioPage({
   studioToken,
   sessionExpiresAt,
+  initialTab = 'listings',
+  onTabChange,
   onSessionUpdated,
   onLogout,
   integrations,
   onRefreshCatalog,
 }: OwnerStudioPageProps) {
-  const [tab, setTab] = useState<StudioTab>('listings');
+  const [tab, setTab] = useState<StudioTab>(initialTab);
   const [games, setGames] = useState<StudioGameRecord[]>([]);
   const [purchases, setPurchases] = useState<PurchaseLedgerRecord[]>([]);
   const [passkeys, setPasskeys] = useState<PasskeyMeta[]>([]);
@@ -204,9 +194,23 @@ export function OwnerStudioPage({
   const [copiedGameId, setCopiedGameId] = useState<string | null>(null);
   const [remainingText, setRemainingText] = useState(() => formatRemainingTime(sessionExpiresAt));
 
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [form, setForm] = useState<UploaderFormState>(EMPTY_FORM);
   const [formPwaBundle, setFormPwaBundle] = useState<PwaBundleInfo | null>(null);
   const [savingGame, setSavingGame] = useState(false);
+
+  const selectTab = useCallback(
+    (nextTab: StudioTab) => {
+      setTab(nextTab);
+      onTabChange?.(nextTab);
+    },
+    [onTabChange],
+  );
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
   const [uploadingField, setUploadingField] = useState<string | null>(null);
   const [pwaUploading, setPwaUploading] = useState(false);
   const [quickPwaTitle, setQuickPwaTitle] = useState('');
@@ -275,7 +279,7 @@ export function OwnerStudioPage({
   const cloudVerifiedOwner = Boolean(
     cloudUser &&
       cloudUser.emailVerified &&
-      (cloudUser.email || '').toLowerCase() === STUDIO_OWNER_CLOUD_EMAIL,
+      isOwnerEmail(cloudUser.email),
   );
 
   type PendingCloudQueue = {
@@ -825,9 +829,9 @@ export function OwnerStudioPage({
     try {
       const cred = await signInOwnerWithGoogle();
       const email = (cred.user.email || '').toLowerCase();
-      if (!cred.user.emailVerified || email !== STUDIO_OWNER_CLOUD_EMAIL) {
+      if (!cred.user.emailVerified || !isOwnerEmail(email)) {
         setCloudError(
-          `Signed in as ${cred.user.email || 'unknown'}. Persistent cloud storage requires the verified owner account (${STUDIO_OWNER_CLOUD_EMAIL}).`,
+          `Signed in as ${cred.user.email || 'unknown'}. Persistent cloud storage requires an authorized studio owner Google account (${STUDIO_OWNER_CLOUD_EMAIL}).`,
         );
         return;
       }
@@ -1104,7 +1108,7 @@ export function OwnerStudioPage({
     }
   };
 
-  const loadGameIntoEditor = (game: StudioGameRecord) => {
+  const populateFormFromGame = (game: StudioGameRecord) => {
     setForm({
       id: game.id,
       title: game.title,
@@ -1138,14 +1142,18 @@ export function OwnerStudioPage({
       editorialBadge: game.editorialBadge || 'none',
     });
     setFormPwaBundle(game.pwaBundle ?? null);
-    setTab('editor');
     setStudioStatus(null);
   };
 
-  const startNewGame = () => {
+  const loadGameIntoEditor = (game: StudioGameRecord, targetTab: StudioTab = 'editor') => {
+    populateFormFromGame(game);
+    selectTab(targetTab);
+  };
+
+  const startNewGame = (targetTab: StudioTab = 'uploader') => {
     setForm(EMPTY_FORM);
     setFormPwaBundle(null);
-    setTab('editor');
+    selectTab(targetTab);
     setStudioStatus(null);
   };
 
@@ -1356,12 +1364,13 @@ export function OwnerStudioPage({
     }
   };
 
-  const handleSaveGame = async (e: FormEvent) => {
+  const handleSaveGame = async (e: FormEvent, overrideStatus?: GameListingStatus) => {
     e.preventDefault();
     if (!studioToken) return;
     setSavingGame(true);
     setStudioStatus(null);
 
+    const effectiveStatus = overrideStatus ?? form.status;
     const screenshots = form.screenshotsText
       .split('\n')
       .map((s) => s.trim())
@@ -1378,7 +1387,7 @@ export function OwnerStudioPage({
       title: form.title,
       tagline: form.tagline,
       category: form.category,
-      status: form.status,
+      status: effectiveStatus,
       featured: form.featured,
       vaultExclusive: form.vaultExclusive,
       description: form.description,
@@ -1432,9 +1441,9 @@ export function OwnerStudioPage({
       }
       await fetchStudioData();
       await onRefreshCatalog();
-      setForm((prev) => ({...prev, id: data.game!.id}));
+      setForm((prev) => ({...prev, id: data.game!.id, status: data.game!.status}));
       setStudioStatus(
-        `Saved “${data.game.title}” to the catalog${
+        `${data.game.status === 'published' ? 'Published' : 'Saved'} “${data.game.title}” (${data.game.status})${
           isVerifiedOwnerCloudUser()
             ? cloudSaved
               ? ' & synced to Cloud Storage.'
@@ -1532,35 +1541,40 @@ export function OwnerStudioPage({
   // Authenticated Studio Workspace
   return (
     <div className="space-y-8">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* Studio Marketplace Header */}
+      <div className="obsidian-surface rounded-3xl border border-amber-400/25 p-5 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-amber-300 flex items-center gap-2">
+          <p className="text-xs font-semibold text-amber-300 flex flex-wrap items-center gap-2">
+            <Crown className="w-4 h-4 shrink-0" />
             <span>Authenticated Owner Workspace</span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-zinc-400 font-mono tabular-nums">
-              <Clock className="w-3.5 h-3.5 text-sky-400" />
+              <Clock className="w-3.5 h-3.5 text-amber-300" />
               <span>Session {remainingText}</span>
             </span>
           </p>
-          <h1 className="mt-1 font-display text-3xl font-bold tracking-tight text-white">
+          <h1 className="mt-1.5 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
             Adventure Forge Studio
           </h1>
+          <p className="mt-1 text-xs sm:text-sm text-zinc-400">
+            Manage store listings, upload releases, reply to customer reviews, and monitor live conversions.
+          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={startNewGame}
-            className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 text-sm font-semibold text-white transition-colors cursor-pointer"
+            onClick={() => startNewGame('uploader')}
+            className="gold-pill-button min-h-[44px] inline-flex items-center gap-2 rounded-full px-5 text-xs sm:text-sm font-extrabold text-[#07080A] cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
-            <span>Add Game</span>
+            <UploadCloud className="w-4 h-4" />
+            <span>Upload Game</span>
           </button>
 
           <button
             type="button"
             onClick={() => onLogout()}
-            className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-4 text-xs font-semibold text-rose-200 cursor-pointer"
+            className="min-h-[44px] inline-flex items-center gap-2 rounded-full border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-4 text-xs font-semibold text-rose-200 cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
             <span>Log Out</span>
@@ -1571,7 +1585,7 @@ export function OwnerStudioPage({
       {studioStatus && (
         <div
           role="status"
-          className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200 flex items-center gap-2.5"
+          className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200 flex items-center gap-2.5"
         >
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{studioStatus}</span>
@@ -1581,10 +1595,8 @@ export function OwnerStudioPage({
       {/* Office Cloud Persistent Storage Bar */}
       <section
         aria-label="Office Cloud Persistent Storage"
-        className={`rounded-2xl border px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-          cloudVerifiedOwner
-            ? 'border-emerald-500/30 bg-[#0E1116]'
-            : 'border-amber-400/35 bg-[#0E1116]'
+        className={`obsidian-surface rounded-2xl border px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+          cloudVerifiedOwner ? 'border-emerald-500/30' : 'border-amber-400/35'
         }`}
       >
         <div className="flex items-start sm:items-center gap-3.5 min-w-0">
@@ -1653,7 +1665,7 @@ export function OwnerStudioPage({
                 type="button"
                 disabled={cloudSyncing}
                 onClick={() => void syncStudioWithCloud({manual: true})}
-                className={`min-h-[42px] px-4 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                className={`min-h-[42px] px-4 rounded-full border text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
                   cloudPendingCount > 0
                     ? 'border-amber-400/50 bg-amber-400/15 hover:bg-amber-400/25 text-amber-200'
                     : 'border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200'
@@ -1671,7 +1683,7 @@ export function OwnerStudioPage({
               <button
                 type="button"
                 onClick={() => void handleDisconnectCloudStorage()}
-                className="min-h-[42px] px-3.5 rounded-xl border border-white/15 text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[42px] px-3.5 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Disconnect
               </button>
@@ -1680,7 +1692,7 @@ export function OwnerStudioPage({
             <button
               type="button"
               onClick={() => void handleConnectCloudStorage()}
-              className="min-h-[44px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs sm:text-sm font-bold text-[#07080A] inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+              className="gold-pill-button min-h-[44px] px-5 rounded-full text-xs sm:text-sm font-extrabold text-[#07080A] inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Cloud className="w-4 h-4 shrink-0" />
               <span>{cloudUser ? 'Switch Google Account' : 'Connect Google Cloud'}</span>
@@ -1689,29 +1701,31 @@ export function OwnerStudioPage({
         </div>
       </section>
 
-      {/* Studio Navigation Bar + Prominent Analytics & Library Link Buttons */}
+      {/* Studio Navigation Bar + Highlighted Analytics & Library Link Controls */}
       <nav
         aria-label="Owner Studio navigation"
         className="flex flex-col xl:flex-row xl:items-center justify-between gap-3"
       >
-        <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl border border-white/[0.08] bg-[#0E1116]">
+        <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl border border-amber-400/15 bg-[#0D1017]">
           {(
             [
               {id: 'listings', label: 'Manage Listings'},
+              {id: 'uploader', label: 'Uploader'},
+              {id: 'reviews', label: 'Reviews'},
               {id: 'payhip', label: 'Payhip & URLs'},
-              {id: 'editor', label: form.id ? 'Edit Game' : 'Add Game'},
-              {id: 'purchases', label: 'Customer Purchases'},
-              {id: 'security', label: 'Storage & Face ID'},
+              {id: 'editor', label: form.id ? 'Edit Details' : 'Quick Editor'},
+              {id: 'purchases', label: 'Purchases'},
+              {id: 'security', label: 'Security'},
             ] as Array<{id: StudioTab; label: string}>
           ).map((item) => (
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
-              className={`min-h-[46px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              onClick={() => selectTab(item.id)}
+              className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 tab === item.id
-                  ? 'bg-amber-400 text-[#07080A] font-semibold'
-                  : 'text-zinc-400 hover:text-white'
+                  ? 'gold-pill-button text-[#07080A]'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
               }`}
             >
               {item.label}
@@ -1719,38 +1733,72 @@ export function OwnerStudioPage({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Prominent Owner Studio Analytics Button */}
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setTab('analytics')}
+            onClick={() => selectTab('analytics')}
             aria-current={tab === 'analytics' ? 'page' : undefined}
-            className={`min-h-[54px] px-6 py-3 rounded-2xl border-2 text-base sm:text-lg font-bold tracking-tight transition-all inline-flex items-center justify-center gap-3 whitespace-nowrap shrink-0 cursor-pointer shadow-lg ${
+            className={`min-h-[46px] px-5 rounded-2xl border text-sm font-bold tracking-tight transition-all inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer shadow-lg ${
               tab === 'analytics'
                 ? 'border-emerald-300 bg-emerald-500 text-[#07080A]'
-                : 'border-emerald-400/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 hover:text-white'
+                : 'border-emerald-400/45 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 hover:text-white'
             }`}
           >
-            <BarChart3 className="w-5 h-5 shrink-0" />
+            <BarChart3 className="w-4 h-4 shrink-0" />
             <span>Analytics</span>
           </button>
 
-          {/* Separate Owner Studio Navigation Link for Library Link */}
           <button
             type="button"
-            onClick={() => setTab('library_urls')}
+            onClick={() => selectTab('library_urls')}
             aria-current={tab === 'library_urls' ? 'page' : undefined}
-            className={`min-h-[54px] px-6 py-3 rounded-2xl border-2 text-base sm:text-lg font-bold tracking-tight transition-all inline-flex items-center justify-center gap-3 whitespace-nowrap shrink-0 cursor-pointer shadow-lg ${
+            className={`min-h-[46px] px-5 rounded-2xl border text-sm font-bold tracking-tight transition-all inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer shadow-lg ${
               tab === 'library_urls'
                 ? 'border-amber-300 bg-amber-400 text-[#07080A]'
-                : 'border-amber-400/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 hover:text-white'
+                : 'border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 hover:text-white'
             }`}
           >
-            <Link2 className="w-5 h-5 shrink-0" />
+            <Link2 className="w-4 h-4 shrink-0" />
             <span>Library Link</span>
           </button>
         </div>
       </nav>
+
+      {/* TAB: Premium Game Uploader */}
+      {tab === 'uploader' && (
+        <StudioUploaderView
+          studioToken={studioToken}
+          games={games}
+          form={form}
+          setForm={setForm}
+          formPwaBundle={formPwaBundle}
+          setFormPwaBundle={setFormPwaBundle}
+          savingGame={savingGame}
+          onStartNewGame={() => {
+            setForm(EMPTY_FORM);
+            setFormPwaBundle(null);
+            setStudioStatus(null);
+          }}
+          onSelectExistingGame={(game) => populateFormFromGame(game)}
+          onSubmitGame={handleSaveGame}
+          onUploadCompleted={async (updatedGame) => {
+            if (updatedGame && isVerifiedOwnerCloudUser()) {
+              await pushGameToCloudWithQueue(updatedGame);
+            }
+            await fetchStudioData();
+            await onRefreshCatalog();
+          }}
+          onStatusMessage={setStudioStatus}
+          onUnauthorized={() =>
+            onLogout('Your Owner Studio session expired. Please sign in again.')
+          }
+        />
+      )}
+
+      {/* TAB: Customer Reviews & Official Developer Replies */}
+      {tab === 'reviews' && (
+        <StudioReviewsManager games={games} onStatusMessage={setStudioStatus} />
+      )}
 
       {/* TAB: Live Analytics (Zero Placeholders — Real Recorded Server Events Only) */}
       {tab === 'analytics' && (
@@ -2035,18 +2083,18 @@ export function OwnerStudioPage({
       {tab === 'listings' && (
         <div className="space-y-6">
           {/* Quick ZIP / PWA Package Uploader (Download-Only) */}
-          <section className="rounded-2xl border border-emerald-500/25 bg-[#0E1116] p-6 space-y-4">
+          <section className="obsidian-surface rounded-3xl border border-amber-400/25 p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl border border-emerald-500/30 bg-emerald-500/10 flex items-center justify-center shrink-0">
-                  <FileArchive className="w-5 h-5 text-emerald-400" />
+                <div className="w-10 h-10 rounded-xl border border-amber-400/35 bg-amber-400/10 flex items-center justify-center shrink-0">
+                  <FileArchive className="w-5 h-5 text-amber-300" />
                 </div>
                 <div>
                   <h2 className="font-display text-lg font-semibold text-white">
-                    ZIP / PWA Package Uploader (Download Delivery Only)
+                    Quick ZIP / PWA Package Indexer (Download Delivery Only)
                   </h2>
                   <p className="text-xs text-zinc-400 leading-relaxed">
-                    Upload a game <span className="font-mono text-zinc-200">.zip</span> package to inspect its archive &amp; <span className="font-mono text-zinc-200">manifest.json</span> metadata and prepare it for authorized download delivery. Games never execute inside the storefront; mirror files to your external storage path below.
+                    Upload a game <span className="font-mono text-zinc-200">.zip</span> package to inspect its archive &amp; <span className="font-mono text-zinc-200">manifest.json</span> metadata, or open the full <button type="button" onClick={() => selectTab('uploader')} className="text-amber-300 underline cursor-pointer">Game Uploader</button> to add artwork, screenshots, and trailers.
                   </p>
                 </div>
               </div>
@@ -2058,7 +2106,7 @@ export function OwnerStudioPage({
                 value={quickPwaTitle}
                 onChange={(e) => setQuickPwaTitle(e.target.value)}
                 placeholder="Optional Game Title (auto-reads manifest.json or filename)"
-                className="md:col-span-5 min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400"
+                className="md:col-span-5 min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
               />
 
               <label className="md:col-span-3 inline-flex items-center gap-2 text-xs font-medium text-zinc-200 cursor-pointer min-h-[44px] px-2">
@@ -2066,12 +2114,12 @@ export function OwnerStudioPage({
                   type="checkbox"
                   checked={quickPwaPublish}
                   onChange={(e) => setQuickPwaPublish(e.target.checked)}
-                  className="w-4 h-4 accent-emerald-500"
+                  className="w-4 h-4 accent-amber-400"
                 />
                 <span>Publish immediately</span>
               </label>
 
-              <label className="md:col-span-4 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap">
+              <label className="md:col-span-4 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full gold-pill-button px-4 text-sm font-extrabold text-[#07080A] transition-colors cursor-pointer whitespace-nowrap">
                 <Upload className="w-4 h-4 shrink-0" />
                 <span>{pwaUploading ? 'Indexing ZIP...' : 'Upload Package ZIP (.zip)'}</span>
                 <input
@@ -2090,23 +2138,33 @@ export function OwnerStudioPage({
             </div>
           </section>
 
-          <div className="divide-y divide-white/[0.07] rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
+          <div className="divide-y divide-white/[0.07] obsidian-surface rounded-3xl border border-white/[0.09] overflow-hidden">
             {games.length === 0 ? (
               <div className="p-10 text-center">
                 <p className="font-display text-lg font-semibold text-white">
                   No games added yet
                 </p>
                 <p className="mt-2 text-sm text-zinc-400">
-                  Upload a PWA ZIP above or click Add Game to create a listing manually.
+                  Upload a package in the Game Uploader or create a blank listing manually.
                 </p>
-                <button
-                  type="button"
-                  onClick={startNewGame}
-                  className="mt-5 min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 px-5 text-sm font-semibold text-white cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Create Blank Listing</span>
-                </button>
+                <div className="mt-5 flex flex-wrap justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => startNewGame('uploader')}
+                    className="gold-pill-button min-h-[44px] inline-flex items-center gap-2 rounded-full px-5 text-sm font-extrabold text-[#07080A] cursor-pointer"
+                  >
+                    <UploadCloud className="w-4 h-4" />
+                    <span>Open Game Uploader</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startNewGame('editor')}
+                    className="min-h-[44px] inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 hover:bg-white/10 px-5 text-sm font-semibold text-white cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Create Blank Listing</span>
+                  </button>
+                </div>
               </div>
             ) : (
               games.map((game) => (
@@ -2207,7 +2265,15 @@ export function OwnerStudioPage({
 
                     <button
                       type="button"
-                      onClick={() => loadGameIntoEditor(game)}
+                      onClick={() => loadGameIntoEditor(game, 'uploader')}
+                      className="min-h-[44px] px-4 rounded-xl border border-amber-400/35 bg-amber-400/10 hover:bg-amber-400/20 text-xs font-semibold text-amber-200 cursor-pointer"
+                    >
+                      Open in Uploader
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => loadGameIntoEditor(game, 'editor')}
                       className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
                     >
                       Edit Details
@@ -2253,21 +2319,30 @@ export function OwnerStudioPage({
       {tab === 'editor' && (
         <form
           onSubmit={handleSaveGame}
-          className="rounded-3xl border border-white/[0.08] bg-[#0E1116] p-6 sm:p-8 space-y-6"
+          className="obsidian-surface rounded-3xl border border-amber-400/20 p-6 sm:p-8 space-y-6"
         >
-          <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
             <h2 className="font-display text-xl font-semibold text-white">
               {form.id ? `Editing: ${form.title}` : 'Create New Game Listing'}
             </h2>
-            {form.id && (
+            <div className="flex items-center gap-3">
               <button
                 type="button"
-                onClick={startNewGame}
-                className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
+                onClick={() => selectTab('uploader')}
+                className="text-xs font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
               >
-                Switch to New Game
+                Open Full Uploader
               </button>
-            )}
+              {form.id && (
+                <button
+                  type="button"
+                  onClick={() => startNewGame('editor')}
+                  className="text-xs font-medium text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  Switch to New Game
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -2440,29 +2515,6 @@ export function OwnerStudioPage({
                       onChange={(e) => handleFileUpload(e, 'coverImage')}
                     />
                   </label>
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-zinc-500 mr-1">Studio Presets:</span>
-                  {STUDIO_ARTWORK_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() =>
-                        setForm((prev) => ({
-                          ...prev,
-                          coverImage: preset.url,
-                          heroImage: prev.heroImage || preset.url,
-                        }))
-                      }
-                      className={`px-2 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
-                        form.coverImage === preset.url
-                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
-                          : 'border-white/10 bg-[#07080A] text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
                 </div>
               </div>
 
@@ -2734,15 +2786,15 @@ export function OwnerStudioPage({
           <div className="pt-4 border-t border-white/[0.08] flex justify-end gap-3">
             <button
               type="button"
-              onClick={() => setTab('listings')}
-              className="min-h-[44px] px-5 rounded-xl border border-white/10 hover:bg-white/5 text-sm font-medium text-zinc-300 cursor-pointer"
+              onClick={() => selectTab('listings')}
+              className="min-h-[44px] px-5 rounded-full border border-white/10 hover:bg-white/5 text-sm font-medium text-zinc-300 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={savingGame}
-              className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-6 text-sm font-semibold text-white cursor-pointer"
+              className="gold-pill-button min-h-[44px] inline-flex items-center gap-2 rounded-full disabled:opacity-60 px-6 text-sm font-extrabold text-[#07080A] cursor-pointer"
             >
               <Save className="w-4 h-4" />
               <span>{savingGame ? 'Saving...' : 'Save Game Listing'}</span>
@@ -3322,8 +3374,8 @@ export function OwnerStudioPage({
 
             <button
               type="button"
-              onClick={() => setTab('payhip')}
-              className="w-full min-h-[44px] rounded-xl border border-amber-400/40 bg-amber-400/10 hover:bg-amber-400/20 text-xs font-semibold text-amber-200 transition-colors cursor-pointer"
+              onClick={() => selectTab('payhip')}
+              className="w-full min-h-[44px] rounded-full border border-amber-400/40 bg-amber-400/10 hover:bg-amber-400/20 text-xs font-semibold text-amber-200 transition-colors cursor-pointer"
             >
               Open Payhip &amp; URL Configuration
             </button>

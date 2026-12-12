@@ -2,6 +2,7 @@
 
 @theme {
   --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --font-brand: "Cinzel", "Outfit", ui-serif, Georgia, serif;
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
@@ -9,14 +10,25 @@
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: #07080A;
+    background-color: #06070A;
     color: #F5F7FA;
     color-scheme: dark;
     -webkit-tap-highlight-color: transparent;
   }
 
+  body {
+    background-color: #06070A;
+    background-image:
+      radial-gradient(ellipse 80% 45% at 50% -10%, rgba(245, 196, 81, 0.08), transparent 65%),
+      radial-gradient(ellipse 60% 40% at 10% 35%, rgba(212, 175, 55, 0.04), transparent 60%);
+  }
+
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+  }
+
+  .font-brand {
+    font-family: var(--font-brand);
   }
 
   .tabular-nums {
@@ -24,15 +36,60 @@
   }
 
   :is(button, a, input, select, textarea, [tabindex="0"]):focus-visible {
-    outline: 2px solid #38BDF8;
+    outline: 2px solid #F5C451;
     outline-offset: 2px;
   }
 
   [data-gamepad-mode="true"] :is(button, a, input, select, textarea, [tabindex="0"]):focus {
-    outline: 3px solid #D4AF37;
+    outline: 3px solid #F5C451;
     outline-offset: 3px;
-    box-shadow: 0 0 0 6px rgba(212, 175, 55, 0.18);
+    box-shadow: 0 0 0 6px rgba(245, 196, 81, 0.22);
   }
+}
+
+.gold-brand-text {
+  background: linear-gradient(180deg, #FFF3C4 0%, #F5C451 45%, #C69320 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.gold-pill-button {
+  background: linear-gradient(180deg, #FFE082 0%, #E8B43C 55%, #C58C1A 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    0 8px 24px -6px rgba(232, 180, 60, 0.45);
+}
+
+.gold-pill-button:hover {
+  filter: brightness(1.06);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    0 12px 28px -6px rgba(245, 196, 81, 0.55);
+}
+
+.obsidian-surface {
+  background: linear-gradient(180deg, rgba(18, 21, 29, 0.96) 0%, rgba(11, 13, 18, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 16px 40px -18px rgba(0, 0, 0, 0.85);
+}
+
+.obsidian-card-depth {
+  background: linear-gradient(180deg, #12151E 0%, #0B0D13 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 14px 30px -14px rgba(0, 0, 0, 0.8);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 240ms ease, box-shadow 240ms ease;
+}
+
+.obsidian-card-depth:hover {
+  transform: translateY(-4px);
+  border-color: rgba(245, 196, 81, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 240, 194, 0.16),
+    0 20px 38px -14px rgba(245, 196, 81, 0.16),
+    0 16px 32px -12px rgba(0, 0, 0, 0.9);
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -69,5 +126,8 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  .obsidian-card-depth:hover {
+    transform: none;
   }
 }
