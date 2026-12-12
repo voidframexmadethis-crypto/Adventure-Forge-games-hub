@@ -2,11 +2,14 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import type {ChangeEvent, FormEvent} from 'react';
 import {onAuthStateChanged} from 'firebase/auth';
 import type {User} from 'firebase/auth';
+import type {DocumentData, QueryDocumentSnapshot} from 'firebase/firestore';
 import {
   AlertCircle,
   BarChart3,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cloud,
   Copy,
@@ -24,11 +27,14 @@ import {
   Receipt,
   RefreshCw,
   Save,
+  Search,
   ShieldCheck,
   Trash2,
   Upload,
+  Users,
 } from 'lucide-react';
 import type {
+  CustomerAccountRecord,
   GameCategory,
   GameListingStatus,
   IntegrationReadiness,
@@ -52,9 +58,10 @@ import {
 } from '../firebase.ts';
 import {
   deleteGameFromCloud,
+  getCustomerCloudCount,
   isVerifiedOwnerCloudUser,
   loadAnalyticsSnapshotFromCloud,
-  loadCustomersFromCloud,
+  loadCustomersPageFromCloud,
   loadPurchasesFromCloud,
   loadStudioGamesFromCloud,
   saveAnalyticsSnapshotToCloud,
@@ -222,15 +229,48 @@ export function OwnerStudioPage({
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
-  // Cloud Firestore Persistent Office Storage state
+  // Cloud Firestore Persistent Office Storage & Retry Queue state
   const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [lastCloudSyncedAt, setLastCloudSyncedAt] = useState<string | null>(null);
   const [cloudCustomerCount, setCloudCustomerCount] = useState<number | null>(null);
+  const [cloudPendingCount, setCloudPendingCount] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('af_pending_cloud_sync_v1');
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw) as {
+        gameIds?: unknown[];
+        deletedGameIds?: unknown[];
+        purchaseIds?: unknown[];
+      };
+      return (
+        (Array.isArray(parsed.gameIds) ? parsed.gameIds.length : 0) +
+        (Array.isArray(parsed.deletedGameIds) ? parsed.deletedGameIds.length : 0) +
+        (Array.isArray(parsed.purchaseIds) ? parsed.purchaseIds.length : 0)
+      );
+    } catch {
+      return 0;
+    }
+  });
+
+  // Paginated Registered Customers (Firestore cursor pagination) & Purchase Ledger search/page state
+  const [customerPageRows, setCustomerPageRows] = useState<CustomerAccountRecord[]>([]);
+  const [customerCursorStack, setCustomerCursorStack] = useState<
+    Array<QueryDocumentSnapshot<DocumentData> | null>
+  >([null]);
+  const [customerPageIndex, setCustomerPageIndex] = useState(0);
+  const [customerNextCursor, setCustomerNextCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [customerHasMore, setCustomerHasMore] = useState(false);
+  const [customersLoading, setCustomersLoading] = useState(false);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [purchaseSearch, setPurchaseSearch] = useState('');
+  const [purchasePageIndex, setPurchasePageIndex] = useState(0);
+
   const [confirmDeleteGameId, setConfirmDeleteGameId] = useState<string | null>(null);
   const [deletingGameId, setDeletingGameId] = useState<string | null>(null);
   const autoCloudSyncedUidRef = useRef<string | null>(null);
+  const cloudAnalyticsRestoredRef = useRef<boolean>(false);
 
   const cloudVerifiedOwner = Boolean(
     cloudUser &&
@@ -238,11 +278,181 @@ export function OwnerStudioPage({
       (cloudUser.email || '').toLowerCase() === STUDIO_OWNER_CLOUD_EMAIL,
   );
 
+  const readPendingCloudQueue = useCallback(() => {
+    try {
+      const raw = localStorage.getItem('af_pending_cloud_sync_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          gameIds?: unknown;
+          deletedGameIds?: unknown;
+          purchaseIds?: unknown;
+        };
+        return {
+          gameIds: Array.isArray(parsed.gameIds) ? parsed.gameIds.map(String) : [],
+          deletedGameIds: Array.isArray(parsed.deletedGameIds)
+            ? parsed.deletedGameIds.map(String)
+            : [],
+          purchaseIds: Array.isArray(parsed.purchaseIds) ? parsed.purchaseIds.map(String) : [],
+        };
+      }
+    } catch {
+      // Fallback to empty queue
+    }
+    return {gameIds: [] as string[], deletedGameIds: [] as string[], purchaseIds: [] as string[]};
+  }, []);
+
+  const writePendingCloudQueue = useCallback(
+    (queue: {gameIds: string[]; deletedGameIds: string[]; purchaseIds: string[]}) => {
+      try {
+        localStorage.setItem('af_pending_cloud_sync_v1', JSON.stringify(queue));
+      } catch {
+        // Ignore storage quota issues
+      }
+      setCloudPendingCount(
+        queue.gameIds.length + queue.deletedGameIds.length + queue.purchaseIds.length,
+      );
+    },
+    [],
+  );
+
+  const pushGameToCloudWithQueue = useCallback(
+    async (game: StudioGameRecord): Promise<boolean> => {
+      if (!isVerifiedOwnerCloudUser()) return false;
+      try {
+        await saveGameToCloud(game);
+        const q = readPendingCloudQueue();
+        if (q.gameIds.includes(game.id)) {
+          writePendingCloudQueue({
+            ...q,
+            gameIds: q.gameIds.filter((id) => id !== game.id),
+          });
+        }
+        setLastCloudSyncedAt(new Date().toISOString());
+        setCloudError(null);
+        return true;
+      } catch (err) {
+        const q = readPendingCloudQueue();
+        if (!q.gameIds.includes(game.id)) {
+          writePendingCloudQueue({...q, gameIds: [...q.gameIds, game.id]});
+        }
+        setCloudError(
+          err instanceof Error
+            ? `Cloud sync deferred for “${game.title}” (will retry): ${err.message}`
+            : `Cloud sync deferred for “${game.title}” — click Sync Cloud Now to retry.`,
+        );
+        return false;
+      }
+    },
+    [readPendingCloudQueue, writePendingCloudQueue],
+  );
+
+  const deleteGameFromCloudWithQueue = useCallback(
+    async (gameId: string): Promise<boolean> => {
+      if (!isVerifiedOwnerCloudUser()) return false;
+      try {
+        await deleteGameFromCloud(gameId);
+        const q = readPendingCloudQueue();
+        writePendingCloudQueue({
+          ...q,
+          gameIds: q.gameIds.filter((id) => id !== gameId),
+          deletedGameIds: q.deletedGameIds.filter((id) => id !== gameId),
+        });
+        setLastCloudSyncedAt(new Date().toISOString());
+        setCloudError(null);
+        return true;
+      } catch (err) {
+        const q = readPendingCloudQueue();
+        writePendingCloudQueue({
+          ...q,
+          gameIds: q.gameIds.filter((id) => id !== gameId),
+          deletedGameIds: q.deletedGameIds.includes(gameId)
+            ? q.deletedGameIds
+            : [...q.deletedGameIds, gameId],
+        });
+        setCloudError(
+          err instanceof Error
+            ? `Cloud delete deferred (will retry): ${err.message}`
+            : 'Cloud delete deferred — click Sync Cloud Now to retry.',
+        );
+        return false;
+      }
+    },
+    [readPendingCloudQueue, writePendingCloudQueue],
+  );
+
+  const pushPurchaseToCloudWithQueue = useCallback(
+    async (purchase: PurchaseLedgerRecord): Promise<boolean> => {
+      if (!isVerifiedOwnerCloudUser()) return false;
+      try {
+        await savePurchaseToCloud(purchase);
+        const q = readPendingCloudQueue();
+        if (q.purchaseIds.includes(purchase.id)) {
+          writePendingCloudQueue({
+            ...q,
+            purchaseIds: q.purchaseIds.filter((id) => id !== purchase.id),
+          });
+        }
+        setLastCloudSyncedAt(new Date().toISOString());
+        setCloudError(null);
+        return true;
+      } catch (err) {
+        const q = readPendingCloudQueue();
+        if (!q.purchaseIds.includes(purchase.id)) {
+          writePendingCloudQueue({...q, purchaseIds: [...q.purchaseIds, purchase.id]});
+        }
+        setCloudError(
+          err instanceof Error
+            ? `Purchase cloud sync deferred (will retry): ${err.message}`
+            : 'Purchase cloud sync deferred — click Sync Cloud Now to retry.',
+        );
+        return false;
+      }
+    },
+    [readPendingCloudQueue, writePendingCloudQueue],
+  );
+
+  const loadCustomerAccountsPage = useCallback(
+    async (
+      targetPageIndex: number,
+      cursor: QueryDocumentSnapshot<DocumentData> | null,
+      stackOverride?: Array<QueryDocumentSnapshot<DocumentData> | null>,
+    ) => {
+      if (!isVerifiedOwnerCloudUser()) return;
+      setCustomersLoading(true);
+      try {
+        const [page, totalCount] = await Promise.all([
+          loadCustomersPageFromCloud({pageSize: 25, cursor}),
+          targetPageIndex === 0 ? getCustomerCloudCount() : Promise.resolve(null),
+        ]);
+        setCustomerPageRows(page.customers);
+        setCustomerHasMore(page.hasMore);
+        setCustomerNextCursor(page.nextCursor);
+        setCustomerPageIndex(targetPageIndex);
+        if (stackOverride) {
+          setCustomerCursorStack(stackOverride);
+        }
+        if (typeof totalCount === 'number') {
+          setCloudCustomerCount(totalCount);
+        }
+      } catch (err) {
+        setCloudError(
+          err instanceof Error
+            ? `Unable to load customer accounts: ${err.message}`
+            : 'Unable to load paginated customer accounts.',
+        );
+      } finally {
+        setCustomersLoading(false);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCloudUser(user);
       if (!user) {
         autoCloudSyncedUidRef.current = null;
+        cloudAnalyticsRestoredRef.current = false;
       }
     });
     return () => unsubscribe();
@@ -302,7 +512,14 @@ export function OwnerStudioPage({
         return;
       }
       setAnalyticsData(data.analytics);
-      if (isVerifiedOwnerCloudUser()) {
+      const hasAnyActivity =
+        data.analytics.lastUpdatedAt !== null ||
+        data.analytics.totals.pageViews > 0 ||
+        data.analytics.totals.gameViews > 0 ||
+        data.analytics.totals.checkoutClicks > 0 ||
+        data.analytics.totals.trailerPlays > 0 ||
+        data.analytics.totals.authorizedDownloads > 0;
+      if (isVerifiedOwnerCloudUser() && cloudAnalyticsRestoredRef.current && hasAnyActivity) {
         saveAnalyticsSnapshotToCloud(data.analytics)
           .then(() => {
             setLastCloudSyncedAt(new Date().toISOString());
@@ -324,22 +541,52 @@ export function OwnerStudioPage({
       setCloudSyncing(true);
       setCloudError(null);
       try {
-        const [cloudGames, cloudPurchases, cloudAnalytics, cloudCustomers] = await Promise.all([
-          loadStudioGamesFromCloud(),
-          loadPurchasesFromCloud(),
-          loadAnalyticsSnapshotFromCloud(),
-          loadCustomersFromCloud().catch(() => []),
-        ]);
-        setCloudCustomerCount(cloudCustomers.length);
+        // 1. Flush any deferred cloud deletes or pending local writes first
+        const queue = readPendingCloudQueue();
+        if (queue.deletedGameIds.length > 0) {
+          const remainingDeletes: string[] = [];
+          for (const deletedId of queue.deletedGameIds) {
+            try {
+              await deleteGameFromCloud(deletedId);
+            } catch {
+              remainingDeletes.push(deletedId);
+            }
+          }
+          queue.deletedGameIds = remainingDeletes;
+          queue.gameIds = queue.gameIds.filter((id) => !remainingDeletes.includes(id));
+          writePendingCloudQueue(queue);
+        }
 
-        // Hydrate server runtime store with any listings or purchases saved in Cloud Firestore
+        const [cloudGames, cloudPurchases, cloudAnalytics, customerCount, firstCustomerPage] =
+          await Promise.all([
+            loadStudioGamesFromCloud(),
+            loadPurchasesFromCloud(),
+            loadAnalyticsSnapshotFromCloud(),
+            getCustomerCloudCount(),
+            loadCustomersPageFromCloud({pageSize: 25, cursor: null}),
+          ]);
+
+        setCloudCustomerCount(
+          typeof customerCount === 'number' ? customerCount : firstCustomerPage.customers.length,
+        );
+        setCustomerPageRows(firstCustomerPage.customers);
+        setCustomerHasMore(firstCustomerPage.hasMore);
+        setCustomerNextCursor(firstCustomerPage.nextCursor);
+        setCustomerPageIndex(0);
+        setCustomerCursorStack([null]);
+
+        // Exclude any games still awaiting deferred cloud deletion
+        const pendingDeleteSet = new Set(readPendingCloudQueue().deletedGameIds);
+        const filteredCloudGames = cloudGames.filter((g) => !pendingDeleteSet.has(g.id));
+
+        // 2. Bidirectionally merge cloud games & purchases with the server runtime store
         const syncRes = await fetch('/api/studio/sync-from-cloud', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${studioToken}`,
           },
-          body: JSON.stringify({games: cloudGames, purchases: cloudPurchases}),
+          body: JSON.stringify({games: filteredCloudGames, purchases: cloudPurchases}),
         });
         if (syncRes.status === 401) {
           onLogout('Your Owner Studio session expired. Please sign in again.');
@@ -361,39 +608,62 @@ export function OwnerStudioPage({
           setPurchases(syncData.purchases);
         }
 
-        // Push any local-only or newer server games/purchases up to Cloud Firestore
-        const cloudGameById = new Map(cloudGames.map((g) => [g.id, g]));
+        // 3. Push any local-only, queued, or newer/changed games & purchases (including refunds) to Cloud Firestore
+        const currentQueue = readPendingCloudQueue();
+        const queuedGameSet = new Set(currentQueue.gameIds);
+        const queuedPurchaseSet = new Set(currentQueue.purchaseIds);
+
+        const cloudGameById = new Map(filteredCloudGames.map((g) => [g.id, g]));
+        const nextQueuedGames = new Set<string>();
         for (const game of mergedGames) {
           const remote = cloudGameById.get(game.id);
-          if (!remote || game.updatedAt > remote.updatedAt) {
-            await saveGameToCloud(game);
+          const localTs = Date.parse(game.updatedAt) || 0;
+          const remoteTs = remote ? Date.parse(remote.updatedAt) || 0 : 0;
+          if (!remote || queuedGameSet.has(game.id) || localTs > remoteTs) {
+            try {
+              await saveGameToCloud(game);
+            } catch {
+              nextQueuedGames.add(game.id);
+            }
           }
         }
 
-        const cloudPurchaseIds = new Set(cloudPurchases.map((p) => p.id));
+        const cloudPurchaseById = new Map(cloudPurchases.map((p) => [p.id, p]));
+        const nextQueuedPurchases = new Set<string>();
         for (const purchase of mergedPurchases) {
-          if (!cloudPurchaseIds.has(purchase.id)) {
-            await savePurchaseToCloud(purchase);
+          const remote = cloudPurchaseById.get(purchase.id);
+          const localTs = Date.parse(purchase.updatedAt || purchase.recordedAt) || 0;
+          const remoteTs = remote ? Date.parse(remote.updatedAt || remote.recordedAt) || 0 : 0;
+          const differsInFields = Boolean(
+            remote &&
+              (remote.status !== purchase.status ||
+                remote.gameId !== purchase.gameId ||
+                remote.customerEmail.toLowerCase() !== purchase.customerEmail.toLowerCase() ||
+                Boolean(remote.refundedAt) !== Boolean(purchase.refundedAt)),
+          );
+          if (!remote || queuedPurchaseSet.has(purchase.id) || differsInFields || localTs > remoteTs) {
+            try {
+              await savePurchaseToCloud(purchase);
+            } catch {
+              nextQueuedPurchases.add(purchase.id);
+            }
           }
         }
 
-        // Sync analytics between server & cloud (restore on empty server restart; otherwise save latest)
+        writePendingCloudQueue({
+          gameIds: Array.from(nextQueuedGames),
+          deletedGameIds: currentQueue.deletedGameIds,
+          purchaseIds: Array.from(nextQueuedPurchases),
+        });
+
+        // 4. Sync analytics bidirectionally (safe merge after restart + preserves post-reset baseline)
         const aRes = await fetch('/api/studio/analytics', {
           headers: {Authorization: `Bearer ${studioToken}`},
         });
         if (aRes.ok) {
           const aJson = (await aRes.json()) as {analytics?: LiveAnalyticsSummary};
-          const localAnalytics = aJson.analytics;
-          if (localAnalytics) {
-            const localIsEmpty =
-              localAnalytics.lastUpdatedAt === null &&
-              localAnalytics.totals.pageViews === 0 &&
-              localAnalytics.totals.gameViews === 0 &&
-              localAnalytics.totals.checkoutClicks === 0 &&
-              localAnalytics.totals.trailerPlays === 0 &&
-              localAnalytics.totals.authorizedDownloads === 0 &&
-              localAnalytics.recentEvents.length === 0;
-
+          let latestAnalytics = aJson.analytics;
+          if (latestAnalytics) {
             const cloudHasData = Boolean(
               cloudAnalytics &&
                 (cloudAnalytics.lastUpdatedAt !== null ||
@@ -405,7 +675,7 @@ export function OwnerStudioPage({
                   cloudAnalytics.recentEvents.length > 0),
             );
 
-            if (localIsEmpty && cloudHasData && cloudAnalytics) {
+            if (cloudHasData && cloudAnalytics) {
               const restoreRes = await fetch('/api/studio/analytics/restore', {
                 method: 'POST',
                 headers: {
@@ -419,13 +689,13 @@ export function OwnerStudioPage({
                   analytics?: LiveAnalyticsSummary;
                 };
                 if (restoredJson.analytics) {
-                  setAnalyticsData(restoredJson.analytics);
+                  latestAnalytics = restoredJson.analytics;
                 }
               }
-            } else {
-              setAnalyticsData(localAnalytics);
-              await saveAnalyticsSnapshotToCloud(localAnalytics);
             }
+            setAnalyticsData(latestAnalytics);
+            await saveAnalyticsSnapshotToCloud(latestAnalytics);
+            cloudAnalyticsRestoredRef.current = true;
           }
         }
 
@@ -434,10 +704,18 @@ export function OwnerStudioPage({
         }
         const nowIso = new Date().toISOString();
         setLastCloudSyncedAt(nowIso);
-        if (options?.manual) {
+        const remainingPending =
+          nextQueuedGames.size + currentQueue.deletedGameIds.length + nextQueuedPurchases.size;
+        if (remainingPending > 0) {
+          setCloudError(
+            `${remainingPending} item(s) could not finish syncing to Cloud Firestore. Click Sync Cloud Now to retry.`,
+          );
+        } else if (options?.manual) {
           setStudioStatus(
             `Cloud storage synced (${mergedGames.length} game listing${
               mergedGames.length === 1 ? '' : 's'
+            } and ${mergedPurchases.length} purchase record${
+              mergedPurchases.length === 1 ? '' : 's'
             } backed up to Firestore).`,
           );
         }
@@ -451,7 +729,13 @@ export function OwnerStudioPage({
         setCloudSyncing(false);
       }
     },
-    [studioToken, onLogout, onRefreshCatalog],
+    [
+      studioToken,
+      onLogout,
+      onRefreshCatalog,
+      readPendingCloudQueue,
+      writePendingCloudQueue,
+    ],
   );
 
   const handleConnectCloudStorage = async () => {
@@ -478,7 +762,14 @@ export function OwnerStudioPage({
   const handleDisconnectCloudStorage = async () => {
     await signOutOwnerCloud();
     autoCloudSyncedUidRef.current = null;
+    cloudAnalyticsRestoredRef.current = false;
     setLastCloudSyncedAt(null);
+    setCloudCustomerCount(null);
+    setCustomerPageRows([]);
+    setCustomerCursorStack([null]);
+    setCustomerNextCursor(null);
+    setCustomerPageIndex(0);
+    setCustomerHasMore(false);
     setStudioStatus('Disconnected Google Cloud Storage.');
   };
 
@@ -803,9 +1094,9 @@ export function OwnerStudioPage({
         return;
       }
 
+      let cloudSaved = false;
       if (isVerifiedOwnerCloudUser()) {
-        await saveGameToCloud(data.game);
-        setLastCloudSyncedAt(new Date().toISOString());
+        cloudSaved = await pushGameToCloudWithQueue(data.game);
       }
       await fetchStudioData();
       await onRefreshCatalog();
@@ -834,7 +1125,13 @@ export function OwnerStudioPage({
           data.pwaBundle.manifestFound ? ', PWA manifest detected' : ''
         })${
           data.game.status === 'published' ? ' — Published to storefront.' : ' — Saved as Draft.'
-        }${isVerifiedOwnerCloudUser() ? ' Saved to Cloud.' : ''}`,
+        }${
+          isVerifiedOwnerCloudUser()
+            ? cloudSaved
+              ? ' Saved to Cloud.'
+              : ' Cloud sync queued for retry.'
+            : ''
+        }`,
       );
     } catch {
       setStudioStatus('ZIP upload failed. Ensure the .zip is valid and under 50 MB.');
@@ -862,14 +1159,16 @@ export function OwnerStudioPage({
       }
       const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
       if (res.ok && data.game) {
+        let cloudSaved = false;
         if (isVerifiedOwnerCloudUser()) {
-          await saveGameToCloud(data.game);
-          setLastCloudSyncedAt(new Date().toISOString());
+          cloudSaved = await pushGameToCloudWithQueue(data.game);
         }
         await fetchStudioData();
         await onRefreshCatalog();
         setStudioStatus(
-          `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'}.`,
+          `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'}.${
+            isVerifiedOwnerCloudUser() && !cloudSaved ? ' (Cloud sync queued for retry.)' : ''
+          }`,
         );
       }
     } catch {
@@ -895,8 +1194,7 @@ export function OwnerStudioPage({
         return;
       }
       if (isVerifiedOwnerCloudUser()) {
-        await deleteGameFromCloud(game.id);
-        setLastCloudSyncedAt(new Date().toISOString());
+        await deleteGameFromCloudWithQueue(game.id);
       }
       setConfirmDeleteGameId(null);
       if (form.id === game.id) {
@@ -1032,16 +1330,20 @@ export function OwnerStudioPage({
         setStudioStatus(data.error || 'Failed to save game.');
         return;
       }
+      let cloudSaved = false;
       if (isVerifiedOwnerCloudUser()) {
-        await saveGameToCloud(data.game);
-        setLastCloudSyncedAt(new Date().toISOString());
+        cloudSaved = await pushGameToCloudWithQueue(data.game);
       }
       await fetchStudioData();
       await onRefreshCatalog();
       setForm((prev) => ({...prev, id: data.game!.id}));
       setStudioStatus(
         `Saved “${data.game.title}” to the catalog${
-          isVerifiedOwnerCloudUser() ? ' & synced to Cloud Storage.' : '.'
+          isVerifiedOwnerCloudUser()
+            ? cloudSaved
+              ? ' & synced to Cloud Storage.'
+              : ' (Cloud sync queued for retry).'
+            : '.'
         }`,
       );
     } catch {
@@ -1077,15 +1379,19 @@ export function OwnerStudioPage({
         setStudioStatus(data.error || 'Could not record purchase.');
         return;
       }
+      let cloudSaved = false;
       if (data.purchase && isVerifiedOwnerCloudUser()) {
-        await savePurchaseToCloud(data.purchase);
-        setLastCloudSyncedAt(new Date().toISOString());
+        cloudSaved = await pushPurchaseToCloudWithQueue(data.purchase);
       }
       setPurchaseEmail('');
       setPurchaseTxnId('');
       await fetchStudioData();
       void fetchAnalytics();
-      setStudioStatus('Purchase ledger entry added.');
+      setStudioStatus(
+        `Purchase ledger entry added${
+          isVerifiedOwnerCloudUser() && !cloudSaved ? ' (Cloud sync queued for retry).' : '.'
+        }`,
+      );
     } catch {
       setStudioStatus('Network error recording purchase.');
     }
@@ -1112,8 +1418,7 @@ export function OwnerStudioPage({
       const data = (await res.json()) as {purchase?: PurchaseLedgerRecord};
       if (res.ok) {
         if (data.purchase && isVerifiedOwnerCloudUser()) {
-          await savePurchaseToCloud(data.purchase);
-          setLastCloudSyncedAt(new Date().toISOString());
+          await pushPurchaseToCloudWithQueue(data.purchase);
         }
         await fetchStudioData();
         void fetchAnalytics();
@@ -1219,6 +1524,12 @@ export function OwnerStudioPage({
                       · Synced {new Date(lastCloudSyncedAt).toLocaleTimeString()}
                     </span>
                   )}
+                  {cloudPendingCount > 0 && (
+                    <span className="text-amber-300 font-mono tabular-nums">
+                      {' '}
+                      · {cloudPendingCount} pending retry
+                    </span>
+                  )}
                 </>
               ) : cloudUser ? (
                 <>
@@ -1246,10 +1557,20 @@ export function OwnerStudioPage({
                 type="button"
                 disabled={cloudSyncing}
                 onClick={() => void syncStudioWithCloud({manual: true})}
-                className="min-h-[42px] px-4 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 text-xs font-semibold text-emerald-200 inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                className={`min-h-[42px] px-4 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                  cloudPendingCount > 0
+                    ? 'border-amber-400/50 bg-amber-400/15 hover:bg-amber-400/25 text-amber-200'
+                    : 'border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200'
+                }`}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${cloudSyncing ? 'animate-spin' : ''}`} />
-                <span>{cloudSyncing ? 'Syncing...' : 'Sync Cloud Now'}</span>
+                <span>
+                  {cloudSyncing
+                    ? 'Syncing...'
+                    : cloudPendingCount > 0
+                      ? `Retry Cloud Sync (${cloudPendingCount})`
+                      : 'Sync Cloud Now'}
+                </span>
               </button>
               <button
                 type="button"
@@ -1600,8 +1921,7 @@ export function OwnerStudioPage({
           integrations={integrations}
           onGameSaved={async (savedGame) => {
             if (isVerifiedOwnerCloudUser()) {
-              await saveGameToCloud(savedGame);
-              setLastCloudSyncedAt(new Date().toISOString());
+              await pushGameToCloudWithQueue(savedGame);
             }
           }}
           onRefreshAll={async () => {
@@ -2335,116 +2655,369 @@ export function OwnerStudioPage({
         </form>
       )}
 
-      {/* TAB 3: Customer Purchases Ledger */}
-      {tab === 'purchases' && (
-        <div className="space-y-6">
-          <form
-            onSubmit={handleRecordPurchase}
-            className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-4"
-          >
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <Receipt className="w-5 h-5 text-amber-300" />
-                <h2 className="font-display text-lg font-semibold text-white">
-                  Customer Purchase Ledger
-                </h2>
-              </div>
-              <span
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border text-xs font-semibold w-fit ${
-                  integrations?.customerAuthConfigured
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                    : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {integrations?.customerAuthConfigured
-                    ? 'Customer Email Verification & Matching Active'
-                    : 'Customer Auth Pending'}
-                </span>
-              </span>
-            </div>
-            <p className="text-xs text-zinc-400">
-              Verified Payhip webhook orders appear automatically here and unlock downloads only when a customer signs in and verifies ownership of the matching email address.
-            </p>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <input
-                type="email"
-                required
-                value={purchaseEmail}
-                onChange={(e) => setPurchaseEmail(e.target.value)}
-                placeholder="customer@example.com"
-                className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
-              />
-              <select
-                value={purchaseGameId}
-                onChange={(e) => setPurchaseGameId(e.target.value)}
-                className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
-              >
-                {games.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.title}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                value={purchaseTxnId}
-                onChange={(e) => setPurchaseTxnId(e.target.value)}
-                placeholder="Payhip Transaction ID (optional)"
-                className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm font-mono text-white focus:outline-none focus:border-sky-400"
-              />
-            </div>
-            <button
-              type="submit"
-              className="min-h-[44px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs font-bold text-[#07080A] cursor-pointer"
-            >
-              Add Ledger Entry
-            </button>
-          </form>
+      {/* TAB 3: Customer Purchases Ledger & Paginated Customer Directory */}
+      {tab === 'purchases' &&
+        (() => {
+          const PURCHASE_PAGE_SIZE = 25;
+          const normalizedPurchaseQuery = purchaseSearch.trim().toLowerCase();
+          const filteredPurchases = normalizedPurchaseQuery
+            ? purchases.filter(
+                (p) =>
+                  p.customerEmail.toLowerCase().includes(normalizedPurchaseQuery) ||
+                  p.gameTitle.toLowerCase().includes(normalizedPurchaseQuery) ||
+                  p.payhipTransactionId.toLowerCase().includes(normalizedPurchaseQuery) ||
+                  p.status.toLowerCase().includes(normalizedPurchaseQuery),
+              )
+            : purchases;
+          const totalPurchasePages = Math.max(
+            1,
+            Math.ceil(filteredPurchases.length / PURCHASE_PAGE_SIZE),
+          );
+          const safePurchasePage = Math.min(purchasePageIndex, totalPurchasePages - 1);
+          const pagedPurchases = filteredPurchases.slice(
+            safePurchasePage * PURCHASE_PAGE_SIZE,
+            (safePurchasePage + 1) * PURCHASE_PAGE_SIZE,
+          );
 
-          <div className="rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
-            {purchases.length === 0 ? (
-              <div className="p-8 text-center text-sm text-zinc-400">
-                No purchase records recorded yet.
-              </div>
-            ) : (
-              <div className="divide-y divide-white/[0.07]">
-                {purchases.map((p) => (
-                  <div
-                    key={p.id}
-                    className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          const normalizedCustomerQuery = customerSearch.trim().toLowerCase();
+          const filteredCustomers = normalizedCustomerQuery
+            ? customerPageRows.filter(
+                (c) =>
+                  c.email.toLowerCase().includes(normalizedCustomerQuery) ||
+                  c.displayName.toLowerCase().includes(normalizedCustomerQuery),
+              )
+            : customerPageRows;
+
+          return (
+            <div className="space-y-6">
+              <form
+                onSubmit={handleRecordPurchase}
+                className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-4"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <Receipt className="w-5 h-5 text-amber-300" />
+                    <h2 className="font-display text-lg font-semibold text-white">
+                      Customer Purchase Ledger ({purchases.length})
+                    </h2>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border text-xs font-semibold w-fit ${
+                      integrations?.customerAuthConfigured
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                        : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
+                    }`}
                   >
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-white truncate">
-                        {p.customerEmail} · <span className="text-emerald-400">{p.gameTitle}</span>
-                      </p>
-                      <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
-                        Txn: {p.payhipTransactionId} · Source: {p.source}
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {integrations?.customerAuthConfigured
+                        ? 'Customer Email Verification & Matching Active'
+                        : 'Customer Auth Pending'}
+                    </span>
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Verified Payhip webhook orders appear automatically here and unlock downloads only when a customer signs in and verifies ownership of the matching email address.
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <input
+                    type="email"
+                    required
+                    value={purchaseEmail}
+                    onChange={(e) => setPurchaseEmail(e.target.value)}
+                    placeholder="customer@example.com"
+                    className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
+                  />
+                  <select
+                    value={purchaseGameId}
+                    onChange={(e) => setPurchaseGameId(e.target.value)}
+                    className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
+                  >
+                    {games.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.title}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={purchaseTxnId}
+                    onChange={(e) => setPurchaseTxnId(e.target.value)}
+                    placeholder="Payhip Transaction ID (optional)"
+                    className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm font-mono text-white focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs font-bold text-[#07080A] cursor-pointer"
+                >
+                  Add Ledger Entry
+                </button>
+              </form>
+
+              <div className="rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
+                {purchases.length > 0 && (
+                  <div className="p-4 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="relative flex-1 max-w-sm">
+                      <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="search"
+                        value={purchaseSearch}
+                        onChange={(e) => {
+                          setPurchaseSearch(e.target.value);
+                          setPurchasePageIndex(0);
+                        }}
+                        placeholder="Filter ledger by email, game, transaction ID..."
+                        className="w-full min-h-[40px] rounded-xl border border-white/10 bg-[#07080A] pl-10 pr-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                    <p className="text-xs font-mono text-zinc-400 tabular-nums">
+                      Showing {filteredPurchases.length === 0 ? 0 : safePurchasePage * PURCHASE_PAGE_SIZE + 1}–
+                      {Math.min((safePurchasePage + 1) * PURCHASE_PAGE_SIZE, filteredPurchases.length)} of{' '}
+                      {filteredPurchases.length}
+                    </p>
+                  </div>
+                )}
+
+                {filteredPurchases.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-zinc-400">
+                    {purchases.length === 0
+                      ? 'No purchase records recorded yet.'
+                      : 'No matching purchase records found.'}
+                  </div>
+                ) : (
+                  <>
+                    <div className="divide-y divide-white/[0.07]">
+                      {pagedPurchases.map((p) => (
+                        <div
+                          key={p.id}
+                          className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">
+                              {p.customerEmail} · <span className="text-emerald-400">{p.gameTitle}</span>
+                            </p>
+                            <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
+                              Txn: {p.payhipTransactionId} · Source: {p.source}
+                              {p.refundedAt ? ` · Refunded ${new Date(p.refundedAt).toLocaleDateString()}` : ''}
+                            </p>
+                          </div>
+                          <select
+                            value={p.status}
+                            onChange={(e) =>
+                              handleUpdatePurchaseStatus(
+                                p.id,
+                                e.target.value as 'verified' | 'pending_verification' | 'refunded',
+                              )
+                            }
+                            aria-label={`Purchase status for ${p.customerEmail}`}
+                            className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3 text-xs text-zinc-200"
+                          >
+                            <option value="pending_verification">Pending Verification</option>
+                            <option value="verified">Verified</option>
+                            <option value="refunded">Refunded</option>
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+
+                    {totalPurchasePages > 1 && (
+                      <div className="p-4 border-t border-white/[0.07] flex items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          disabled={safePurchasePage === 0}
+                          onClick={() => setPurchasePageIndex((prev) => Math.max(0, prev - 1))}
+                          className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          <span>Previous</span>
+                        </button>
+                        <span className="text-xs font-mono text-zinc-400 tabular-nums">
+                          Page {safePurchasePage + 1} of {totalPurchasePages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safePurchasePage >= totalPurchasePages - 1}
+                          onClick={() =>
+                            setPurchasePageIndex((prev) => Math.min(totalPurchasePages - 1, prev + 1))
+                          }
+                          className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span>Next</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Paginated Verified Customer Accounts Directory (Firestore Cursor Pagination — No Cap) */}
+              <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] overflow-hidden">
+                <div className="p-5 sm:p-6 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Users className="w-5 h-5 text-sky-400 shrink-0" />
+                    <div>
+                      <h3 className="font-display text-lg font-semibold text-white">
+                        Verified Customer Accounts
+                        {cloudCustomerCount !== null ? ` (${cloudCustomerCount})` : ''}
+                      </h3>
+                      <p className="text-xs text-zinc-400">
+                        Loaded in pages of 25 directly from Cloud Firestore with no account cap.
                       </p>
                     </div>
-                    <select
-                      value={p.status}
-                      onChange={(e) =>
-                        handleUpdatePurchaseStatus(
-                          p.id,
-                          e.target.value as 'verified' | 'pending_verification' | 'refunded',
-                        )
-                      }
-                      aria-label={`Purchase status for ${p.customerEmail}`}
-                      className="min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3 text-xs text-zinc-200"
-                    >
-                      <option value="pending_verification">Pending Verification</option>
-                      <option value="verified">Verified</option>
-                      <option value="refunded">Refunded</option>
-                    </select>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+
+                  {cloudVerifiedOwner && (
+                    <button
+                      type="button"
+                      disabled={customersLoading}
+                      onClick={() => void loadCustomerAccountsPage(0, null, [null])}
+                      className="min-h-[40px] px-3.5 rounded-xl border border-white/10 hover:border-sky-400/40 text-xs font-medium text-zinc-200 inline-flex items-center gap-2 cursor-pointer disabled:opacity-60 self-start sm:self-auto"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${customersLoading ? 'animate-spin' : ''}`} />
+                      <span>{customersLoading ? 'Loading...' : 'Refresh Directory'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {!cloudVerifiedOwner ? (
+                  <div className="p-6 text-xs text-zinc-400 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <span>
+                      Connect Google Cloud Owner Storage above ({STUDIO_OWNER_CLOUD_EMAIL}) to browse paginated customer accounts in Firestore.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleConnectCloudStorage()}
+                      className="min-h-[38px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs font-bold text-[#07080A] shrink-0 cursor-pointer"
+                    >
+                      Connect Google Cloud
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="p-4 border-b border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="relative flex-1 max-w-sm">
+                        <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="search"
+                          value={customerSearch}
+                          onChange={(e) => setCustomerSearch(e.target.value)}
+                          placeholder="Filter current page by customer email or name..."
+                          className="w-full min-h-[40px] rounded-xl border border-white/10 bg-[#07080A] pl-10 pr-3 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
+                        />
+                      </div>
+                      <span className="text-xs font-mono text-zinc-400 tabular-nums">
+                        Page {customerPageIndex + 1} · {customerPageRows.length} on page
+                        {cloudCustomerCount !== null ? ` · ${cloudCustomerCount} total` : ''}
+                      </span>
+                    </div>
+
+                    {filteredCustomers.length === 0 ? (
+                      <div className="p-8 text-center text-sm text-zinc-400">
+                        {customersLoading
+                          ? 'Loading verified customer accounts...'
+                          : customerPageRows.length === 0
+                            ? 'No verified customer accounts recorded on this page yet.'
+                            : 'No customers on this page match your filter.'}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-white/[0.07]">
+                        {filteredCustomers.map((c) => {
+                          const customerEmailLower = c.email.trim().toLowerCase();
+                          const customerOrders = purchases.filter(
+                            (p) => p.customerEmail.trim().toLowerCase() === customerEmailLower,
+                          );
+                          const verifiedCount = customerOrders.filter(
+                            (p) => p.status === 'verified',
+                          ).length;
+                          const refundedCount = customerOrders.filter(
+                            (p) => p.status === 'refunded',
+                          ).length;
+
+                          return (
+                            <div
+                              key={c.uid}
+                              className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-white truncate">
+                                  {c.displayName || c.email}{' '}
+                                  <span className="text-xs font-mono font-normal text-sky-300">
+                                    ({c.email})
+                                  </span>
+                                </p>
+                                <p className="mt-0.5 text-xs font-mono text-zinc-400 truncate">
+                                  Provider: {c.authProvider} · Last Device:{' '}
+                                  {c.lastDevice || 'Web Browser'}
+                                  {c.lastSignInAt
+                                    ? ` · Last Sign-In: ${new Date(c.lastSignInAt).toLocaleDateString()}`
+                                    : ''}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs font-mono">
+                                <span className="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
+                                  {verifiedCount} verified
+                                </span>
+                                {refundedCount > 0 && (
+                                  <span className="px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300">
+                                    {refundedCount} refunded
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(customerPageIndex > 0 || customerHasMore) && (
+                      <div className="p-4 border-t border-white/[0.07] flex items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          disabled={customerPageIndex === 0 || customersLoading}
+                          onClick={() => {
+                            const prevIdx = Math.max(0, customerPageIndex - 1);
+                            const prevCursor = customerCursorStack[prevIdx] ?? null;
+                            void loadCustomerAccountsPage(
+                              prevIdx,
+                              prevCursor,
+                              customerCursorStack.slice(0, prevIdx + 1),
+                            );
+                          }}
+                          className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          <span>Previous 25</span>
+                        </button>
+                        <span className="text-xs font-mono text-zinc-400 tabular-nums">
+                          Page {customerPageIndex + 1}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!customerHasMore || !customerNextCursor || customersLoading}
+                          onClick={() => {
+                            if (!customerNextCursor) return;
+                            const nextIdx = customerPageIndex + 1;
+                            const nextStack = [
+                              ...customerCursorStack.slice(0, nextIdx),
+                              customerNextCursor,
+                            ];
+                            void loadCustomerAccountsPage(nextIdx, customerNextCursor, nextStack);
+                          }}
+                          className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span>Next 25</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
+          );
+        })()}
 
       {/* TAB 4: Payhip Webhooks & Face ID Passkey Enrollment */}
       {tab === 'security' && (

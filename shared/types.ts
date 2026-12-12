@@ -74,6 +74,8 @@ export interface PurchaseLedgerRecord {
   status: 'pending_verification' | 'verified' | 'refunded';
   source: 'payhip_webhook' | 'studio_manual';
   recordedAt: string;
+  updatedAt?: string;
+  refundedAt?: string;
 }
 
 export interface WebhookTestStatus {
@@ -105,6 +107,8 @@ export interface CustomerPurchaseMatch {
   status: 'pending_verification' | 'verified' | 'refunded';
   source: 'payhip_webhook' | 'studio_manual';
   recordedAt: string;
+  updatedAt?: string;
+  refundedAt?: string;
   downloadAvailable: boolean;
 }
 

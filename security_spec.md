@@ -22,4 +22,6 @@
 12. Admin create on `public_games/ok-1` with `description` > 8000 chars or `screenshots.size() > 20`: denied by size/array bounds.
 13. Unverified customer (`email_verified: false`) or mismatched email write to `customers/{uid}`: denied by `isEmailVerified()` and `incoming().email.lower() == request.auth.token.email.lower()`.
 14. Authenticated customer attempting to read another customer's `/customers/{otherUid}` document: denied because `request.auth.uid == userId` fails.
+15. Authenticated customer attempting to create/update `studio_purchases/{id}` (granting self purchase or altering `refunded` -> `verified`): denied because `allow create, update: if isAdmin()`.
+16. Authenticated customer attempting to inject purchase/role shadow keys into `/customers/{uid}`: denied by `isValidCustomerAccount()` `hasOnly(...)` allowlist.
 

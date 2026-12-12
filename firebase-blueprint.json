@@ -121,6 +121,7 @@
           "enum": ["payhip_webhook", "studio_manual"]
         },
         "recordedAt": { "type": "string", "maxLength": 64 },
+        "refundedAt": { "type": "string", "maxLength": 64 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

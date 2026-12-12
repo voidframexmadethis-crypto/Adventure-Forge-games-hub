@@ -29,7 +29,11 @@ service cloud.firestore {
 
     function isAdmin() {
       return isEmailVerified() && (
-        request.auth.token.email == 'tyroxmadethis@gmail.com' ||
+        (
+          ('email' in request.auth.token) &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'tyroxmadethis@gmail.com'
+        ) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -187,7 +191,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'customerEmail', 'gameId', 'gameTitle', 'payhipProductId',
-          'payhipTransactionId', 'status', 'source', 'recordedAt',
+          'payhipTransactionId', 'status', 'source', 'recordedAt', 'refundedAt',
           'ownerId', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == purchaseId && data.id.size() <= 128 &&
@@ -199,6 +203,7 @@ service cloud.firestore {
         data.status in ['pending_verification', 'verified', 'refunded'] &&
         data.source in ['payhip_webhook', 'studio_manual'] &&
         data.recordedAt is string && data.recordedAt.size() <= 64 &&
+        (!('refundedAt' in data) || data.refundedAt == null || (data.refundedAt is string && data.refundedAt.size() <= 64)) &&
         data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -334,7 +339,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'customerEmail', 'gameId', 'gameTitle', 'payhipProductId',
-          'payhipTransactionId', 'status', 'source', 'recordedAt', 'updatedAt'
+          'payhipTransactionId', 'status', 'source', 'recordedAt', 'refundedAt', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(purchaseId);
     }

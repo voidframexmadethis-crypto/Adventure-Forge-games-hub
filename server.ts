@@ -25,7 +25,7 @@ import type {
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, '.data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
@@ -177,6 +177,15 @@ function extractBearerToken(req: Request): string | undefined {
   return trimmed || undefined;
 }
 
+function makeDeterministicPayhipId(transactionId: string): string {
+  const clean = transactionId.trim().replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_');
+  if (clean && clean.length <= 120 && /^[a-zA-Z0-9_-]+$/.test(`ph_${clean}`)) {
+    return `ph_${clean}`;
+  }
+  const hash = crypto.createHash('sha256').update(transactionId.trim()).digest('hex').slice(0, 32);
+  return `ph_${hash}`;
+}
+
 function doesPurchaseMatchGame(
   purchase: PurchaseLedgerRecord,
   game: StudioGameRecord,
@@ -213,19 +222,34 @@ function hasVerifiedPurchaseForGame(
   customerEmail: string,
   game: StudioGameRecord,
 ): boolean {
+  if (game.status === 'draft') return false;
   const normalized = customerEmail.trim().toLowerCase();
   if (!normalized) return false;
+  const refundedTxnIds = new Set(
+    store.purchases
+      .filter(
+        (p) =>
+          p.status === 'refunded' &&
+          p.source === 'payhip_webhook' &&
+          Boolean(p.payhipTransactionId?.trim()),
+      )
+      .map((p) => p.payhipTransactionId.trim()),
+  );
   return store.purchases.some(
     (p) =>
       p.status === 'verified' &&
       p.customerEmail.trim().toLowerCase() === normalized &&
-      doesPurchaseMatchGame(p, game),
+      doesPurchaseMatchGame(p, game) &&
+      (!p.payhipTransactionId?.trim() ||
+        p.source !== 'payhip_webhook' ||
+        !refundedTxnIds.has(p.payhipTransactionId.trim())),
   );
 }
 
 function reconcileUnmappedPurchasesForGame(store: StoreState, game: StudioGameRecord) {
   if (!game.payhipProductId) return;
   const prodLower = game.payhipProductId.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
   for (let i = 0; i < store.purchases.length; i++) {
     const p = store.purchases[i];
     if (
@@ -237,6 +261,7 @@ function reconcileUnmappedPurchasesForGame(store: StoreState, game: StudioGameRe
         ...p,
         gameId: game.id,
         gameTitle: game.title,
+        updatedAt: nowIso,
       };
     }
   }
@@ -271,6 +296,8 @@ interface StoredGameAnalytics {
 interface StoreAnalyticsState {
   startedAt: string;
   lastUpdatedAt: string | null;
+  explicitResetAt?: string | null;
+  lastMergedCloudUpdatedAt?: string | null;
   totals: {
     pageViews: number;
     gameViews: number;
@@ -290,6 +317,8 @@ function createEmptyAnalyticsState(): StoreAnalyticsState {
   return {
     startedAt: new Date().toISOString(),
     lastUpdatedAt: null,
+    explicitResetAt: null,
+    lastMergedCloudUpdatedAt: null,
     totals: {
       pageViews: 0,
       gameViews: 0,
@@ -362,6 +391,9 @@ function sanitizeAnalyticsState(raw: unknown): StoreAnalyticsState {
   return {
     startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : empty.startedAt,
     lastUpdatedAt: typeof parsed.lastUpdatedAt === 'string' ? parsed.lastUpdatedAt : null,
+    explicitResetAt: typeof parsed.explicitResetAt === 'string' ? parsed.explicitResetAt : null,
+    lastMergedCloudUpdatedAt:
+      typeof parsed.lastMergedCloudUpdatedAt === 'string' ? parsed.lastMergedCloudUpdatedAt : null,
     totals: {
       pageViews:
         typeof (totals as Record<string, unknown>).pageViews === 'number'
@@ -428,9 +460,67 @@ function ensureStorageDirs() {
   }
 }
 
+const STORE_BACKUP_FILE = path.join(DATA_DIR, 'store.backup.json');
+
+function writeAtomicJsonFile(targetPath: string, data: unknown) {
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2));
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function parseStoreJson(raw: string): StoreState {
+  const parsed = JSON.parse(raw) as Partial<StoreState>;
+  const rawStatus = parsed.webhookTestStatus;
+  const webhookTestStatus: WebhookTestStatus =
+    rawStatus && typeof rawStatus === 'object'
+      ? {
+          tested: Boolean(rawStatus.tested),
+          verified: Boolean(rawStatus.verified),
+          lastTestedAt: typeof rawStatus.lastTestedAt === 'string' ? rawStatus.lastTestedAt : null,
+          lastEventType:
+            rawStatus.lastEventType === 'paid' || rawStatus.lastEventType === 'refunded'
+              ? rawStatus.lastEventType
+              : null,
+          lastMessage:
+            typeof rawStatus.lastMessage === 'string'
+              ? rawStatus.lastMessage
+              : DEFAULT_WEBHOOK_TEST_STATUS.lastMessage,
+        }
+      : {...DEFAULT_WEBHOOK_TEST_STATUS};
+  return {
+    games: Array.isArray(parsed.games) ? parsed.games : DEFAULT_GAMES,
+    purchases: Array.isArray(parsed.purchases) ? parsed.purchases : [],
+    studioCredentialHash:
+      typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
+    studioSessionVersion:
+      typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
+        ? parsed.studioSessionVersion
+        : 1,
+    sessionSigningSecret:
+      typeof parsed.sessionSigningSecret === 'string' && parsed.sessionSigningSecret.length >= 32
+        ? parsed.sessionSigningSecret
+        : undefined,
+    revokedSessionIds: Array.isArray(parsed.revokedSessionIds)
+      ? parsed.revokedSessionIds.filter((s): s is string => typeof s === 'string')
+      : [],
+    passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+    webhookTestStatus,
+    analytics: sanitizeAnalyticsState(parsed.analytics),
+  };
+}
+
 function loadStore(): StoreState {
   ensureStorageDirs();
   if (!fs.existsSync(STORE_FILE)) {
+    if (fs.existsSync(STORE_BACKUP_FILE)) {
+      try {
+        const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
+        writeAtomicJsonFile(STORE_FILE, recovered);
+        return recovered;
+      } catch {
+        // Fall through to clean initial state
+      }
+    }
     const initial: StoreState = {
       games: DEFAULT_GAMES,
       purchases: [],
@@ -442,49 +532,21 @@ function loadStore(): StoreState {
       webhookTestStatus: {...DEFAULT_WEBHOOK_TEST_STATUS},
       analytics: createEmptyAnalyticsState(),
     };
-    fs.writeFileSync(STORE_FILE, JSON.stringify(initial, null, 2));
+    writeAtomicJsonFile(STORE_FILE, initial);
     return initial;
   }
   try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoreState>;
-    const rawStatus = parsed.webhookTestStatus;
-    const webhookTestStatus: WebhookTestStatus =
-      rawStatus && typeof rawStatus === 'object'
-        ? {
-            tested: Boolean(rawStatus.tested),
-            verified: Boolean(rawStatus.verified),
-            lastTestedAt: typeof rawStatus.lastTestedAt === 'string' ? rawStatus.lastTestedAt : null,
-            lastEventType:
-              rawStatus.lastEventType === 'paid' || rawStatus.lastEventType === 'refunded'
-                ? rawStatus.lastEventType
-                : null,
-            lastMessage:
-              typeof rawStatus.lastMessage === 'string'
-                ? rawStatus.lastMessage
-                : DEFAULT_WEBHOOK_TEST_STATUS.lastMessage,
-          }
-        : {...DEFAULT_WEBHOOK_TEST_STATUS};
-    return {
-      games: Array.isArray(parsed.games) ? parsed.games : DEFAULT_GAMES,
-      purchases: Array.isArray(parsed.purchases) ? parsed.purchases : [],
-      studioCredentialHash: typeof parsed.studioCredentialHash === 'string' ? parsed.studioCredentialHash : null,
-      studioSessionVersion:
-        typeof parsed.studioSessionVersion === 'number' && parsed.studioSessionVersion >= 1
-          ? parsed.studioSessionVersion
-          : 1,
-      sessionSigningSecret:
-        typeof parsed.sessionSigningSecret === 'string' && parsed.sessionSigningSecret.length >= 32
-          ? parsed.sessionSigningSecret
-          : undefined,
-      revokedSessionIds: Array.isArray(parsed.revokedSessionIds)
-        ? parsed.revokedSessionIds.filter((s): s is string => typeof s === 'string')
-        : [],
-      passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
-      webhookTestStatus,
-      analytics: sanitizeAnalyticsState(parsed.analytics),
-    };
+    return parseStoreJson(fs.readFileSync(STORE_FILE, 'utf8'));
   } catch {
+    if (fs.existsSync(STORE_BACKUP_FILE)) {
+      try {
+        const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
+        writeAtomicJsonFile(STORE_FILE, recovered);
+        return recovered;
+      } catch {
+        // Ignore corrupted backup
+      }
+    }
     return {
       games: DEFAULT_GAMES,
       purchases: [],
@@ -513,7 +575,14 @@ function getSessionSigningKey(): string {
 
 function saveStore(state: StoreState) {
   ensureStorageDirs();
-  fs.writeFileSync(STORE_FILE, JSON.stringify(state, null, 2));
+  writeAtomicJsonFile(STORE_FILE, state);
+  const hasDurableData =
+    state.games.length > 0 ||
+    state.purchases.length > 0 ||
+    Boolean(state.analytics && state.analytics.totals.pageViews > 0);
+  if (hasDurableData || !fs.existsSync(STORE_BACKUP_FILE)) {
+    writeAtomicJsonFile(STORE_BACKUP_FILE, state);
+  }
 }
 
 function sanitizeTestedInstallPlatforms(input: unknown): TargetPlatformKey[] {
@@ -1289,6 +1358,14 @@ async function startServer() {
       res.status(404).json({error: 'Game not found'});
       return;
     }
+    if (game.status === 'draft') {
+      res.status(403).json({
+        entitled: false,
+        code: 'GAME_UNAVAILABLE',
+        message: 'This game listing is currently in draft status and unavailable for download.',
+      });
+      return;
+    }
 
     const token = extractBearerToken(req);
     const verified = await verifyFirebaseIdToken(token);
@@ -1384,6 +1461,13 @@ async function startServer() {
     const game = store.games.find((g) => g.id === verification.gameId);
     if (!game) {
       res.status(404).json({error: 'Game not found.'});
+      return;
+    }
+    if (game.status === 'draft') {
+      res.status(403).json({
+        error: 'This game listing is currently in draft status and unavailable for download.',
+        code: 'GAME_UNAVAILABLE',
+      });
       return;
     }
     if (!hasVerifiedPurchaseForGame(store, verification.customerEmail, game)) {
@@ -1493,7 +1577,7 @@ async function startServer() {
     }
 
     // 2) Check Payhip's native webhook signature: sha256(PAYHIP_API_KEY)
-    if (apiKey && typeof bodyObj?.signature === 'string') {
+    if (apiKey && providedSignature) {
       const expectedApiKeyDigest = crypto.createHash('sha256').update(apiKey).digest('hex');
       if (timingSafeEqualHex(providedSignature, expectedApiKeyDigest)) {
         return {valid: true, configured: true, method: 'payhip-api-sha256'};
@@ -1516,29 +1600,34 @@ async function startServer() {
   }
 
   function extractPayhipFields(body: Record<string, unknown>) {
+    const payload =
+      body.payload && typeof body.payload === 'object'
+        ? (body.payload as Record<string, unknown>)
+        : body;
     const email =
-      typeof body.email === 'string'
-        ? body.email.trim().toLowerCase()
-        : typeof body.buyer_email === 'string'
-          ? body.buyer_email.trim().toLowerCase()
-          : '';
-    const items = Array.isArray(body.items) ? body.items : [];
+      (typeof payload.email === 'string' && payload.email.trim().toLowerCase()) ||
+      (typeof payload.buyer_email === 'string' && payload.buyer_email.trim().toLowerCase()) ||
+      (typeof payload.customer_email === 'string' && payload.customer_email.trim().toLowerCase()) ||
+      '';
+    const items = Array.isArray(payload.items) ? payload.items : [];
     const firstItem =
       items.length > 0 && items[0] && typeof items[0] === 'object'
         ? (items[0] as Record<string, unknown>)
         : null;
     const productId =
-      (typeof body.product_id === 'string' && body.product_id.trim()) ||
+      (typeof payload.product_id === 'string' && payload.product_id.trim()) ||
+      (typeof payload.product_key === 'string' && payload.product_key.trim()) ||
       (firstItem && typeof firstItem.product_id === 'string' ? firstItem.product_id.trim() : '') ||
+      (firstItem && typeof firstItem.product_key === 'string' ? firstItem.product_key.trim() : '') ||
       '';
     const transactionId =
-      (typeof body.transaction_id === 'string' && body.transaction_id.trim()) ||
-      (typeof body.sale_id === 'string' && body.sale_id.trim()) ||
-      (typeof body.id === 'string' && body.id.trim()) ||
+      (typeof payload.transaction_id === 'string' && payload.transaction_id.trim()) ||
+      (typeof payload.sale_id === 'string' && payload.sale_id.trim()) ||
+      (typeof payload.id === 'string' && payload.id.trim()) ||
       '';
     const eventTypeRaw =
-      (typeof body.type === 'string' && body.type.trim().toLowerCase()) ||
-      (typeof body.event === 'string' && body.event.trim().toLowerCase()) ||
+      (typeof payload.type === 'string' && payload.type.trim().toLowerCase()) ||
+      (typeof payload.event === 'string' && payload.event.trim().toLowerCase()) ||
       '';
     return {email, productId, transactionId, eventTypeRaw};
   }
@@ -1572,24 +1661,58 @@ async function startServer() {
     }
 
     const store = loadStore();
-    const matchedGame = store.games.find((g) => g.payhipProductId === productId);
-    const existingIdx = store.purchases.findIndex((p) => p.payhipTransactionId === transactionId);
+    const nowIso = new Date().toISOString();
+    const prodLower = productId.trim().toLowerCase();
+    const matchedGame = store.games.find(
+      (g) => g.payhipProductId && g.payhipProductId.trim().toLowerCase() === prodLower,
+    );
+    const deterministicId = makeDeterministicPayhipId(transactionId);
+    const existingIdx = store.purchases.findIndex(
+      (p) =>
+        p.id === deterministicId ||
+        (p.payhipTransactionId && p.payhipTransactionId.trim() === transactionId),
+    );
     let entry: PurchaseLedgerRecord;
+    let duplicate = false;
 
     if (existingIdx >= 0) {
-      entry = {
-        ...store.purchases[existingIdx],
-        customerEmail: email,
-        gameId: matchedGame?.id || store.purchases[existingIdx].gameId,
-        gameTitle: matchedGame?.title || store.purchases[existingIdx].gameTitle,
-        payhipProductId: productId,
-        status: 'verified',
-        source: 'payhip_webhook',
-      };
-      store.purchases[existingIdx] = entry;
+      const existing = store.purchases[existingIdx];
+      duplicate = existing.status === 'verified' || existing.status === 'refunded';
+      if (existing.status === 'refunded') {
+        // Never allow duplicate/retried paid webhook to re-unlock a refunded transaction
+        entry = {
+          ...existing,
+          customerEmail:
+            existing.customerEmail && !existing.customerEmail.endsWith('@payhip.invalid')
+              ? existing.customerEmail
+              : email,
+          gameId:
+            existing.gameId === 'unmapped' && matchedGame ? matchedGame.id : existing.gameId,
+          gameTitle:
+            existing.gameId === 'unmapped' && matchedGame
+              ? matchedGame.title
+              : existing.gameTitle,
+          payhipProductId: existing.payhipProductId || productId,
+        };
+        store.purchases[existingIdx] = entry;
+      } else {
+        entry = {
+          ...existing,
+          customerEmail: email,
+          gameId: matchedGame?.id || existing.gameId,
+          gameTitle: matchedGame?.title || existing.gameTitle,
+          payhipProductId: productId,
+          payhipTransactionId: transactionId,
+          status: 'verified',
+          source: 'payhip_webhook',
+          updatedAt:
+            existing.status === 'verified' ? existing.updatedAt || existing.recordedAt : nowIso,
+        };
+        store.purchases[existingIdx] = entry;
+      }
     } else {
       entry = {
-        id: `ph_${crypto.randomUUID()}`,
+        id: deterministicId,
         customerEmail: email,
         gameId: matchedGame?.id || 'unmapped',
         gameTitle: matchedGame?.title || `Payhip Product ${productId}`,
@@ -1597,7 +1720,8 @@ async function startServer() {
         payhipTransactionId: transactionId,
         status: 'verified',
         source: 'payhip_webhook',
-        recordedAt: new Date().toISOString(),
+        recordedAt: nowIso,
+        updatedAt: nowIso,
       };
       store.purchases.unshift(entry);
     }
@@ -1605,12 +1729,24 @@ async function startServer() {
     store.webhookTestStatus = {
       tested: true,
       verified: true,
-      lastTestedAt: new Date().toISOString(),
+      lastTestedAt: nowIso,
       lastEventType: 'paid',
-      lastMessage: `Verified Payhip paid webhook (${check.method || 'signed'}) for ${entry.gameTitle}.`,
+      lastMessage:
+        entry.status === 'refunded'
+          ? `Ignored duplicate Payhip paid webhook for already-refunded order (${transactionId}).`
+          : duplicate
+            ? `Idempotent duplicate Payhip paid webhook handled (${transactionId}) for ${entry.gameTitle}.`
+            : `Verified Payhip paid webhook (${check.method || 'signed'}) for ${entry.gameTitle}.`,
     };
     saveStore(store);
-    res.status(200).json({accepted: true, purchaseId: entry.id, unlocked: entry.status === 'verified'});
+    res.status(200).json({
+      accepted: true,
+      duplicate,
+      refunded: entry.status === 'refunded',
+      purchaseId: entry.id,
+      status: entry.status,
+      unlocked: entry.status === 'verified',
+    });
   }
 
   function processPayhipRefundedEvent(req: Request, res: Response) {
@@ -1642,27 +1778,80 @@ async function startServer() {
     }
 
     const store = loadStore();
+    const nowIso = new Date().toISOString();
+    const prodLower = productId.trim().toLowerCase();
+    const deterministicId = transactionId ? makeDeterministicPayhipId(transactionId) : '';
     let updated = 0;
+    let alreadyRefunded = 0;
+
     store.purchases = store.purchases.map((p) => {
-      const matchesTxn = Boolean(transactionId && p.payhipTransactionId === transactionId);
+      const matchesTxn = Boolean(
+        transactionId &&
+          (p.id === deterministicId ||
+            (p.payhipTransactionId && p.payhipTransactionId.trim() === transactionId)),
+      );
       const matchesOrder = Boolean(
-        !transactionId && email && productId && p.customerEmail === email && p.payhipProductId === productId,
+        !transactionId &&
+          email &&
+          prodLower &&
+          p.customerEmail.trim().toLowerCase() === email &&
+          p.payhipProductId.trim().toLowerCase() === prodLower,
       );
       if (matchesTxn || matchesOrder) {
+        if (p.status === 'refunded') {
+          alreadyRefunded += 1;
+          return p;
+        }
         updated += 1;
-        return {...p, status: 'refunded'};
+        return {
+          ...p,
+          status: 'refunded',
+          source: 'payhip_webhook',
+          updatedAt: nowIso,
+          refundedAt: nowIso,
+        };
       }
       return p;
     });
+
+    // If refund arrives out-of-order (before paid webhook or before cloud hydration), create a refunded tombstone
+    if (updated === 0 && alreadyRefunded === 0 && transactionId) {
+      const matchedGame = prodLower
+        ? store.games.find(
+            (g) => g.payhipProductId && g.payhipProductId.trim().toLowerCase() === prodLower,
+          )
+        : undefined;
+      store.purchases.unshift({
+        id: deterministicId,
+        customerEmail: email || 'refunded-order@payhip.invalid',
+        gameId: matchedGame?.id || 'unmapped',
+        gameTitle:
+          matchedGame?.title || (productId ? `Payhip Product ${productId}` : 'Refunded Payhip Order'),
+        payhipProductId: productId,
+        payhipTransactionId: transactionId,
+        status: 'refunded',
+        source: 'payhip_webhook',
+        recordedAt: nowIso,
+        updatedAt: nowIso,
+        refundedAt: nowIso,
+      });
+      updated = 1;
+    }
+
     store.webhookTestStatus = {
       tested: true,
       verified: true,
-      lastTestedAt: new Date().toISOString(),
+      lastTestedAt: nowIso,
       lastEventType: 'refunded',
       lastMessage: `Verified Payhip refunded webhook (${check.method || 'signed'}); revoked ${updated} record(s).`,
     };
     saveStore(store);
-    res.status(200).json({accepted: true, revokedCount: updated});
+    res.status(200).json({
+      accepted: true,
+      duplicate: updated === 0 && alreadyRefunded > 0,
+      revokedCount: updated,
+      alreadyRefundedCount: alreadyRefunded,
+    });
   }
 
   // Unified Payhip Webhook URL (handles both `paid` and `refunded` events)
@@ -2471,75 +2660,95 @@ async function startServer() {
     res.json({deleted: true, id: req.params.id});
   });
 
-  // Hydrate Owner Studio games & purchases recovered from Cloud Firestore into local runtime store
+  // Hydrate Owner Studio games & purchases recovered from Cloud Firestore into local runtime store (conflict-safe bidirectional merge)
   app.post('/api/studio/sync-from-cloud', requireStudioAuth, (req, res) => {
     const store = loadStore();
     const incomingGames = Array.isArray(req.body?.games) ? req.body.games : [];
     const incomingPurchases = Array.isArray(req.body?.purchases) ? req.body.purchases : [];
 
-    const existingIds = new Set(store.games.map((g) => g.id));
+    const existingGameIdxById = new Map<string, number>();
+    store.games.forEach((g, idx) => existingGameIdxById.set(g.id, idx));
+
+    const normalizeIncomingGame = (g: Partial<StudioGameRecord>): StudioGameRecord => ({
+      id: String(g.id),
+      slug: typeof g.slug === 'string' && g.slug ? g.slug : String(g.id),
+      title: String(g.title),
+      tagline: typeof g.tagline === 'string' ? g.tagline : '',
+      category:
+        g.category === 'Simulation' ||
+        g.category === 'Survival Adventure' ||
+        g.category === 'Upcoming Release' ||
+        g.category === 'Exclusive Vault'
+          ? g.category
+          : 'Simulation',
+      status:
+        g.status === 'published' || g.status === 'upcoming' || g.status === 'draft'
+          ? g.status
+          : 'draft',
+      featured: Boolean(g.featured),
+      vaultExclusive: Boolean(g.vaultExclusive),
+      editorialBadge: g.editorialBadge || 'none',
+      description: typeof g.description === 'string' ? g.description : '',
+      coverImage: sanitizeSafeUrl(g.coverImage),
+      heroImage: sanitizeSafeUrl(g.heroImage),
+      screenshots: Array.isArray(g.screenshots)
+        ? g.screenshots.map(sanitizeSafeUrl).filter(Boolean)
+        : [],
+      trailerUrl: sanitizeSafeUrl(g.trailerUrl),
+      trailerPoster: sanitizeSafeUrl(g.trailerPoster),
+      pricePlaceholder: typeof g.pricePlaceholder === 'string' ? g.pricePlaceholder : '',
+      availabilityPlaceholder:
+        typeof g.availabilityPlaceholder === 'string' ? g.availabilityPlaceholder : '',
+      versionPlaceholder: typeof g.versionPlaceholder === 'string' ? g.versionPlaceholder : '',
+      releasePlaceholder: typeof g.releasePlaceholder === 'string' ? g.releasePlaceholder : '',
+      supportedDevices: Array.isArray(g.supportedDevices) ? g.supportedDevices : [],
+      payhipProductId: typeof g.payhipProductId === 'string' ? g.payhipProductId : '',
+      payhipCheckoutUrl: sanitizeSafeUrl(g.payhipCheckoutUrl),
+      externalStoragePath: sanitizeExternalStoragePath(g.externalStoragePath),
+      storageProviderLabel:
+        typeof g.storageProviderLabel === 'string' ? g.storageProviderLabel : '',
+      downloadPackageUrl: sanitizeSafeUrl(g.downloadPackageUrl),
+      downloadPackageName:
+        typeof g.downloadPackageName === 'string' ? g.downloadPackageName : '',
+      downloadPlatforms: Array.isArray(g.downloadPlatforms) ? g.downloadPlatforms : [],
+      testedInstallPlatforms: sanitizeTestedInstallPlatforms(g.testedInstallPlatforms),
+      downloadFormatLabel:
+        typeof g.downloadFormatLabel === 'string' ? g.downloadFormatLabel : '',
+      pwaBundle: g.pwaBundle ?? null,
+      hasPayhipConfig: Boolean(g.payhipCheckoutUrl && g.payhipProductId),
+      hasDownloadPackage: Boolean(g.externalStoragePath || g.downloadPackageUrl),
+      updatedAt: typeof g.updatedAt === 'string' && g.updatedAt ? g.updatedAt : new Date().toISOString(),
+    });
+
     let mergedGamesCount = 0;
     for (const raw of incomingGames) {
       if (!raw || typeof raw !== 'object') continue;
       const g = raw as Partial<StudioGameRecord>;
       if (typeof g.id !== 'string' || !g.id || typeof g.title !== 'string' || !g.title) continue;
-      if (!existingIds.has(g.id)) {
-        store.games.push({
-          id: g.id,
-          slug: typeof g.slug === 'string' && g.slug ? g.slug : g.id,
-          title: g.title,
-          tagline: typeof g.tagline === 'string' ? g.tagline : '',
-          category:
-            g.category === 'Simulation' ||
-            g.category === 'Survival Adventure' ||
-            g.category === 'Upcoming Release' ||
-            g.category === 'Exclusive Vault'
-              ? g.category
-              : 'Simulation',
-          status:
-            g.status === 'published' || g.status === 'upcoming' || g.status === 'draft'
-              ? g.status
-              : 'draft',
-          featured: Boolean(g.featured),
-          vaultExclusive: Boolean(g.vaultExclusive),
-          editorialBadge: g.editorialBadge || 'none',
-          description: typeof g.description === 'string' ? g.description : '',
-          coverImage: sanitizeSafeUrl(g.coverImage),
-          heroImage: sanitizeSafeUrl(g.heroImage),
-          screenshots: Array.isArray(g.screenshots)
-            ? g.screenshots.map(sanitizeSafeUrl).filter(Boolean)
-            : [],
-          trailerUrl: sanitizeSafeUrl(g.trailerUrl),
-          trailerPoster: sanitizeSafeUrl(g.trailerPoster),
-          pricePlaceholder: typeof g.pricePlaceholder === 'string' ? g.pricePlaceholder : '',
-          availabilityPlaceholder:
-            typeof g.availabilityPlaceholder === 'string' ? g.availabilityPlaceholder : '',
-          versionPlaceholder: typeof g.versionPlaceholder === 'string' ? g.versionPlaceholder : '',
-          releasePlaceholder: typeof g.releasePlaceholder === 'string' ? g.releasePlaceholder : '',
-          supportedDevices: Array.isArray(g.supportedDevices) ? g.supportedDevices : [],
-          payhipProductId: typeof g.payhipProductId === 'string' ? g.payhipProductId : '',
-          payhipCheckoutUrl: sanitizeSafeUrl(g.payhipCheckoutUrl),
-          externalStoragePath: sanitizeExternalStoragePath(g.externalStoragePath),
-          storageProviderLabel:
-            typeof g.storageProviderLabel === 'string' ? g.storageProviderLabel : '',
-          downloadPackageUrl: sanitizeSafeUrl(g.downloadPackageUrl),
-          downloadPackageName:
-            typeof g.downloadPackageName === 'string' ? g.downloadPackageName : '',
-          downloadPlatforms: Array.isArray(g.downloadPlatforms) ? g.downloadPlatforms : [],
-          testedInstallPlatforms: sanitizeTestedInstallPlatforms(g.testedInstallPlatforms),
-          downloadFormatLabel:
-            typeof g.downloadFormatLabel === 'string' ? g.downloadFormatLabel : '',
-          pwaBundle: g.pwaBundle ?? null,
-          hasPayhipConfig: Boolean(g.payhipCheckoutUrl && g.payhipProductId),
-          hasDownloadPackage: Boolean(g.externalStoragePath || g.downloadPackageUrl),
-          updatedAt: typeof g.updatedAt === 'string' ? g.updatedAt : new Date().toISOString(),
-        });
-        existingIds.add(g.id);
+      const normalized = normalizeIncomingGame(g);
+      const existingIdx = existingGameIdxById.get(g.id);
+      if (existingIdx === undefined) {
+        store.games.push(normalized);
+        existingGameIdxById.set(g.id, store.games.length - 1);
         mergedGamesCount += 1;
+      } else {
+        const current = store.games[existingIdx];
+        const cloudTs = Date.parse(normalized.updatedAt) || 0;
+        const localTs = Date.parse(current.updatedAt || '') || 0;
+        if (cloudTs > localTs) {
+          store.games[existingIdx] = normalized;
+          mergedGamesCount += 1;
+        }
       }
     }
 
-    const existingPurchaseIds = new Set(store.purchases.map((p) => p.id));
+    const toPurchaseTs = (p: Partial<PurchaseLedgerRecord>) =>
+      Math.max(
+        Date.parse(p.refundedAt || '') || 0,
+        Date.parse(p.updatedAt || '') || 0,
+        Date.parse(p.recordedAt || '') || 0,
+      );
+
     let mergedPurchasesCount = 0;
     for (const raw of incomingPurchases) {
       if (!raw || typeof raw !== 'object') continue;
@@ -2552,25 +2761,90 @@ async function startServer() {
       ) {
         continue;
       }
-      if (!existingPurchaseIds.has(p.id)) {
-        store.purchases.push({
-          id: p.id,
-          customerEmail: p.customerEmail,
-          gameId: p.gameId,
-          gameTitle: typeof p.gameTitle === 'string' ? p.gameTitle : p.gameId,
-          payhipProductId: typeof p.payhipProductId === 'string' ? p.payhipProductId : '',
-          payhipTransactionId:
-            typeof p.payhipTransactionId === 'string' ? p.payhipTransactionId : '',
-          status:
-            p.status === 'verified' || p.status === 'refunded'
-              ? p.status
-              : 'pending_verification',
-          source: p.source === 'payhip_webhook' ? 'payhip_webhook' : 'studio_manual',
-          recordedAt: typeof p.recordedAt === 'string' ? p.recordedAt : new Date().toISOString(),
-        });
-        existingPurchaseIds.add(p.id);
+      const incomingRecord: PurchaseLedgerRecord = {
+        id: p.id,
+        customerEmail: p.customerEmail.trim().toLowerCase(),
+        gameId: p.gameId,
+        gameTitle: typeof p.gameTitle === 'string' ? p.gameTitle : p.gameId,
+        payhipProductId: typeof p.payhipProductId === 'string' ? p.payhipProductId : '',
+        payhipTransactionId:
+          typeof p.payhipTransactionId === 'string' ? p.payhipTransactionId : '',
+        status:
+          p.status === 'verified' || p.status === 'refunded'
+            ? p.status
+            : 'pending_verification',
+        source: p.source === 'payhip_webhook' ? 'payhip_webhook' : 'studio_manual',
+        recordedAt: typeof p.recordedAt === 'string' ? p.recordedAt : new Date().toISOString(),
+        updatedAt:
+          typeof p.updatedAt === 'string' && p.updatedAt
+            ? p.updatedAt
+            : typeof p.recordedAt === 'string'
+              ? p.recordedAt
+              : new Date().toISOString(),
+        ...(typeof p.refundedAt === 'string' && p.refundedAt ? {refundedAt: p.refundedAt} : {}),
+      };
+
+      const existingIdx = store.purchases.findIndex(
+        (cur) =>
+          cur.id === incomingRecord.id ||
+          (incomingRecord.source === 'payhip_webhook' &&
+            incomingRecord.payhipTransactionId &&
+            cur.payhipTransactionId &&
+            cur.payhipTransactionId.trim() === incomingRecord.payhipTransactionId.trim()),
+      );
+
+      if (existingIdx === -1) {
+        store.purchases.push(incomingRecord);
         mergedPurchasesCount += 1;
+      } else {
+        const local = store.purchases[existingIdx];
+        const localTs = toPurchaseTs(local);
+        const cloudTs = toPurchaseTs(incomingRecord);
+        let nextRecord = local;
+        let shouldAcceptCloud = false;
+
+        if (local.status === 'refunded' && incomingRecord.status !== 'refunded') {
+          // Never allow stale cloud verified/pending state to restore a refunded purchase
+          shouldAcceptCloud =
+            incomingRecord.source === 'studio_manual' && cloudTs > localTs;
+        } else if (incomingRecord.status === 'refunded' && local.status !== 'refunded') {
+          // Accept cloud refund unless owner manually overrode more recently
+          shouldAcceptCloud = !(local.source === 'studio_manual' && localTs > cloudTs);
+        } else if (
+          cloudTs > localTs ||
+          (local.status !== incomingRecord.status && cloudTs >= localTs) ||
+          (local.gameId === 'unmapped' && incomingRecord.gameId !== 'unmapped')
+        ) {
+          shouldAcceptCloud = true;
+        }
+
+        if (shouldAcceptCloud) {
+          nextRecord = {
+            ...local,
+            ...incomingRecord,
+            id: local.id, // Preserve existing primary key if matched by transaction ID
+            ...(incomingRecord.status === 'refunded'
+              ? {
+                  refundedAt:
+                    incomingRecord.refundedAt || local.refundedAt || new Date().toISOString(),
+                }
+              : {}),
+          };
+          if (
+            nextRecord.status !== local.status ||
+            nextRecord.gameId !== local.gameId ||
+            nextRecord.customerEmail !== local.customerEmail ||
+            nextRecord.updatedAt !== local.updatedAt
+          ) {
+            store.purchases[existingIdx] = nextRecord;
+            mergedPurchasesCount += 1;
+          }
+        }
       }
+    }
+
+    for (const game of store.games) {
+      reconcileUnmappedPurchasesForGame(store, game);
     }
 
     if (mergedGamesCount > 0 || mergedPurchasesCount > 0) {
@@ -2850,6 +3124,7 @@ async function startServer() {
       res.status(404).json({error: 'Selected game not found.'});
       return;
     }
+    const nowIso = new Date().toISOString();
     const record: PurchaseLedgerRecord = {
       id: `man_${crypto.randomUUID()}`,
       customerEmail,
@@ -2859,7 +3134,8 @@ async function startServer() {
       payhipTransactionId: payhipTransactionId || 'Manual Studio Entry',
       status: 'pending_verification',
       source: 'studio_manual',
-      recordedAt: new Date().toISOString(),
+      recordedAt: nowIso,
+      updatedAt: nowIso,
     };
     store.purchases.unshift(record);
     saveStore(store);
@@ -2878,7 +3154,20 @@ async function startServer() {
       res.status(400).json({error: 'Invalid purchase status.'});
       return;
     }
-    store.purchases[idx] = {...store.purchases[idx], status: nextStatus};
+    const nowIso = new Date().toISOString();
+    const existing = store.purchases[idx];
+    const updated: PurchaseLedgerRecord = {
+      ...existing,
+      status: nextStatus,
+      updatedAt: nowIso,
+      ...(nextStatus === 'refunded'
+        ? {refundedAt: existing.refundedAt || nowIso}
+        : {source: 'studio_manual'}),
+    };
+    if (nextStatus !== 'refunded') {
+      delete updated.refundedAt;
+    }
+    store.purchases[idx] = updated;
     saveStore(store);
     res.json({purchase: store.purchases[idx]});
   });
@@ -3141,12 +3430,14 @@ async function startServer() {
 
   app.post('/api/studio/analytics/reset', requireStudioAuth, (_req, res) => {
     const store = loadStore();
-    store.analytics = createEmptyAnalyticsState();
+    const fresh = createEmptyAnalyticsState();
+    fresh.explicitResetAt = new Date().toISOString();
+    store.analytics = fresh;
     saveStore(store);
     res.json({analytics: buildLiveAnalyticsSummary(store)});
   });
 
-  // Restore analytics snapshot from Cloud Firestore if local container restarted with empty counters
+  // Restore or merge analytics snapshot from Cloud Firestore after container restart (never clobbers historical totals if a few new visits arrived before sync)
   app.post('/api/studio/analytics/restore', requireStudioAuth, (req, res) => {
     const store = loadStore();
     const current = store.analytics ?? createEmptyAnalyticsState();
@@ -3159,63 +3450,179 @@ async function startServer() {
       current.recentEvents.length === 0;
 
     const snapshot = req.body?.analytics as Partial<LiveAnalyticsSummary> | undefined;
-    if (localEmpty && snapshot && typeof snapshot === 'object' && snapshot.totals) {
-      const next = createEmptyAnalyticsState();
-      next.startedAt = typeof snapshot.startedAt === 'string' ? snapshot.startedAt : next.startedAt;
-      next.lastUpdatedAt =
-        typeof snapshot.lastUpdatedAt === 'string' ? snapshot.lastUpdatedAt : null;
-      next.totals = {
-        pageViews: Number(snapshot.totals.pageViews) || 0,
-        gameViews: Number(snapshot.totals.gameViews) || 0,
-        checkoutClicks: Number(snapshot.totals.checkoutClicks) || 0,
-        trailerPlays: Number(snapshot.totals.trailerPlays) || 0,
-        authorizedDownloads: Number(snapshot.totals.authorizedDownloads) || 0,
-      };
-      if (Array.isArray(snapshot.byRoute)) {
-        for (const r of snapshot.byRoute) {
-          if (r && typeof r.route === 'string' && typeof r.views === 'number') {
-            next.byRoute[r.route] = r.views;
+    const cloudStamp =
+      typeof snapshot?.lastUpdatedAt === 'string' && snapshot.lastUpdatedAt
+        ? snapshot.lastUpdatedAt
+        : typeof snapshot?.startedAt === 'string'
+          ? snapshot.startedAt
+          : null;
+
+    const resetTs = current.explicitResetAt ? Date.parse(current.explicitResetAt) || 0 : 0;
+    const cloudTs = cloudStamp ? Date.parse(cloudStamp) || 0 : 0;
+    const alreadyMergedThisSnapshot =
+      Boolean(cloudStamp) && current.lastMergedCloudUpdatedAt === cloudStamp;
+
+    if (
+      snapshot &&
+      typeof snapshot === 'object' &&
+      snapshot.totals &&
+      !alreadyMergedThisSnapshot &&
+      (resetTs === 0 || cloudTs > resetTs)
+    ) {
+      if (localEmpty) {
+        const next = createEmptyAnalyticsState();
+        next.startedAt = typeof snapshot.startedAt === 'string' ? snapshot.startedAt : next.startedAt;
+        next.lastUpdatedAt =
+          typeof snapshot.lastUpdatedAt === 'string' ? snapshot.lastUpdatedAt : null;
+        next.lastMergedCloudUpdatedAt = cloudStamp;
+        next.totals = {
+          pageViews: Number(snapshot.totals.pageViews) || 0,
+          gameViews: Number(snapshot.totals.gameViews) || 0,
+          checkoutClicks: Number(snapshot.totals.checkoutClicks) || 0,
+          trailerPlays: Number(snapshot.totals.trailerPlays) || 0,
+          authorizedDownloads: Number(snapshot.totals.authorizedDownloads) || 0,
+        };
+        if (Array.isArray(snapshot.byRoute)) {
+          for (const r of snapshot.byRoute) {
+            if (r && typeof r.route === 'string' && typeof r.views === 'number') {
+              next.byRoute[r.route] = r.views;
+            }
           }
         }
-      }
-      if (Array.isArray(snapshot.byDevice)) {
-        for (const d of snapshot.byDevice) {
-          if (d && typeof d.device === 'string' && typeof d.events === 'number') {
-            next.byDevice[d.device] = d.events;
+        if (Array.isArray(snapshot.byDevice)) {
+          for (const d of snapshot.byDevice) {
+            if (d && typeof d.device === 'string' && typeof d.events === 'number') {
+              next.byDevice[d.device] = d.events;
+            }
           }
         }
-      }
-      if (Array.isArray(snapshot.perGame)) {
-        for (const g of snapshot.perGame) {
-          if (g && typeof g.gameId === 'string') {
-            next.byGame[g.gameId] = {
-              gameViews: Number(g.gameViews) || 0,
-              checkoutClicks: Number(g.checkoutClicks) || 0,
-              trailerPlays: Number(g.trailerPlays) || 0,
-              authorizedDownloads: Number(g.authorizedDownloads) || 0,
-              lastActivityAt: typeof g.lastActivityAt === 'string' ? g.lastActivityAt : null,
-            };
+        if (Array.isArray(snapshot.perGame)) {
+          for (const g of snapshot.perGame) {
+            if (g && typeof g.gameId === 'string') {
+              next.byGame[g.gameId] = {
+                gameViews: Number(g.gameViews) || 0,
+                checkoutClicks: Number(g.checkoutClicks) || 0,
+                trailerPlays: Number(g.trailerPlays) || 0,
+                authorizedDownloads: Number(g.authorizedDownloads) || 0,
+                lastActivityAt: typeof g.lastActivityAt === 'string' ? g.lastActivityAt : null,
+              };
+            }
           }
         }
-      }
-      if (Array.isArray(snapshot.daily)) {
-        for (const b of snapshot.daily) {
-          if (b && typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date)) {
-            next.daily[b.date] = {
-              pageViews: Number(b.pageViews) || 0,
-              gameViews: Number(b.gameViews) || 0,
-              checkoutClicks: Number(b.checkoutClicks) || 0,
-              trailerPlays: Number(b.trailerPlays) || 0,
-              authorizedDownloads: Number(b.authorizedDownloads) || 0,
-            };
+        if (Array.isArray(snapshot.daily)) {
+          for (const b of snapshot.daily) {
+            if (b && typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date)) {
+              next.daily[b.date] = {
+                pageViews: Number(b.pageViews) || 0,
+                gameViews: Number(b.gameViews) || 0,
+                checkoutClicks: Number(b.checkoutClicks) || 0,
+                trailerPlays: Number(b.trailerPlays) || 0,
+                authorizedDownloads: Number(b.authorizedDownloads) || 0,
+              };
+            }
           }
         }
+        if (Array.isArray(snapshot.recentEvents)) {
+          next.recentEvents = snapshot.recentEvents.slice(0, 50);
+        }
+        store.analytics = next;
+        saveStore(store);
+      } else if (
+        !current.lastMergedCloudUpdatedAt &&
+        typeof snapshot.startedAt === 'string' &&
+        snapshot.startedAt < current.startedAt
+      ) {
+        // Merge historical cloud snapshot with early post-restart local events without losing either
+        const merged = sanitizeAnalyticsState(current);
+        if (typeof snapshot.startedAt === 'string' && snapshot.startedAt < merged.startedAt) {
+          merged.startedAt = snapshot.startedAt;
+        }
+        merged.lastUpdatedAt =
+          [merged.lastUpdatedAt, snapshot.lastUpdatedAt].filter(Boolean).sort().pop() ||
+          merged.lastUpdatedAt;
+        merged.lastMergedCloudUpdatedAt = cloudStamp;
+        merged.totals = {
+          pageViews: (Number(snapshot.totals.pageViews) || 0) + current.totals.pageViews,
+          gameViews: (Number(snapshot.totals.gameViews) || 0) + current.totals.gameViews,
+          checkoutClicks:
+            (Number(snapshot.totals.checkoutClicks) || 0) + current.totals.checkoutClicks,
+          trailerPlays:
+            (Number(snapshot.totals.trailerPlays) || 0) + current.totals.trailerPlays,
+          authorizedDownloads:
+            (Number(snapshot.totals.authorizedDownloads) || 0) + current.totals.authorizedDownloads,
+        };
+        if (Array.isArray(snapshot.byRoute)) {
+          for (const r of snapshot.byRoute) {
+            if (r && typeof r.route === 'string' && typeof r.views === 'number') {
+              merged.byRoute[r.route] = (merged.byRoute[r.route] || 0) + r.views;
+            }
+          }
+        }
+        if (Array.isArray(snapshot.byDevice)) {
+          for (const d of snapshot.byDevice) {
+            if (d && typeof d.device === 'string' && typeof d.events === 'number') {
+              merged.byDevice[d.device] = (merged.byDevice[d.device] || 0) + d.events;
+            }
+          }
+        }
+        if (Array.isArray(snapshot.perGame)) {
+          for (const g of snapshot.perGame) {
+            if (g && typeof g.gameId === 'string') {
+              const cur = merged.byGame[g.gameId] ?? {
+                gameViews: 0,
+                checkoutClicks: 0,
+                trailerPlays: 0,
+                authorizedDownloads: 0,
+                lastActivityAt: null,
+              };
+              merged.byGame[g.gameId] = {
+                gameViews: cur.gameViews + (Number(g.gameViews) || 0),
+                checkoutClicks: cur.checkoutClicks + (Number(g.checkoutClicks) || 0),
+                trailerPlays: cur.trailerPlays + (Number(g.trailerPlays) || 0),
+                authorizedDownloads:
+                  cur.authorizedDownloads + (Number(g.authorizedDownloads) || 0),
+                lastActivityAt:
+                  [cur.lastActivityAt, g.lastActivityAt].filter(Boolean).sort().pop() || null,
+              };
+            }
+          }
+        }
+        if (Array.isArray(snapshot.daily)) {
+          for (const b of snapshot.daily) {
+            if (b && typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date)) {
+              const cur = merged.daily[b.date] ?? {
+                pageViews: 0,
+                gameViews: 0,
+                checkoutClicks: 0,
+                trailerPlays: 0,
+                authorizedDownloads: 0,
+              };
+              merged.daily[b.date] = {
+                pageViews: cur.pageViews + (Number(b.pageViews) || 0),
+                gameViews: cur.gameViews + (Number(b.gameViews) || 0),
+                checkoutClicks: cur.checkoutClicks + (Number(b.checkoutClicks) || 0),
+                trailerPlays: cur.trailerPlays + (Number(b.trailerPlays) || 0),
+                authorizedDownloads:
+                  cur.authorizedDownloads + (Number(b.authorizedDownloads) || 0),
+              };
+            }
+          }
+        }
+        if (Array.isArray(snapshot.recentEvents)) {
+          const seenEvt = new Set(merged.recentEvents.map((e) => e.id));
+          const combined = [...merged.recentEvents];
+          for (const ev of snapshot.recentEvents) {
+            if (ev && typeof ev.id === 'string' && !seenEvt.has(ev.id)) {
+              seenEvt.add(ev.id);
+              combined.push(ev);
+            }
+          }
+          combined.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+          merged.recentEvents = combined.slice(0, 50);
+        }
+        store.analytics = merged;
+        saveStore(store);
       }
-      if (Array.isArray(snapshot.recentEvents)) {
-        next.recentEvents = snapshot.recentEvents.slice(0, 50);
-      }
-      store.analytics = next;
-      saveStore(store);
     }
 
     res.json({analytics: buildLiveAnalyticsSummary(store)});

@@ -2,15 +2,23 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
+  getCountFromServer,
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import type {User} from 'firebase/auth';
 import type {
@@ -52,7 +60,7 @@ export async function fetchPublicGamesFromCloud(): Promise<PublicGameListing[]> 
     const q = query(
       collection(db, path),
       where('status', 'in', ['published', 'upcoming']),
-      limit(100),
+      limit(500),
     );
     const snap = await getDocs(q);
     return snap.docs.map((d) => {
@@ -98,55 +106,69 @@ export async function fetchPublicGamesFromCloud(): Promise<PublicGameListing[]> 
   }
 }
 
+function mapStudioGameDoc(d: QueryDocumentSnapshot<DocumentData>): StudioGameRecord {
+  const data = d.data();
+  return {
+    id: String(data.id || d.id),
+    slug: String(data.slug || d.id),
+    title: String(data.title || 'Untitled Game'),
+    tagline: String(data.tagline || ''),
+    category: data.category || 'Simulation',
+    status:
+      data.status === 'published' || data.status === 'upcoming' || data.status === 'draft'
+        ? data.status
+        : 'draft',
+    featured: Boolean(data.featured),
+    vaultExclusive: Boolean(data.vaultExclusive),
+    editorialBadge: data.editorialBadge || 'none',
+    description: String(data.description || ''),
+    coverImage: String(data.coverImage || ''),
+    heroImage: String(data.heroImage || ''),
+    screenshots: Array.isArray(data.screenshots) ? data.screenshots : [],
+    trailerUrl: String(data.trailerUrl || ''),
+    trailerPoster: String(data.trailerPoster || ''),
+    pricePlaceholder: String(data.pricePlaceholder || ''),
+    availabilityPlaceholder: String(data.availabilityPlaceholder || ''),
+    versionPlaceholder: String(data.versionPlaceholder || ''),
+    releasePlaceholder: String(data.releasePlaceholder || ''),
+    supportedDevices: Array.isArray(data.supportedDevices) ? data.supportedDevices : [],
+    payhipProductId: String(data.payhipProductId || ''),
+    payhipCheckoutUrl: String(data.payhipCheckoutUrl || ''),
+    hasPayhipConfig: Boolean(data.hasPayhipConfig),
+    hasDownloadPackage: Boolean(data.hasDownloadPackage),
+    externalStoragePath: String(data.externalStoragePath || ''),
+    downloadPackageUrl: String(data.downloadPackageUrl || ''),
+    downloadPackageName: String(data.downloadPackageName || ''),
+    downloadPlatforms: Array.isArray(data.downloadPlatforms) ? data.downloadPlatforms : [],
+    testedInstallPlatforms: Array.isArray(data.testedInstallPlatforms)
+      ? data.testedInstallPlatforms
+      : [],
+    downloadFormatLabel: String(data.downloadFormatLabel || ''),
+    storageProviderLabel: String(data.storageProviderLabel || ''),
+    pwaBundle: data.pwaBundle ?? null,
+    updatedAt: timestampToIso(data.updatedAt),
+  } as StudioGameRecord;
+}
+
 export async function loadStudioGamesFromCloud(): Promise<StudioGameRecord[]> {
   if (!isVerifiedOwnerCloudUser()) return [];
   const path = 'studio_games';
+  const PAGE_SIZE = 200;
   try {
-    const q = query(collection(db, path), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.id || d.id),
-        slug: String(data.slug || d.id),
-        title: String(data.title || 'Untitled Game'),
-        tagline: String(data.tagline || ''),
-        category: data.category || 'Simulation',
-        status:
-          data.status === 'published' || data.status === 'upcoming' || data.status === 'draft'
-            ? data.status
-            : 'draft',
-        featured: Boolean(data.featured),
-        vaultExclusive: Boolean(data.vaultExclusive),
-        editorialBadge: data.editorialBadge || 'none',
-        description: String(data.description || ''),
-        coverImage: String(data.coverImage || ''),
-        heroImage: String(data.heroImage || ''),
-        screenshots: Array.isArray(data.screenshots) ? data.screenshots : [],
-        trailerUrl: String(data.trailerUrl || ''),
-        trailerPoster: String(data.trailerPoster || ''),
-        pricePlaceholder: String(data.pricePlaceholder || ''),
-        availabilityPlaceholder: String(data.availabilityPlaceholder || ''),
-        versionPlaceholder: String(data.versionPlaceholder || ''),
-        releasePlaceholder: String(data.releasePlaceholder || ''),
-        supportedDevices: Array.isArray(data.supportedDevices) ? data.supportedDevices : [],
-        payhipProductId: String(data.payhipProductId || ''),
-        payhipCheckoutUrl: String(data.payhipCheckoutUrl || ''),
-        hasPayhipConfig: Boolean(data.hasPayhipConfig),
-        hasDownloadPackage: Boolean(data.hasDownloadPackage),
-        externalStoragePath: String(data.externalStoragePath || ''),
-        downloadPackageUrl: String(data.downloadPackageUrl || ''),
-        downloadPackageName: String(data.downloadPackageName || ''),
-        downloadPlatforms: Array.isArray(data.downloadPlatforms) ? data.downloadPlatforms : [],
-        testedInstallPlatforms: Array.isArray(data.testedInstallPlatforms)
-          ? data.testedInstallPlatforms
-          : [],
-        downloadFormatLabel: String(data.downloadFormatLabel || ''),
-        storageProviderLabel: String(data.storageProviderLabel || ''),
-        pwaBundle: data.pwaBundle ?? null,
-        updatedAt: timestampToIso(data.updatedAt),
-      } as StudioGameRecord;
-    });
+    const all: StudioGameRecord[] = [];
+    let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+    while (true) {
+      const q: Query<DocumentData> = cursor
+        ? query(collection(db, path), orderBy(documentId()), startAfter(cursor), limit(PAGE_SIZE))
+        : query(collection(db, path), orderBy(documentId()), limit(PAGE_SIZE));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      for (const d of snap.docs) {
+        all.push(mapStudioGameDoc(d));
+      }
+      if (snap.docs.length < PAGE_SIZE) break;
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return all;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -254,26 +276,50 @@ export async function deleteGameFromCloud(gameId: string): Promise<void> {
   }
 }
 
+function mapPurchaseDoc(d: QueryDocumentSnapshot<DocumentData>): PurchaseLedgerRecord {
+  const data = d.data();
+  const recordedAt = String(data.recordedAt || timestampToIso(data.createdAt));
+  return {
+    id: String(data.id || d.id),
+    customerEmail: String(data.customerEmail || ''),
+    gameId: String(data.gameId || ''),
+    gameTitle: String(data.gameTitle || ''),
+    payhipProductId: String(data.payhipProductId || ''),
+    payhipTransactionId: String(data.payhipTransactionId || ''),
+    status:
+      data.status === 'verified' ||
+      data.status === 'refunded' ||
+      data.status === 'pending_verification'
+        ? data.status
+        : 'pending_verification',
+    source: data.source === 'payhip_webhook' ? 'payhip_webhook' : 'studio_manual',
+    recordedAt,
+    updatedAt: timestampToIso(data.updatedAt || data.createdAt || recordedAt),
+    ...(typeof data.refundedAt === 'string' && data.refundedAt
+      ? {refundedAt: data.refundedAt}
+      : {}),
+  };
+}
+
 export async function loadPurchasesFromCloud(): Promise<PurchaseLedgerRecord[]> {
   if (!isVerifiedOwnerCloudUser()) return [];
   const path = 'studio_purchases';
+  const PAGE_SIZE = 200;
   try {
-    const q = query(collection(db, path), limit(200));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.id || d.id),
-        customerEmail: String(data.customerEmail || ''),
-        gameId: String(data.gameId || ''),
-        gameTitle: String(data.gameTitle || ''),
-        payhipProductId: String(data.payhipProductId || ''),
-        payhipTransactionId: String(data.payhipTransactionId || ''),
-        status: data.status || 'pending_verification',
-        source: data.source === 'payhip_webhook' ? 'payhip_webhook' : 'studio_manual',
-        recordedAt: String(data.recordedAt || timestampToIso(data.createdAt)),
-      };
-    });
+    const all: PurchaseLedgerRecord[] = [];
+    let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+    while (true) {
+      const q: Query<DocumentData> = cursor
+        ? query(collection(db, path), orderBy(documentId()), startAfter(cursor), limit(PAGE_SIZE))
+        : query(collection(db, path), orderBy(documentId()), limit(PAGE_SIZE));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      for (const d of snap.docs) {
+        all.push(mapPurchaseDoc(d));
+      }
+      if (snap.docs.length < PAGE_SIZE) break;
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return all;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -293,6 +339,7 @@ export async function savePurchaseToCloud(purchase: PurchaseLedgerRecord): Promi
     status: purchase.status,
     source: purchase.source,
     recordedAt: clampString(purchase.recordedAt, 64),
+    refundedAt: purchase.refundedAt ? clampString(purchase.refundedAt, 64) : null,
     updatedAt: serverTimestamp(),
   };
   try {
@@ -465,30 +512,80 @@ export async function loadCustomerAccountRecord(
   }
 }
 
-export async function loadCustomersFromCloud(): Promise<CustomerAccountRecord[]> {
-  if (!isVerifiedOwnerCloudUser()) return [];
-  const path = 'customers';
+function mapCustomerDoc(d: QueryDocumentSnapshot<DocumentData>): CustomerAccountRecord {
+  const data = d.data();
+  return {
+    uid: String(data.uid || d.id),
+    email: String(data.email || ''),
+    emailVerified: Boolean(data.emailVerified),
+    displayName: String(data.displayName || ''),
+    authProvider:
+      data.authProvider === 'google.com' || data.authProvider === 'password'
+        ? data.authProvider
+        : 'firebase',
+    lastSignInAt: typeof data.lastSignInAt === 'string' ? data.lastSignInAt : undefined,
+    lastDevice: typeof data.lastDevice === 'string' ? data.lastDevice : undefined,
+    createdAt: timestampToIso(data.createdAt),
+    updatedAt: timestampToIso(data.updatedAt),
+  };
+}
+
+export interface CustomerCloudPage {
+  customers: CustomerAccountRecord[];
+  nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export async function getCustomerCloudCount(): Promise<number | null> {
+  if (!isVerifiedOwnerCloudUser()) return null;
   try {
-    const q = query(collection(db, path), limit(100));
+    const agg = await getCountFromServer(collection(db, 'customers'));
+    return agg.data().count;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadCustomersPageFromCloud(options?: {
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+}): Promise<CustomerCloudPage> {
+  if (!isVerifiedOwnerCloudUser()) {
+    return {customers: [], nextCursor: null, hasMore: false};
+  }
+  const path = 'customers';
+  const pageSize = Math.max(1, Math.min(200, options?.pageSize ?? 25));
+  try {
+    const q = options?.cursor
+      ? query(
+          collection(db, path),
+          orderBy(documentId()),
+          startAfter(options.cursor),
+          limit(pageSize + 1),
+        )
+      : query(collection(db, path), orderBy(documentId()), limit(pageSize + 1));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        uid: String(data.uid || d.id),
-        email: String(data.email || ''),
-        emailVerified: Boolean(data.emailVerified),
-        displayName: String(data.displayName || ''),
-        authProvider:
-          data.authProvider === 'google.com' || data.authProvider === 'password'
-            ? data.authProvider
-            : 'firebase',
-        lastSignInAt: typeof data.lastSignInAt === 'string' ? data.lastSignInAt : undefined,
-        lastDevice: typeof data.lastDevice === 'string' ? data.lastDevice : undefined,
-        createdAt: timestampToIso(data.createdAt),
-        updatedAt: timestampToIso(data.updatedAt),
-      };
-    });
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      customers: pageDocs.map(mapCustomerDoc),
+      nextCursor: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
+}
+
+export async function loadCustomersFromCloud(): Promise<CustomerAccountRecord[]> {
+  if (!isVerifiedOwnerCloudUser()) return [];
+  const all: CustomerAccountRecord[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  while (true) {
+    const page = await loadCustomersPageFromCloud({pageSize: 200, cursor});
+    all.push(...page.customers);
+    if (!page.hasMore || !page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+  return all;
 }
