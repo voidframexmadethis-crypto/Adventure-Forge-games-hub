@@ -237,9 +237,9 @@ export function Navbar({
                     key={item.route}
                     type="button"
                     onClick={() => go(item.route)}
-                    className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium text-zinc-200 hover:bg-white/[0.05]"
+                    className="flex min-h-[48px] w-full items-center gap-3 rounded-xl border border-[#ff6b35] bg-black px-3.5 text-left text-sm font-medium text-white transition-colors hover:border-[#e11d2e] hover:bg-[#e11d2e] hover:text-white"
                   >
-                    <Icon className="h-4 w-4 text-[#ff8a5c]" />
+                    <Icon className="h-4 w-4 shrink-0 text-white" />
                     <span>{item.label}</span>
                   </button>
                 );
@@ -248,18 +248,18 @@ export function Navbar({
               <button
                 type="button"
                 onClick={() => go('access')}
-                className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium text-zinc-200 hover:bg-white/[0.05]"
+                className="flex min-h-[48px] w-full items-center gap-3 rounded-xl border border-[#ff6b35] bg-black px-3.5 text-left text-sm font-medium text-white transition-colors hover:border-[#e11d2e] hover:bg-[#e11d2e] hover:text-white"
               >
-                <Receipt className="h-4 w-4 text-[#ff8a5c]" />
+                <Receipt className="h-4 w-4 shrink-0 text-white" />
                 <span>My Purchase / Delivery</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => go('about')}
-                className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium text-zinc-200 hover:bg-white/[0.05]"
+                className="flex min-h-[48px] w-full items-center gap-3 rounded-xl border border-[#ff6b35] bg-black px-3.5 text-left text-sm font-medium text-white transition-colors hover:border-[#e11d2e] hover:bg-[#e11d2e] hover:text-white"
               >
-                <Compass className="h-4 w-4 text-zinc-500" />
+                <Compass className="h-4 w-4 shrink-0 text-white" />
                 <span>About Adventure Forge</span>
               </button>
             </div>
@@ -268,9 +268,9 @@ export function Navbar({
               <button
                 type="button"
                 onClick={openStudio}
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/10 text-xs font-semibold text-zinc-400 hover:border-[#ff5f28]/50 hover:text-[#ffa47c]"
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#ff6b35] bg-black text-xs font-semibold text-white transition-colors hover:border-[#e11d2e] hover:bg-[#e11d2e] hover:text-white"
               >
-                <Lock className="h-3.5 w-3.5" />
+                <Lock className="h-3.5 w-3.5 shrink-0 text-white" />
                 <span>Owner Studio (private)</span>
               </button>
             </div>
