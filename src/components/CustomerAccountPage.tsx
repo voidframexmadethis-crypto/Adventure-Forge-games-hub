@@ -1,19 +1,50 @@
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
+import type {User} from 'firebase/auth';
 import {
-  AlertCircle,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
   Library,
+  LogOut,
   Mail,
+  MailCheck,
   Receipt,
+  RefreshCw,
   Settings,
+  ShieldCheck,
+  UserCheck,
   UserPlus,
 } from 'lucide-react';
-import type {IntegrationReadiness} from '../../shared/types.ts';
+import type {
+  CustomerPurchaseMatch,
+  IntegrationReadiness,
+  PublicGameListing,
+} from '../../shared/types.ts';
+import {
+  formatFirebaseAuthError,
+  registerCustomerWithEmail,
+  reloadCustomerSession,
+  resendCustomerVerificationEmail,
+  sendCustomerPasswordReset,
+  signInCustomerWithEmail,
+  signInCustomerWithGoogle,
+  signOutCustomer,
+} from '../firebase.ts';
 import {useDeviceCompatibility} from '../hooks/useDeviceCompatibility.ts';
 
 interface CustomerAccountPageProps {
   integrations: IntegrationReadiness | null;
+  customerUser: User | null;
+  customerToken: string | null;
+  customerPurchases: CustomerPurchaseMatch[];
+  unlockedGames: PublicGameListing[];
+  purchasesLoading: boolean;
+  cloudProfileSynced: boolean;
+  onRefreshCustomer: (overrideToken?: string) => Promise<void>;
   onOpenLibrary: () => void;
+  onSelectGame: (gameId: string) => void;
 }
 
 type AccountTab =
@@ -26,63 +57,231 @@ type AccountTab =
 
 export function CustomerAccountPage({
   integrations,
+  customerUser,
+  customerToken,
+  customerPurchases,
+  unlockedGames,
+  purchasesLoading,
+  cloudProfileSynced,
+  onRefreshCustomer,
   onOpenLibrary,
+  onSelectGame,
 }: CustomerAccountPageProps) {
   const device = useDeviceCompatibility();
-  const [tab, setTab] = useState<AccountTab>('signin');
+  const [tab, setTab] = useState<AccountTab>(() => (customerUser ? 'library' : 'signin'));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{
+    tone: 'success' | 'info' | 'error';
+    text: string;
+  } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
-  const callAuthEndpoint = async (endpoint: string, payload: Record<string, string>) => {
+  const isSignedIn = Boolean(customerUser);
+  const isVerified = Boolean(customerUser?.emailVerified);
+  const providerId = customerUser?.providerData?.[0]?.providerId || 'password';
+  const providerLabel =
+    providerId === 'google.com' ? 'Google Sign-In' : 'Email & Password';
+
+  useEffect(() => {
+    if (customerUser && (tab === 'signin' || tab === 'register')) {
+      setTab('library');
+    } else if (!customerUser && (tab === 'library' || tab === 'history')) {
+      setTab('signin');
+    }
+  }, [customerUser, tab]);
+
+  const handleSignIn = async (e: FormEvent) => {
+    e.preventDefault();
     setSubmitting(true);
     setStatusMessage(null);
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
+      const cred = await signInCustomerWithEmail(email, password);
+      const token = await cred.user.getIdToken();
+      await onRefreshCustomer(token);
+      setPassword('');
+      setStatusMessage({
+        tone: cred.user.emailVerified ? 'success' : 'info',
+        text: cred.user.emailVerified
+          ? `Signed in as ${cred.user.email}. Your Payhip purchase entitlements are synced.`
+          : `Signed in as ${cred.user.email}. Please verify your email address to unlock Payhip downloads.`,
       });
-      const data = (await res.json()) as {message?: string};
-      setStatusMessage(
-        data.message || 'Customer authentication provider is not yet configured.',
-      );
-    } catch {
-      setStatusMessage('Unable to reach the server authentication endpoint.');
+      setTab('library');
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleSignIn = (e: FormEvent) => {
+  const handleRegister = async (e: FormEvent) => {
     e.preventDefault();
-    void callAuthEndpoint('/api/auth/login', {email, password});
+    setSubmitting(true);
+    setStatusMessage(null);
+    try {
+      const {user, verificationSent} = await registerCustomerWithEmail(
+        displayName,
+        email,
+        password,
+      );
+      const token = await user.getIdToken();
+      await onRefreshCustomer(token);
+      setPassword('');
+      setStatusMessage({
+        tone: 'info',
+        text: verificationSent
+          ? `Account created for ${user.email}. A verification email has been sent — open the link in your inbox, then click "I've Verified — Check Status" to unlock Payhip downloads.`
+          : `Account created for ${user.email}. Click "Resend Verification Email" below to verify your address and unlock Payhip downloads.`,
+      });
+      setTab('library');
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleRegister = (e: FormEvent) => {
+  const handleGoogleSignIn = async () => {
+    setSubmitting(true);
+    setStatusMessage(null);
+    try {
+      const cred = await signInCustomerWithGoogle();
+      const token = await cred.user.getIdToken();
+      await onRefreshCustomer(token);
+      setStatusMessage({
+        tone: 'success',
+        text: `Signed in with Google (${cred.user.email}). Your Payhip purchases are synced.`,
+      });
+      setTab('library');
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRecovery = async (e: FormEvent) => {
     e.preventDefault();
-    void callAuthEndpoint('/api/auth/register', {displayName, email, password});
+    setSubmitting(true);
+    setStatusMessage(null);
+    try {
+      const targetEmail = (email || customerUser?.email || '').trim();
+      await sendCustomerPasswordReset(targetEmail);
+      setStatusMessage({
+        tone: 'success',
+        text: `If an account exists for ${targetEmail}, a password reset link has been sent. Check your inbox and spam folder.`,
+      });
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleRecovery = (e: FormEvent) => {
-    e.preventDefault();
-    void callAuthEndpoint('/api/auth/recover', {email});
+  const handleResendVerification = async () => {
+    setSubmitting(true);
+    setStatusMessage(null);
+    try {
+      await resendCustomerVerificationEmail();
+      setStatusMessage({
+        tone: 'info',
+        text: `Verification email sent to ${customerUser?.email}. Click the link in your inbox, then press "I've Verified — Check Status".`,
+      });
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleGooglePlaceholder = () => {
-    void callAuthEndpoint('/api/auth/google', {});
+  const handleCheckVerification = async () => {
+    setSubmitting(true);
+    setStatusMessage(null);
+    try {
+      const {user, token} = await reloadCustomerSession();
+      if (user?.emailVerified && token) {
+        await onRefreshCustomer(token);
+        setStatusMessage({
+          tone: 'success',
+          text: `Email verified for ${user.email}. Your account record and Payhip purchases are active.`,
+        });
+      } else {
+        setStatusMessage({
+          tone: 'info',
+          text: 'Your email is still pending verification. Open the verification email link first, then check again.',
+        });
+      }
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const tabs: Array<{id: AccountTab; label: string}> = [
-    {id: 'signin', label: 'Sign In'},
-    {id: 'register', label: 'Register'},
-    {id: 'recovery', label: 'Password Recovery'},
-    {id: 'library', label: 'My Library'},
-    {id: 'history', label: 'Purchase History'},
-    {id: 'settings', label: 'Account Settings'},
-  ];
+  const handleSignOut = async () => {
+    setSubmitting(true);
+    setStatusMessage(null);
+    try {
+      await signOutCustomer();
+      setTab('signin');
+      setStatusMessage({
+        tone: 'info',
+        text: 'You have signed out of your customer account.',
+      });
+    } catch (err) {
+      setStatusMessage({tone: 'error', text: formatFirebaseAuthError(err)});
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAuthorizedDownload = async (game: PublicGameListing) => {
+    if (!customerToken) return;
+    setDownloadingId(game.id);
+    setStatusMessage(null);
+    try {
+      const res = await fetch(`/api/library/download/${encodeURIComponent(game.id)}`, {
+        headers: {Authorization: `Bearer ${customerToken}`},
+      });
+      const data = (await res.json()) as {
+        entitled?: boolean;
+        downloadUrl?: string;
+        message?: string;
+      };
+      if (res.ok && data.entitled && data.downloadUrl) {
+        window.location.assign(data.downloadUrl);
+        return;
+      }
+      setStatusMessage({
+        tone: 'error',
+        text: data.message || `Download unavailable for "${game.title}".`,
+      });
+    } catch {
+      setStatusMessage({
+        tone: 'error',
+        text: 'Unable to authorize download right now.',
+      });
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const tabs: Array<{id: AccountTab; label: string}> = isSignedIn
+    ? [
+        {id: 'library', label: `My Library (${unlockedGames.length})`},
+        {id: 'history', label: `Purchase History (${customerPurchases.length})`},
+        {id: 'settings', label: 'Account Settings'},
+        {id: 'recovery', label: 'Reset Password'},
+      ]
+    : [
+        {id: 'signin', label: 'Sign In'},
+        {id: 'register', label: 'Create Account'},
+        {id: 'recovery', label: 'Password Recovery'},
+        {id: 'settings', label: 'Account Info'},
+      ];
 
   return (
     <div className="space-y-8 max-w-4xl mx-auto">
@@ -92,19 +291,123 @@ export function CustomerAccountPage({
           Customer Account
         </h1>
         <p className="mt-2 text-sm text-zinc-400 max-w-2xl">
-          Guests can browse the entire Adventure Forge storefront without signing in. Customer authentication and Payhip purchase syncing will be connected in the next milestone.
+          Sign in with the verified email you used at Payhip checkout to view your purchased Adventure Forge titles and download authorized releases across any device.
         </p>
       </div>
 
-      {/* Integration Status Summary */}
-      <div className="rounded-2xl border border-amber-400/25 bg-[#0E1116] p-4 sm:p-5 flex items-start gap-3.5">
-        <AlertCircle className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
-        <div className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
-          <span className="font-semibold text-white">Integration Configuration Needed: </span>
-          Customer sign-in ({integrations?.customerAuthConfigured ? 'Configured' : 'Pending Identity Provider'}), Google Sign-In (Pending OAuth Client), and Payhip purchase verification (
-          {integrations?.payhipWebhookSecretConfigured ? 'Webhook Secret Set' : 'Pending Server Secret'}) are scaffolded cleanly and never simulate fake logins.
+      {/* Signed-in Session Summary Card OR Readiness Banner */}
+      {isSignedIn && customerUser ? (
+        <div
+          className={`rounded-2xl border p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+            isVerified
+              ? 'border-emerald-500/35 bg-[#0E1116]'
+              : 'border-amber-400/35 bg-[#0E1116]'
+          }`}
+        >
+          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+            <div
+              className={`w-11 h-11 rounded-2xl border flex items-center justify-center shrink-0 ${
+                isVerified
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
+              }`}
+            >
+              {isVerified ? (
+                <UserCheck className="w-5 h-5" />
+              ) : (
+                <MailCheck className="w-5 h-5" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-sm font-semibold text-white truncate">
+                  {customerUser.displayName || customerUser.email}
+                </p>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                    isVerified
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/30'
+                      : 'bg-amber-400/15 text-amber-200 border border-amber-400/30'
+                  }`}
+                >
+                  {isVerified ? 'Email Verified' : 'Verification Pending'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-zinc-400 font-mono truncate">
+                {customerUser.email} · {providerLabel}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {isVerified && (
+              <button
+                type="button"
+                disabled={purchasesLoading}
+                onClick={() => void onRefreshCustomer()}
+                className="min-h-[40px] px-3.5 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${purchasesLoading ? 'animate-spin' : ''}`} />
+                <span>Sync</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleSignOut()}
+              className="min-h-[40px] px-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-semibold text-rose-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="rounded-2xl border border-emerald-500/25 bg-[#0E1116] p-4 sm:p-5 flex items-start gap-3.5">
+          <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
+            <span className="font-semibold text-white">Customer Authentication Active: </span>
+            Register with email verification, sign in with Google, or recover your password. Payhip checkout matching unlocks your purchased games strictly on the server.
+          </div>
+        </div>
+      )}
+
+      {/* Email Verification Required Banner (for signed-in unverified users) */}
+      {isSignedIn && customerUser && !isVerified && (
+        <div className="rounded-2xl border border-amber-400/35 bg-amber-400/[0.07] p-5 space-y-3">
+          <div className="flex items-start gap-3">
+            <MailCheck className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-sm font-semibold text-white">
+                Confirm Your Email Address to Unlock Payhip Purchases
+              </h2>
+              <p className="mt-1 text-xs text-zinc-300 leading-relaxed">
+                Open the verification link sent to{' '}
+                <span className="font-mono text-white">{customerUser.email}</span>, then click{' '}
+                <span className="font-semibold text-white">I&apos;ve Verified — Check Status</span>.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2.5 pl-8">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleCheckVerification()}
+              className="min-h-[40px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-semibold text-white cursor-pointer"
+            >
+              I&apos;ve Verified — Check Status
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleResendVerification()}
+              className="min-h-[40px] px-4 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-60 text-xs font-medium text-zinc-200 cursor-pointer"
+            >
+              Resend Verification Email
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Segmented Account Tabs */}
       <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl border border-white/[0.08] bg-[#0E1116]">
@@ -135,13 +438,19 @@ export function CustomerAccountPage({
         {statusMessage && (
           <div
             role="status"
-            className="mb-6 rounded-xl border border-sky-400/30 bg-sky-500/10 p-4 text-sm text-sky-200"
+            className={`mb-6 rounded-xl border p-4 text-sm ${
+              statusMessage.tone === 'error'
+                ? 'border-rose-500/35 bg-rose-500/10 text-rose-200'
+                : statusMessage.tone === 'success'
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                  : 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+            }`}
           >
-            {statusMessage}
+            {statusMessage.text}
           </div>
         )}
 
-        {tab === 'signin' && (
+        {tab === 'signin' && !isSignedIn && (
           <form onSubmit={handleSignIn} className="space-y-5 max-w-md">
             <div>
               <h2 className="font-display text-xl font-semibold text-white">
@@ -160,6 +469,7 @@ export function CustomerAccountPage({
                 id="login-email"
                 type="email"
                 required
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="player@example.com"
@@ -171,15 +481,26 @@ export function CustomerAccountPage({
               <label htmlFor="login-password" className="block text-xs font-medium text-zinc-300 mb-1.5">
                 Password
               </label>
-              <input
-                id="login-password"
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter your password"
-                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-              />
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3 pt-1">
@@ -188,7 +509,7 @@ export function CustomerAccountPage({
                 disabled={submitting}
                 className="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-5 text-sm font-semibold text-white transition-colors cursor-pointer"
               >
-                {submitting ? 'Checking...' : 'Sign In'}
+                {submitting ? 'Signing In...' : 'Sign In'}
               </button>
               <button
                 type="button"
@@ -200,20 +521,20 @@ export function CustomerAccountPage({
             </div>
 
             <div className="pt-5 border-t border-white/[0.08]">
-              <p className="text-xs text-zinc-400 mb-3">Or continue with social authentication</p>
+              <p className="text-xs text-zinc-400 mb-3">Or continue with Google</p>
               <button
                 type="button"
-                onClick={handleGooglePlaceholder}
+                onClick={() => void handleGoogleSignIn()}
                 disabled={submitting}
-                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] px-4 text-sm font-medium text-white transition-colors cursor-pointer flex items-center justify-center gap-2"
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] disabled:opacity-60 px-4 text-sm font-semibold text-white transition-colors cursor-pointer flex items-center justify-center gap-2"
               >
-                <span>Google Sign-In (Integration Placeholder)</span>
+                <span>Continue with Google</span>
               </button>
             </div>
           </form>
         )}
 
-        {tab === 'register' && (
+        {tab === 'register' && !isSignedIn && (
           <form onSubmit={handleRegister} className="space-y-5 max-w-md">
             <div className="flex items-center gap-2.5">
               <UserPlus className="w-5 h-5 text-emerald-400" />
@@ -221,8 +542,8 @@ export function CustomerAccountPage({
                 Create Customer Account
               </h2>
             </div>
-            <p className="text-xs text-zinc-400">
-              Use the same email address you enter during Payhip checkout so verified purchases link to your library.
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Use the exact email address you enter during Payhip checkout. We&apos;ll send a verification email before unlocking paid game downloads.
             </p>
 
             <div>
@@ -233,6 +554,7 @@ export function CustomerAccountPage({
                 id="reg-name"
                 type="text"
                 required
+                autoComplete="name"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Your name"
@@ -248,6 +570,7 @@ export function CustomerAccountPage({
                 id="reg-email"
                 type="email"
                 required
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="player@example.com"
@@ -259,16 +582,27 @@ export function CustomerAccountPage({
               <label htmlFor="reg-password" className="block text-xs font-medium text-zinc-300 mb-1.5">
                 Password
               </label>
-              <input
-                id="reg-password"
-                type="password"
-                required
-                minLength={8}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
-                className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-              />
+              <div className="relative">
+                <input
+                  id="reg-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                  className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] pl-3.5 pr-12 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <button
@@ -276,8 +610,20 @@ export function CustomerAccountPage({
               disabled={submitting}
               className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-5 text-sm font-semibold text-white transition-colors cursor-pointer"
             >
-              {submitting ? 'Submitting...' : 'Create Account'}
+              {submitting ? 'Creating Account...' : 'Create Account & Send Verification'}
             </button>
+
+            <div className="pt-5 border-t border-white/[0.08]">
+              <p className="text-xs text-zinc-400 mb-3">Or create your customer profile instantly with Google</p>
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignIn()}
+                disabled={submitting}
+                className="w-full min-h-[44px] rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] disabled:opacity-60 px-4 text-sm font-semibold text-white transition-colors cursor-pointer flex items-center justify-center gap-2"
+              >
+                <span>Continue with Google</span>
+              </button>
+            </div>
           </form>
         )}
 
@@ -290,7 +636,7 @@ export function CustomerAccountPage({
               </h2>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Enter your account email to request a password reset link once email authentication is configured.
+              Enter your registered email address to receive a secure password reset link.
             </p>
             <div>
               <label htmlFor="rec-email" className="block text-xs font-medium text-zinc-300 mb-1.5">
@@ -300,7 +646,7 @@ export function CustomerAccountPage({
                 id="rec-email"
                 type="email"
                 required
-                value={email}
+                value={email || customerUser?.email || ''}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="player@example.com"
                 className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
@@ -309,46 +655,144 @@ export function CustomerAccountPage({
             <button
               type="submit"
               disabled={submitting}
-              className="min-h-[44px] px-5 rounded-xl bg-sky-500 hover:bg-sky-400 text-sm font-semibold text-[#07080A] transition-colors cursor-pointer"
+              className="min-h-[44px] px-5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-sm font-semibold text-[#07080A] transition-colors cursor-pointer"
             >
-              Send Recovery Email
+              {submitting ? 'Sending...' : 'Send Password Reset Email'}
             </button>
           </form>
         )}
 
         {tab === 'library' && (
-          <div className="space-y-4">
-            <div className="flex items-center gap-2.5">
-              <Library className="w-5 h-5 text-emerald-400" />
-              <h2 className="font-display text-xl font-semibold text-white">My Library</h2>
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Library className="w-5 h-5 text-emerald-400" />
+                <h2 className="font-display text-xl font-semibold text-white">
+                  My Purchased Games
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenLibrary}
+                className="min-h-[40px] px-4 rounded-xl border border-white/15 hover:border-sky-400/40 text-xs font-semibold text-zinc-200 cursor-pointer self-start sm:self-auto"
+              >
+                Open Full Library View
+              </button>
             </div>
-            <p className="text-sm text-zinc-400 leading-relaxed">
-              No verified games are loaded because customer authentication is not yet active. Sign in once configured to access your authorized game downloads from owner-managed storage on any device.
-            </p>
-            <button
-              type="button"
-              onClick={onOpenLibrary}
-              className="min-h-[44px] px-4 rounded-xl border border-white/10 hover:border-sky-400/40 text-sm font-medium text-zinc-200 cursor-pointer"
-            >
-              Open Full Library View
-            </button>
+
+            {!isSignedIn ? (
+              <p className="text-sm text-zinc-400">
+                Sign in with your Payhip checkout email to view your unlocked games.
+              </p>
+            ) : !isVerified ? (
+              <p className="text-sm text-amber-200">
+                Verify your email address first to unlock Payhip purchase matching and downloads.
+              </p>
+            ) : unlockedGames.length === 0 ? (
+              <div className="rounded-2xl border border-white/[0.07] bg-[#07080A] p-6 text-sm text-zinc-400">
+                No verified Payhip purchases found for{' '}
+                <span className="font-mono text-zinc-200">{customerUser?.email}</span> yet. Once an order for this email is confirmed via Payhip webhook or Owner Studio, your downloads appear here automatically.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.07] rounded-2xl border border-white/[0.07] bg-[#07080A] overflow-hidden">
+                {unlockedGames.map((game) => (
+                  <div
+                    key={game.id}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectGame(game.id)}
+                        className="font-display text-base font-bold text-white hover:text-sky-300 text-left cursor-pointer"
+                      >
+                        {game.title}
+                      </button>
+                      <p className="text-xs text-zinc-400 truncate mt-0.5">
+                        {game.downloadPackageName || game.category} · Verified Purchase
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={downloadingId === game.id}
+                      onClick={() => void handleAuthorizedDownload(game)}
+                      className="min-h-[40px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-bold text-white inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>
+                        {downloadingId === game.id ? 'Authorizing...' : 'Download Package'}
+                      </span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'history' && (
           <div className="space-y-4">
-            <div className="flex items-center gap-2.5">
-              <Receipt className="w-5 h-5 text-amber-300" />
-              <h2 className="font-display text-xl font-semibold text-white">
-                Purchase History
-              </h2>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Receipt className="w-5 h-5 text-amber-300" />
+                <h2 className="font-display text-xl font-semibold text-white">
+                  Purchase History
+                </h2>
+              </div>
+              {isSignedIn && isVerified && (
+                <button
+                  type="button"
+                  disabled={purchasesLoading}
+                  onClick={() => void onRefreshCustomer()}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-white/10 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
+                >
+                  {purchasesLoading ? 'Refreshing...' : 'Refresh'}
+                </button>
+              )}
             </div>
-            <p className="text-sm text-zinc-400 leading-relaxed">
-              Payhip order receipts, transaction IDs, and refund statuses appear here after signing in with an authenticated customer account.
-            </p>
-            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-5 text-xs text-zinc-500">
-              No purchase records loaded for guest session.
-            </div>
+
+            {!isSignedIn || !isVerified ? (
+              <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-5 text-xs text-zinc-400">
+                Sign in with a verified email address to inspect matched Payhip orders.
+              </div>
+            ) : customerPurchases.length === 0 ? (
+              <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-5 text-xs text-zinc-400">
+                No Payhip orders matched to <span className="font-mono text-zinc-200">{customerUser?.email}</span> yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.07] rounded-2xl border border-white/[0.07] bg-[#07080A] overflow-hidden">
+                {customerPurchases.map((order) => (
+                  <div
+                    key={order.id}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-sm font-semibold text-white">{order.gameTitle}</p>
+                      <p className="mt-0.5 font-mono text-xs text-zinc-400 tabular-nums">
+                        Txn: {order.payhipTransactionId || 'Manual'} ·{' '}
+                        {new Date(order.recordedAt).toLocaleDateString()} ·{' '}
+                        {order.source === 'payhip_webhook' ? 'Payhip Webhook' : 'Studio Ledger'}
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold w-fit ${
+                        order.status === 'verified'
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/30'
+                          : order.status === 'refunded'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-400/30'
+                            : 'bg-amber-400/15 text-amber-200 border border-amber-400/30'
+                      }`}
+                    >
+                      {order.status === 'verified'
+                        ? 'Verified'
+                        : order.status === 'refunded'
+                          ? 'Refunded'
+                          : 'Pending Verification'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -357,20 +801,77 @@ export function CustomerAccountPage({
             <div className="flex items-center gap-2.5">
               <Settings className="w-5 h-5 text-sky-400" />
               <h2 className="font-display text-xl font-semibold text-white">
-                Account Settings & Cross-Device Session
+                Account Settings &amp; Cross-Device Session
               </h2>
             </div>
             <p className="text-sm text-zinc-400 leading-relaxed">
-              Verified Payhip purchases are linked server-side by account email so your library follows you across iPhone & iPad Safari, Android, Windows, Mac, and Xbox browsers once customer authentication is configured.
+              Verified Payhip purchases are linked server-side by verified email so your library follows you across iPhone &amp; iPad Safari, Android, Windows, Mac, and Xbox browsers.
             </p>
             <dl className="divide-y divide-white/[0.07] border-t border-white/[0.07] text-sm">
               <div className="py-3 flex justify-between gap-4">
                 <dt className="text-zinc-400">Session Status</dt>
-                <dd className="text-zinc-200">Guest (Unauthenticated)</dd>
+                <dd className={isSignedIn ? 'text-emerald-300 font-medium' : 'text-zinc-200'}>
+                  {isSignedIn
+                    ? isVerified
+                      ? `Authenticated (${customerUser?.email})`
+                      : `Authenticated — Verification Required (${customerUser?.email})`
+                    : 'Guest (Unauthenticated)'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Auth Provider</dt>
+                <dd className="text-zinc-200 text-right">
+                  {isSignedIn
+                    ? providerLabel
+                    : integrations?.customerAuthProvider || 'Firebase Authentication'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Email Verification</dt>
+                <dd
+                  className={
+                    !isSignedIn
+                      ? 'text-zinc-400'
+                      : isVerified
+                        ? 'text-emerald-400 flex items-center gap-1.5'
+                        : 'text-amber-300'
+                  }
+                >
+                  {isSignedIn ? (
+                    isVerified ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Verified</span>
+                      </>
+                    ) : (
+                      'Pending Verification'
+                    )
+                  ) : (
+                    'Required Upon Registration'
+                  )}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Cloud Account Record</dt>
+                <dd className={cloudProfileSynced ? 'text-emerald-400' : 'text-zinc-400'}>
+                  {isSignedIn
+                    ? isVerified
+                      ? cloudProfileSynced
+                        ? 'Synced to Cloud Firestore'
+                        : 'Syncing on Next Refresh'
+                      : 'Unlocked After Email Verification'
+                    : 'Not Signed In'}
+                </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
                 <dt className="text-zinc-400">Payhip Email Sync</dt>
-                <dd className="text-amber-300">Awaiting Auth & Webhook Setup</dd>
+                <dd className={isVerified ? 'text-emerald-400' : 'text-amber-300'}>
+                  {isVerified
+                    ? `Active (${customerUser?.email})`
+                    : integrations?.payhipWebhookSecretConfigured
+                      ? 'Awaiting Verified Customer Sign-In'
+                      : 'Webhook Ready (Sign In & Verify Email)'}
+                </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
                 <dt className="text-zinc-400">Current Browser</dt>
@@ -388,13 +889,6 @@ export function CustomerAccountPage({
                   ]
                     .filter(Boolean)
                     .join(' · ') || 'Standard Browser Input'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Fullscreen / PWA API</dt>
-                <dd className="text-zinc-300 text-right">
-                  {device.supportsFullscreen ? 'Fullscreen Ready' : 'Viewport Fill Fallback'} ·{' '}
-                  {device.supportsServiceWorker ? 'Service Worker Ready' : 'Standard Web'}
                 </dd>
               </div>
             </dl>

@@ -54,6 +54,7 @@ import {
   deleteGameFromCloud,
   isVerifiedOwnerCloudUser,
   loadAnalyticsSnapshotFromCloud,
+  loadCustomersFromCloud,
   loadPurchasesFromCloud,
   loadStudioGamesFromCloud,
   saveAnalyticsSnapshotToCloud,
@@ -226,6 +227,7 @@ export function OwnerStudioPage({
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [lastCloudSyncedAt, setLastCloudSyncedAt] = useState<string | null>(null);
+  const [cloudCustomerCount, setCloudCustomerCount] = useState<number | null>(null);
   const [confirmDeleteGameId, setConfirmDeleteGameId] = useState<string | null>(null);
   const [deletingGameId, setDeletingGameId] = useState<string | null>(null);
   const autoCloudSyncedUidRef = useRef<string | null>(null);
@@ -322,11 +324,13 @@ export function OwnerStudioPage({
       setCloudSyncing(true);
       setCloudError(null);
       try {
-        const [cloudGames, cloudPurchases, cloudAnalytics] = await Promise.all([
+        const [cloudGames, cloudPurchases, cloudAnalytics, cloudCustomers] = await Promise.all([
           loadStudioGamesFromCloud(),
           loadPurchasesFromCloud(),
           loadAnalyticsSnapshotFromCloud(),
+          loadCustomersFromCloud().catch(() => []),
         ]);
+        setCloudCustomerCount(cloudCustomers.length);
 
         // Hydrate server runtime store with any listings or purchases saved in Cloud Firestore
         const syncRes = await fetch('/api/studio/sync-from-cloud', {
@@ -2338,14 +2342,30 @@ export function OwnerStudioPage({
             onSubmit={handleRecordPurchase}
             className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-4"
           >
-            <div className="flex items-center gap-2.5">
-              <Receipt className="w-5 h-5 text-amber-300" />
-              <h2 className="font-display text-lg font-semibold text-white">
-                Customer Purchase Ledger
-              </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <Receipt className="w-5 h-5 text-amber-300" />
+                <h2 className="font-display text-lg font-semibold text-white">
+                  Customer Purchase Ledger
+                </h2>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border text-xs font-semibold w-fit ${
+                  integrations?.customerAuthConfigured
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                    : 'border-amber-400/30 bg-amber-400/10 text-amber-200'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {integrations?.customerAuthConfigured
+                    ? 'Customer Email Verification & Matching Active'
+                    : 'Customer Auth Pending'}
+                </span>
+              </span>
             </div>
             <p className="text-xs text-zinc-400">
-              Verified Payhip webhook orders appear automatically here once configured. You may also log pending studio records manually.
+              Verified Payhip webhook orders appear automatically here and unlock downloads only when a customer signs in and verifies ownership of the matching email address.
             </p>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <input
@@ -2605,6 +2625,30 @@ export function OwnerStudioPage({
                 <dt className="text-zinc-400">WebAuthn RP ID</dt>
                 <dd className={integrations?.studioPasskeyRpConfigured ? 'text-emerald-400' : 'text-amber-300'}>
                   {integrations?.studioPasskeyRpConfigured ? 'Configured on Server' : 'Using Preview Host'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Customer Authentication</dt>
+                <dd className={integrations?.customerAuthConfigured ? 'text-emerald-400 font-medium text-right' : 'text-amber-300 text-right'}>
+                  {integrations?.customerAuthConfigured
+                    ? 'Firebase Auth (Google Live · Enable Email/Password in Console)'
+                    : 'Not Configured'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Email Verification &amp; Recovery</dt>
+                <dd className={integrations?.customerEmailVerificationRequired ? 'text-emerald-400' : 'text-amber-300'}>
+                  {integrations?.customerEmailVerificationRequired
+                    ? 'Enforced on Server & Firestore'
+                    : 'Pending'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-zinc-400">Customer Cloud Records</dt>
+                <dd className={integrations?.customerCloudProfilesEnabled ? 'text-emerald-400' : 'text-amber-300'}>
+                  {integrations?.customerCloudProfilesEnabled
+                    ? `Firestore /customers${cloudCustomerCount !== null ? ` (${cloudCustomerCount} Verified)` : ''}`
+                    : 'Not Configured'}
                 </dd>
               </div>
             </dl>

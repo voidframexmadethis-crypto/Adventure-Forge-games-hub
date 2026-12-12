@@ -1,6 +1,12 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {onIdTokenChanged} from 'firebase/auth';
+import type {User} from 'firebase/auth';
 import {Gamepad2, KeyRound} from 'lucide-react';
-import type {IntegrationReadiness, PublicGameListing} from '../shared/types.ts';
+import type {
+  CustomerPurchaseMatch,
+  IntegrationReadiness,
+  PublicGameListing,
+} from '../shared/types.ts';
 import {AboutPage} from './components/AboutPage.tsx';
 import {CustomerAccountPage} from './components/CustomerAccountPage.tsx';
 import {CustomerLibraryPage} from './components/CustomerLibraryPage.tsx';
@@ -15,10 +21,14 @@ import {SearchOverlay} from './components/SearchOverlay.tsx';
 import {StorefrontHome} from './components/StorefrontHome.tsx';
 import {TrailersPage} from './components/TrailersPage.tsx';
 import {VaultPage} from './components/VaultPage.tsx';
+import {auth} from './firebase.ts';
 import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator, PWAInstallButton} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
-import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
+import {
+  fetchPublicGamesFromCloud,
+  syncCustomerAccountRecord,
+} from './lib/studioCloudSync.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -132,6 +142,15 @@ export default function App() {
   const [ownerSessionNotice, setOwnerSessionNotice] = useState<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
+  // Customer Firebase Auth & Verified Entitlement State
+  const [customerUser, setCustomerUser] = useState<User | null>(() => auth.currentUser);
+  const [customerToken, setCustomerToken] = useState<string | null>(null);
+  const [customerPurchases, setCustomerPurchases] = useState<CustomerPurchaseMatch[]>([]);
+  const [unlockedGames, setUnlockedGames] = useState<PublicGameListing[]>([]);
+  const [purchasesLoading, setPurchasesLoading] = useState(false);
+  const [cloudProfileSynced, setCloudProfileSynced] = useState(false);
+  const lastSyncedProfileKeyRef = useRef<string | null>(null);
+
   const loadStorefront = useCallback(async () => {
     try {
       setError(null);
@@ -164,6 +183,76 @@ export default function App() {
   useEffect(() => {
     void loadStorefront();
   }, [loadStorefront]);
+
+  const refreshCustomerEntitlements = useCallback(async (overrideToken?: string) => {
+    const activeUser = auth.currentUser;
+    const token = overrideToken ?? (activeUser ? await activeUser.getIdToken() : null);
+    setCustomerUser(activeUser);
+    setCustomerToken(token);
+
+    if (!activeUser || !token) {
+      setCustomerPurchases([]);
+      setUnlockedGames([]);
+      setCloudProfileSynced(false);
+      lastSyncedProfileKeyRef.current = null;
+      return;
+    }
+
+    if (activeUser.emailVerified) {
+      const syncKey = `${activeUser.uid}:${activeUser.email || ''}:verified`;
+      if (lastSyncedProfileKeyRef.current !== syncKey || overrideToken) {
+        lastSyncedProfileKeyRef.current = syncKey;
+        const deviceLabel =
+          typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'Web Browser';
+        void syncCustomerAccountRecord(activeUser, deviceLabel)
+          .then((record) => {
+            if (record) setCloudProfileSynced(true);
+          })
+          .catch(() => {
+            // Keep entitlements responsive even if Firestore customer profile write fails
+          });
+      }
+    } else {
+      setCloudProfileSynced(false);
+    }
+
+    setPurchasesLoading(true);
+    try {
+      const res = await fetch('/api/library/purchases', {
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      const data = (await res.json()) as {
+        purchases?: CustomerPurchaseMatch[];
+        unlockedGames?: PublicGameListing[];
+      };
+      setCustomerPurchases(Array.isArray(data.purchases) ? data.purchases : []);
+      setUnlockedGames(Array.isArray(data.unlockedGames) ? data.unlockedGames : []);
+    } catch {
+      setCustomerPurchases([]);
+      setUnlockedGames([]);
+    } finally {
+      setPurchasesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = onIdTokenChanged(auth, (user) => {
+      setCustomerUser(user);
+      if (!user) {
+        setCustomerToken(null);
+        setCustomerPurchases([]);
+        setUnlockedGames([]);
+        setCloudProfileSynced(false);
+        lastSyncedProfileKeyRef.current = null;
+        return;
+      }
+      void user
+        .getIdToken()
+        .then((token) => refreshCustomerEntitlements(token))
+        .catch(() => undefined);
+    });
+    return () => unsubscribe();
+  }, [refreshCustomerEntitlements]);
 
   // Silently verify any restored studio session against the server on startup
   useEffect(() => {
@@ -374,6 +463,15 @@ export default function App() {
         activeRoute={route}
         onNavigate={(next) => navigate(next)}
         onOpenSearch={() => setSearchOpen(true)}
+        customerUser={
+          customerUser
+            ? {
+                email: customerUser.email,
+                displayName: customerUser.displayName,
+                emailVerified: customerUser.emailVerified,
+              }
+            : null
+        }
       />
 
       <main className="flex-1 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 pl-safe pr-safe pt-6 sm:pt-10 pb-24 lg:pb-16">
@@ -420,8 +518,13 @@ export default function App() {
 
             {route === 'library' && (
               <CustomerLibraryPage
-                games={games}
+                unlockedGames={unlockedGames}
+                customerPurchases={customerPurchases}
+                customerUser={customerUser}
+                customerToken={customerToken}
+                purchasesLoading={purchasesLoading}
                 initialGameId={selectedGameId}
+                onRefreshCustomer={refreshCustomerEntitlements}
                 onSelectGame={openGame}
                 onOpenAccount={() => navigate('account')}
                 onBrowseDiscover={() => navigate('discover')}
@@ -439,7 +542,15 @@ export default function App() {
             {route === 'account' && (
               <CustomerAccountPage
                 integrations={integrations}
+                customerUser={customerUser}
+                customerToken={customerToken}
+                customerPurchases={customerPurchases}
+                unlockedGames={unlockedGames}
+                purchasesLoading={purchasesLoading}
+                cloudProfileSynced={cloudProfileSynced}
+                onRefreshCustomer={refreshCustomerEntitlements}
                 onOpenLibrary={() => navigate('library')}
+                onSelectGame={openGame}
               />
             )}
 
@@ -480,6 +591,9 @@ export default function App() {
                   game={selectedGame}
                   onBack={() => navigate('discover')}
                   onNavigateAccount={() => navigate('account')}
+                  customerToken={customerToken}
+                  customerEmail={customerUser?.email}
+                  customerEmailVerified={customerUser?.emailVerified}
                 />
               ) : (
                 <div className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-8 text-center">

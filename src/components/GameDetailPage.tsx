@@ -22,6 +22,9 @@ interface GameDetailPageProps {
   game: PublicGameListing;
   onBack: () => void;
   onNavigateAccount: () => void;
+  customerToken?: string | null;
+  customerEmail?: string | null;
+  customerEmailVerified?: boolean;
 }
 
 interface ActionNoticeState {
@@ -49,6 +52,9 @@ export function GameDetailPage({
   game,
   onBack,
   onNavigateAccount,
+  customerToken,
+  customerEmail,
+  customerEmailVerified,
 }: GameDetailPageProps) {
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [notice, setNotice] = useState<ActionNoticeState | null>(null);
@@ -89,22 +95,38 @@ export function GameDetailPage({
   const handleDownloadGame = async () => {
     setCheckingDownload(true);
     try {
-      const res = await fetch(`/api/library/download/${encodeURIComponent(game.id)}`);
+      const headers: Record<string, string> = {};
+      if (customerToken) {
+        headers.Authorization = `Bearer ${customerToken}`;
+      }
+      const res = await fetch(`/api/library/download/${encodeURIComponent(game.id)}`, {
+        headers,
+      });
       const data = (await res.json()) as {
         entitled?: boolean;
         downloadUrl?: string;
+        code?: string;
         message?: string;
       };
       if (res.ok && data.entitled && data.downloadUrl) {
         window.location.assign(data.downloadUrl);
         return;
       }
+      let badge = game.hasDownloadPackage ? 'Verified Purchase Required' : 'Package Gate Active';
+      if (data.code === 'CUSTOMER_AUTH_REQUIRED') badge = 'Sign In Required';
+      else if (data.code === 'EMAIL_VERIFICATION_REQUIRED') badge = 'Email Verification Required';
+      else if (data.code === 'PACKAGE_NOT_ATTACHED') badge = 'Package Upload Pending';
+
       setNotice({
         title: `Protected Download — ${game.title}`,
-        badge: game.hasDownloadPackage ? 'Verified Purchase Required' : 'Package Gate Active',
+        badge,
         body:
           data.message ||
           'Downloadable game archives remain stored securely in owner-managed external storage and require customer sign-in plus verified Payhip payment before issuing an authorized download URL.',
+        payhipUrl:
+          data.code === 'ENTITLEMENT_VERIFICATION_REQUIRED' && safeCheckoutUrl
+            ? safeCheckoutUrl
+            : undefined,
       });
     } catch {
       setNotice({
@@ -248,8 +270,13 @@ export function GameDetailPage({
             </button>
 
             <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Checkout runs through Payhip (payment processing only). Verified purchases unlock authorized package downloads from{' '}
-              <span className="text-zinc-200">{storageLabel}</span>.
+              Checkout runs through Payhip (payment processing only).{' '}
+              {customerEmail
+                ? customerEmailVerified
+                  ? `Signed in as ${customerEmail} (Verified).`
+                  : `Signed in as ${customerEmail} (Verify email to unlock downloads).`
+                : 'Sign in with your verified purchase email to download.'}{' '}
+              Package delivery: <span className="text-zinc-200">{storageLabel}</span>.
               {downloadPlatforms.length > 0 ? ` Targets: ${downloadPlatforms.join(', ')}.` : ''}
             </p>
           </div>

@@ -84,6 +84,30 @@ export interface WebhookTestStatus {
   lastMessage: string;
 }
 
+export interface CustomerAccountRecord {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  displayName: string;
+  authProvider: 'password' | 'google.com' | 'firebase';
+  lastSignInAt?: string;
+  lastDevice?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CustomerPurchaseMatch {
+  id: string;
+  gameId: string;
+  gameTitle: string;
+  payhipProductId: string;
+  payhipTransactionId: string;
+  status: 'pending_verification' | 'verified' | 'refunded';
+  source: 'payhip_webhook' | 'studio_manual';
+  recordedAt: string;
+  downloadAvailable: boolean;
+}
+
 export interface IntegrationReadiness {
   payhipApiKeyConfigured: boolean;
   payhipWebhookSecretConfigured: boolean;
@@ -96,6 +120,9 @@ export interface IntegrationReadiness {
   studioPasskeyEnrolled: boolean;
   studioRecoveryConfigured: boolean;
   customerAuthConfigured: boolean;
+  customerAuthProvider?: string;
+  customerEmailVerificationRequired?: boolean;
+  customerCloudProfilesEnabled?: boolean;
   studioEnvOverride: boolean;
   studioPasswordConfigured: boolean;
 }

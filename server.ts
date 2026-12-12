@@ -12,6 +12,7 @@ import type {
   AnalyticsEventType,
   AnalyticsGameMetrics,
   AnalyticsRecentEvent,
+  CustomerPurchaseMatch,
   IntegrationReadiness,
   LiveAnalyticsSummary,
   PublicGameListing,
@@ -29,6 +30,217 @@ const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, '.data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+
+interface FirebaseProjectSummary {
+  projectId: string;
+  firestoreDatabaseId: string;
+}
+
+function loadFirebaseProjectConfig(): FirebaseProjectSummary {
+  try {
+    const cfgPath = path.join(ROOT_DIR, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Partial<FirebaseProjectSummary>;
+      return {
+        projectId: typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '',
+        firestoreDatabaseId:
+          typeof parsed.firestoreDatabaseId === 'string'
+            ? parsed.firestoreDatabaseId.trim()
+            : '',
+      };
+    }
+  } catch {
+    // Ignore malformed or missing Firebase config
+  }
+  return {projectId: '', firestoreDatabaseId: ''};
+}
+
+const FIREBASE_PROJECT = loadFirebaseProjectConfig();
+
+interface VerifiedCustomerClaims {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  displayName: string;
+  authProvider: 'password' | 'google.com' | 'firebase';
+}
+
+const GOOGLE_SECURE_TOKEN_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedFirebaseCerts: {certs: Record<string, string>; expiresAtMs: number} | null = null;
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedFirebaseCerts && cachedFirebaseCerts.expiresAtMs > now) {
+    return cachedFirebaseCerts.certs;
+  }
+  const resp = await fetch(GOOGLE_SECURE_TOKEN_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error(`Unable to fetch Google Firebase public keys (${resp.status}).`);
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedFirebaseCerts = {
+    certs,
+    expiresAtMs: now + Math.max(60, Math.min(86400, maxAgeSec)) * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(
+  token: string | undefined,
+): Promise<VerifiedCustomerClaims | null> {
+  if (!token || !FIREBASE_PROJECT.projectId) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+      return null;
+    }
+
+    let certs = await getFirebasePublicCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await getFirebasePublicCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigValid = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
+    if (!sigValid) return null;
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: unknown;
+      iss?: unknown;
+      sub?: unknown;
+      exp?: unknown;
+      iat?: unknown;
+      auth_time?: unknown;
+      email?: unknown;
+      email_verified?: unknown;
+      name?: unknown;
+      firebase?: {sign_in_provider?: unknown};
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT.projectId}`;
+    if (
+      payload.aud !== FIREBASE_PROJECT.projectId ||
+      payload.iss !== expectedIssuer ||
+      typeof payload.sub !== 'string' ||
+      payload.sub.length === 0 ||
+      payload.sub.length > 128 ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      typeof payload.auth_time !== 'number' ||
+      payload.auth_time > nowSec + 300
+    ) {
+      return null;
+    }
+
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const providerRaw = payload.firebase?.sign_in_provider;
+    const authProvider: 'password' | 'google.com' | 'firebase' =
+      providerRaw === 'password' || providerRaw === 'google.com' ? providerRaw : 'firebase';
+
+    return {
+      uid: payload.sub,
+      email,
+      emailVerified: payload.email_verified === true,
+      displayName: typeof payload.name === 'string' ? payload.name.trim() : '',
+      authProvider,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
+  const trimmed = authHeader.slice(7).trim();
+  return trimmed || undefined;
+}
+
+function doesPurchaseMatchGame(
+  purchase: PurchaseLedgerRecord,
+  game: StudioGameRecord,
+): boolean {
+  if (purchase.gameId && purchase.gameId === game.id) return true;
+  if (
+    purchase.payhipProductId &&
+    game.payhipProductId &&
+    purchase.payhipProductId.trim().toLowerCase() === game.payhipProductId.trim().toLowerCase()
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolvePurchaseGame(
+  store: StoreState,
+  purchase: PurchaseLedgerRecord,
+): StudioGameRecord | undefined {
+  return (
+    store.games.find((g) => g.id === purchase.gameId) ||
+    (purchase.payhipProductId
+      ? store.games.find(
+          (g) =>
+            g.payhipProductId &&
+            g.payhipProductId.trim().toLowerCase() === purchase.payhipProductId.trim().toLowerCase(),
+        )
+      : undefined)
+  );
+}
+
+function hasVerifiedPurchaseForGame(
+  store: StoreState,
+  customerEmail: string,
+  game: StudioGameRecord,
+): boolean {
+  const normalized = customerEmail.trim().toLowerCase();
+  if (!normalized) return false;
+  return store.purchases.some(
+    (p) =>
+      p.status === 'verified' &&
+      p.customerEmail.trim().toLowerCase() === normalized &&
+      doesPurchaseMatchGame(p, game),
+  );
+}
+
+function reconcileUnmappedPurchasesForGame(store: StoreState, game: StudioGameRecord) {
+  if (!game.payhipProductId) return;
+  const prodLower = game.payhipProductId.trim().toLowerCase();
+  for (let i = 0; i < store.purchases.length; i++) {
+    const p = store.purchases[i];
+    if (
+      (p.gameId === 'unmapped' || !store.games.some((g) => g.id === p.gameId)) &&
+      p.payhipProductId &&
+      p.payhipProductId.trim().toLowerCase() === prodLower
+    ) {
+      store.purchases[i] = {
+        ...p,
+        gameId: game.id,
+        gameTitle: game.title,
+      };
+    }
+  }
+}
 
 const TARGET_PLATFORM_KEYS: ReadonlyArray<TargetPlatformKey> = [
   'iPhone',
@@ -897,7 +1109,14 @@ async function startServer() {
       studioRecoveryConfigured: Boolean(
         process.env.STUDIO_OWNER_EMAIL?.trim() && process.env.STUDIO_RECOVERY_SECRET?.trim(),
       ),
-      customerAuthConfigured: false,
+      customerAuthConfigured: Boolean(FIREBASE_PROJECT.projectId),
+      customerAuthProvider: FIREBASE_PROJECT.projectId
+        ? 'Firebase Authentication (Email/Password + Google)'
+        : '',
+      customerEmailVerificationRequired: Boolean(FIREBASE_PROJECT.projectId),
+      customerCloudProfilesEnabled: Boolean(
+        FIREBASE_PROJECT.projectId && FIREBASE_PROJECT.firestoreDatabaseId,
+      ),
       studioEnvOverride: Boolean(process.env.STUDIO_OWNER_PASSCODE?.trim()),
       studioPasswordConfigured: Boolean(
         process.env.STUDIO_OWNER_PASSCODE?.trim() || store.studioCredentialHash,
@@ -915,98 +1134,239 @@ async function startServer() {
     res.json({games: publicGames});
   });
 
-  // Customer Account Endpoints — Honest integration boundaries (no simulated login)
+  // Verified Customer Session Check (verifies Firebase Auth Bearer ID token cryptographically)
+  app.get('/api/customer/session', async (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      res.status(401).json({
+        authenticated: false,
+        emailVerified: false,
+        code: 'CUSTOMER_AUTH_REQUIRED',
+        message: 'Valid customer Firebase ID token required.',
+      });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      emailVerified: verified.emailVerified,
+      customer: {
+        uid: verified.uid,
+        email: verified.email,
+        displayName: verified.displayName,
+        emailVerified: verified.emailVerified,
+        authProvider: verified.authProvider,
+      },
+    });
+  });
+
+  // Legacy customer auth routes point clearly to client Firebase Auth SDK flow (never fake login)
   app.post('/api/auth/login', (_req, res) => {
-    res.status(501).json({
-      configured: false,
-      code: 'CUSTOMER_AUTH_NOT_CONFIGURED',
+    res.status(400).json({
+      configured: Boolean(FIREBASE_PROJECT.projectId),
+      provider: 'Firebase Authentication',
+      code: 'USE_FIREBASE_CLIENT_AUTH',
       message:
-        'Customer email/password sign-in requires configuring your identity provider in the next milestone.',
+        'Customer sign-in uses Firebase Authentication in the Customer Portal and sends a verified Bearer ID token to protected API routes.',
     });
   });
 
   app.post('/api/auth/register', (_req, res) => {
-    res.status(501).json({
-      configured: false,
-      code: 'CUSTOMER_AUTH_NOT_CONFIGURED',
+    res.status(400).json({
+      configured: Boolean(FIREBASE_PROJECT.projectId),
+      provider: 'Firebase Authentication',
+      code: 'USE_FIREBASE_CLIENT_AUTH',
       message:
-        'Customer registration requires configuring your identity provider in the next milestone.',
+        'Customer registration uses Firebase Authentication with email verification in the Customer Portal.',
     });
   });
 
   app.post('/api/auth/google', (_req, res) => {
-    res.status(501).json({
-      configured: false,
-      code: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+    res.status(400).json({
+      configured: Boolean(FIREBASE_PROJECT.projectId),
+      provider: 'Firebase Authentication (Google)',
+      code: 'USE_FIREBASE_CLIENT_AUTH',
       message:
-        'Google Sign-In requires configuring OAuth credentials and user database persistence in the next milestone.',
+        'Google Sign-In uses Firebase Authentication popup flow in the Customer Portal.',
     });
   });
 
   app.post('/api/auth/recover', (_req, res) => {
-    res.status(501).json({
-      configured: false,
-      code: 'PASSWORD_RECOVERY_NOT_CONFIGURED',
+    res.status(400).json({
+      configured: Boolean(FIREBASE_PROJECT.projectId),
+      provider: 'Firebase Authentication',
+      code: 'USE_FIREBASE_CLIENT_AUTH',
       message:
-        'Password recovery emails require an active customer authentication provider.',
+        'Password recovery uses Firebase Authentication sendPasswordResetEmail in the Customer Portal.',
     });
   });
 
   // Cross-device Customer Library & Protected External Storage Download Gateways
-  // No in-store gameplay endpoints exist; customers download verified purchases via short-lived authorized URLs.
-  app.get('/api/library/purchases', (_req, res) => {
-    // Customer identity provider must authenticate the session before returning cross-device entitlements
-    res.status(501).json({
-      authenticated: false,
-      code: 'CUSTOMER_AUTH_NOT_CONFIGURED',
-      purchases: [],
-      message:
-        'Cross-device customer library sync requires configuring your customer authentication provider.',
+  // Verified customer Firebase Auth token + verified email MUST match verified Payhip purchases.
+  app.get('/api/library/purchases', async (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      res.status(401).json({
+        authenticated: false,
+        emailVerified: false,
+        code: 'CUSTOMER_AUTH_REQUIRED',
+        purchases: [],
+        unlockedGames: [],
+        message: 'Sign in with your customer account to view verified Payhip purchases and downloads.',
+      });
+      return;
+    }
+
+    if (!verified.emailVerified || !verified.email) {
+      res.status(403).json({
+        authenticated: true,
+        emailVerified: false,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        customer: {
+          uid: verified.uid,
+          email: verified.email,
+          displayName: verified.displayName,
+          emailVerified: false,
+          authProvider: verified.authProvider,
+        },
+        purchases: [],
+        unlockedGames: [],
+        message:
+          'Verify your email address using the link sent to your inbox before unlocking Payhip purchases and game downloads.',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const customerEmail = verified.email.toLowerCase();
+    const matchedRecords = store.purchases.filter(
+      (p) => p.customerEmail.trim().toLowerCase() === customerEmail,
+    );
+
+    const unlockedGamesMap = new Map<string, PublicGameListing>();
+    const purchases: CustomerPurchaseMatch[] = matchedRecords.map((p) => {
+      const resolvedGame = resolvePurchaseGame(store, p);
+      const isPublicOrUpcoming = Boolean(resolvedGame && resolvedGame.status !== 'draft');
+      const hasDownload = Boolean(
+        resolvedGame && resolveExternalStorageDownloadTarget(resolvedGame).mode !== 'none',
+      );
+      if (p.status === 'verified' && resolvedGame && isPublicOrUpcoming) {
+        unlockedGamesMap.set(resolvedGame.id, toPublicGame(resolvedGame));
+      }
+      return {
+        id: p.id,
+        gameId: resolvedGame?.id || p.gameId,
+        gameTitle: resolvedGame?.title || p.gameTitle,
+        payhipProductId: p.payhipProductId,
+        payhipTransactionId: p.payhipTransactionId,
+        status: p.status,
+        source: p.source,
+        recordedAt: p.recordedAt,
+        downloadAvailable: Boolean(p.status === 'verified' && hasDownload && isPublicOrUpcoming),
+      };
+    });
+
+    res.json({
+      authenticated: true,
+      emailVerified: true,
+      customer: {
+        uid: verified.uid,
+        email: customerEmail,
+        displayName: verified.displayName,
+        emailVerified: true,
+        authProvider: verified.authProvider,
+      },
+      purchases,
+      unlockedGames: Array.from(unlockedGamesMap.values()),
     });
   });
 
-  function getAuthenticatedCustomerEmail(_req: Request): string | null {
-    // Customer identity provider (Firebase Auth / OAuth) is not yet active; fail closed until configured.
-    return null;
-  }
-
-  app.get('/api/library/download/:gameId', (req, res) => {
+  app.get('/api/library/download/:gameId', async (req, res) => {
     const store = loadStore();
     const game = store.games.find((g) => g.id === req.params.gameId);
     if (!game) {
       res.status(404).json({error: 'Game not found'});
       return;
     }
-    const customerEmail = getAuthenticatedCustomerEmail(req);
-    if (customerEmail) {
-      const hasVerifiedPurchase = store.purchases.some(
-        (p) =>
-          p.gameId === game.id &&
-          p.customerEmail === customerEmail.toLowerCase() &&
-          p.status === 'verified',
-      );
-      if (hasVerifiedPurchase) {
-        const token = createAuthorizedDownloadToken(game.id, customerEmail.toLowerCase());
-        res.json({
-          entitled: true,
-          downloadUrl: `/api/downloads/authorized/${token}`,
-          storageProviderLabel:
-            game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
-        });
-        return;
-      }
+
+    const token = extractBearerToken(req);
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      res.status(401).json({
+        entitled: false,
+        code: 'CUSTOMER_AUTH_REQUIRED',
+        downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
+        testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
+        downloadFormatLabel: game.downloadFormatLabel || '',
+        storageProviderLabel:
+          game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+        message:
+          'Customer sign-in is required. Sign in with the verified email you used during Payhip checkout to unlock this download.',
+      });
+      return;
     }
-    // Fail-closed until customer auth is configured and verified Payhip purchase exists in store.purchases
-    res.status(403).json({
-      entitled: false,
-      code: 'ENTITLEMENT_VERIFICATION_REQUIRED',
-      downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
-      testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
-      downloadFormatLabel: game.downloadFormatLabel || '',
+
+    if (!verified.emailVerified || !verified.email) {
+      res.status(403).json({
+        entitled: false,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
+        testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
+        downloadFormatLabel: game.downloadFormatLabel || '',
+        storageProviderLabel:
+          game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+        message:
+          'Email verification is required before downloads can be unlocked. Open the verification email sent to your inbox, then refresh your status.',
+      });
+      return;
+    }
+
+    const customerEmail = verified.email.toLowerCase();
+    if (!hasVerifiedPurchaseForGame(store, customerEmail, game)) {
+      const matchingOtherStatus = store.purchases.find(
+        (p) =>
+          p.customerEmail.trim().toLowerCase() === customerEmail &&
+          doesPurchaseMatchGame(p, game),
+      );
+      let denialMessage = `No verified Payhip purchase of "${game.title}" was found for ${customerEmail}.`;
+      if (matchingOtherStatus?.status === 'refunded') {
+        denialMessage = `The Payhip order for "${game.title}" under ${customerEmail} was refunded, so download access has been revoked.`;
+      } else if (matchingOtherStatus?.status === 'pending_verification') {
+        denialMessage = `Your purchase record for "${game.title}" (${customerEmail}) is currently pending verification.`;
+      }
+      res.status(403).json({
+        entitled: false,
+        code: 'ENTITLEMENT_VERIFICATION_REQUIRED',
+        downloadPlatforms: Array.isArray(game.downloadPlatforms) ? game.downloadPlatforms : [],
+        testedInstallPlatforms: sanitizeTestedInstallPlatforms(game.testedInstallPlatforms),
+        downloadFormatLabel: game.downloadFormatLabel || '',
+        storageProviderLabel:
+          game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
+        message: denialMessage,
+      });
+      return;
+    }
+
+    const target = resolveExternalStorageDownloadTarget(game);
+    if (target.mode === 'none') {
+      res.status(404).json({
+        entitled: true,
+        packageMissing: true,
+        code: 'PACKAGE_NOT_ATTACHED',
+        message:
+          'Your purchase is verified, but the studio has not attached a downloadable package file in owner-managed storage for this release yet.',
+      });
+      return;
+    }
+
+    const downloadToken = createAuthorizedDownloadToken(game.id, customerEmail);
+    res.json({
+      entitled: true,
+      downloadUrl: `/api/downloads/authorized/${downloadToken}`,
+      packageName: game.downloadPackageName || `${game.slug}.zip`,
       storageProviderLabel:
         game.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || '',
-      message:
-        'Downloadable packages in owner-managed storage are protected. Customer sign-in and verified Payhip purchase confirmation are required before issuing an authorized download URL.',
     });
   });
 
@@ -1026,13 +1386,7 @@ async function startServer() {
       res.status(404).json({error: 'Game not found.'});
       return;
     }
-    const hasVerifiedPurchase = store.purchases.some(
-      (p) =>
-        p.gameId === game.id &&
-        p.customerEmail === verification.customerEmail.toLowerCase() &&
-        p.status === 'verified',
-    );
-    if (!hasVerifiedPurchase) {
+    if (!hasVerifiedPurchaseForGame(store, verification.customerEmail, game)) {
       res.status(403).json({
         error: 'Verified non-refunded Payhip purchase is required for download.',
         code: 'PURCHASE_NOT_VERIFIED',
@@ -1980,6 +2334,7 @@ async function startServer() {
     newGame.hasDownloadPackage = Boolean(newGame.externalStoragePath || newGame.downloadPackageUrl);
 
     store.games.unshift(newGame);
+    reconcileUnmappedPurchasesForGame(store, newGame);
     saveStore(store);
     res.status(201).json({game: newGame});
   });
@@ -2099,6 +2454,7 @@ async function startServer() {
     updated.hasDownloadPackage = Boolean(updated.externalStoragePath || updated.downloadPackageUrl);
 
     store.games[index] = updated;
+    reconcileUnmappedPurchasesForGame(store, updated);
     saveStore(store);
     res.json({game: updated});
   });

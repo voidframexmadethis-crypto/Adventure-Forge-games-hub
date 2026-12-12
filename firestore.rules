@@ -227,6 +227,26 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidCustomerAccount(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'email', 'emailVerified', 'displayName',
+          'authProvider', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'emailVerified', 'displayName', 'authProvider',
+          'lastSignInAt', 'lastDevice', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.emailVerified is bool &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.authProvider in ['password', 'google.com', 'firebase'] &&
+        (!('lastSignInAt' in data) || (data.lastSignInAt is string && data.lastSignInAt.size() <= 64)) &&
+        (!('lastDevice' in data) || (data.lastDevice is string && data.lastDevice.size() <= 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // Connection check document (read-only ping)
     match /test/connection {
       allow get: if true;
@@ -340,6 +360,39 @@ service cloud.firestore {
           'perGame', 'daily', 'recentEvents', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(snapshotId);
+    }
+
+    // Verified Customer Accounts (isolated per user UID; admin can list/read/delete)
+    match /customers/{userId} {
+      allow get: if isValidId(userId) && ((isSignedIn() && request.auth.uid == userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isEmailVerified() &&
+        request.auth.uid == userId &&
+        isValidId(userId) &&
+        isValidCustomerAccount(incoming(), userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().emailVerified == true &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        incoming().email.lower() == request.auth.token.email.lower() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        request.auth.uid == userId &&
+        isValidId(userId) &&
+        isValidCustomerAccount(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().emailVerified == true &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        incoming().email.lower() == request.auth.token.email.lower() &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'emailVerified', 'displayName', 'authProvider',
+          'lastSignInAt', 'lastDevice', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(userId);
     }
   }
 }

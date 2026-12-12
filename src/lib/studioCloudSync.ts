@@ -12,7 +12,9 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import type {User} from 'firebase/auth';
 import type {
+  CustomerAccountRecord,
   LiveAnalyticsSummary,
   PublicGameListing,
   PurchaseLedgerRecord,
@@ -376,5 +378,117 @@ export async function saveAnalyticsSnapshotToCloud(
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'analytics_snapshots/live');
+  }
+}
+
+function resolveAuthProviderLabel(user: User): 'password' | 'google.com' | 'firebase' {
+  const providerId = user.providerData?.[0]?.providerId;
+  if (providerId === 'google.com') return 'google.com';
+  if (providerId === 'password') return 'password';
+  return 'firebase';
+}
+
+export async function syncCustomerAccountRecord(
+  user: User,
+  deviceLabel: string,
+): Promise<CustomerAccountRecord | null> {
+  if (!user.emailVerified || !user.email) {
+    return null;
+  }
+  const safeUid = user.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeUid || safeUid !== user.uid) return null;
+
+  const ref = doc(db, 'customers', safeUid);
+  const nowIso = new Date().toISOString();
+  const provider = resolveAuthProviderLabel(user);
+  const mutableFields = {
+    email: clampString(user.email.toLowerCase(), 254),
+    emailVerified: true,
+    displayName: clampString(user.displayName || user.email.split('@')[0] || 'Player', 120),
+    authProvider: provider,
+    lastSignInAt: clampString(user.metadata?.lastSignInTime || nowIso, 64),
+    lastDevice: clampString(deviceLabel || 'Web Browser', 120),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, mutableFields);
+    } else {
+      await setDoc(ref, {
+        ...mutableFields,
+        uid: safeUid,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return {
+      uid: safeUid,
+      email: mutableFields.email,
+      emailVerified: true,
+      displayName: mutableFields.displayName,
+      authProvider: provider,
+      lastSignInAt: mutableFields.lastSignInAt,
+      lastDevice: mutableFields.lastDevice,
+      updatedAt: nowIso,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `customers/${safeUid}`);
+  }
+}
+
+export async function loadCustomerAccountRecord(
+  uid: string,
+): Promise<CustomerAccountRecord | null> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return null;
+  const path = `customers/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'customers', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      uid: String(data.uid || uid),
+      email: String(data.email || ''),
+      emailVerified: Boolean(data.emailVerified),
+      displayName: String(data.displayName || ''),
+      authProvider:
+        data.authProvider === 'google.com' || data.authProvider === 'password'
+          ? data.authProvider
+          : 'firebase',
+      lastSignInAt: typeof data.lastSignInAt === 'string' ? data.lastSignInAt : undefined,
+      lastDevice: typeof data.lastDevice === 'string' ? data.lastDevice : undefined,
+      createdAt: timestampToIso(data.createdAt),
+      updatedAt: timestampToIso(data.updatedAt),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function loadCustomersFromCloud(): Promise<CustomerAccountRecord[]> {
+  if (!isVerifiedOwnerCloudUser()) return [];
+  const path = 'customers';
+  try {
+    const q = query(collection(db, path), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        uid: String(data.uid || d.id),
+        email: String(data.email || ''),
+        emailVerified: Boolean(data.emailVerified),
+        displayName: String(data.displayName || ''),
+        authProvider:
+          data.authProvider === 'google.com' || data.authProvider === 'password'
+            ? data.authProvider
+            : 'firebase',
+        lastSignInAt: typeof data.lastSignInAt === 'string' ? data.lastSignInAt : undefined,
+        lastDevice: typeof data.lastDevice === 'string' ? data.lastDevice : undefined,
+        createdAt: timestampToIso(data.createdAt),
+        updatedAt: timestampToIso(data.updatedAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
   }
 }

@@ -24,10 +24,17 @@ export type AppRoute =
   | 'studio'
   | 'game';
 
+interface NavbarCustomerSummary {
+  email?: string | null;
+  displayName?: string | null;
+  emailVerified?: boolean;
+}
+
 interface NavbarProps {
   activeRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
   onOpenSearch: () => void;
+  customerUser?: NavbarCustomerSummary | null;
 }
 
 const DESKTOP_LINKS: Array<{id: AppRoute; label: string}> = [
@@ -51,8 +58,13 @@ export function Navbar({
   activeRoute,
   onNavigate,
   onOpenSearch,
+  customerUser,
 }: NavbarProps) {
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+
+  const accountLabel = customerUser
+    ? (customerUser.displayName || customerUser.email?.split('@')[0] || 'Account').slice(0, 16)
+    : 'Sign In';
 
   const go = (route: AppRoute) => {
     onNavigate(route);
@@ -114,10 +126,14 @@ export function Navbar({
             <button
               type="button"
               onClick={() => go('account')}
-              className="hidden sm:inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs sm:text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className={`hidden sm:inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                customerUser
+                  ? 'border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+              }`}
             >
               <User className="w-4 h-4 shrink-0" />
-              <span>Sign In</span>
+              <span>{accountLabel}</span>
             </button>
 
             <button
@@ -203,7 +219,9 @@ export function Navbar({
               >
                 <span className="flex items-center gap-3">
                   <User className="w-4 h-4" />
-                  Customer Sign In & Account
+                  {customerUser
+                    ? `Customer Account (${customerUser.email || accountLabel})`
+                    : 'Customer Sign In & Account'}
                 </span>
               </button>
             </div>

@@ -146,6 +146,26 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "startedAt", "totals", "byRoute", "byDevice", "perGame", "daily", "recentEvents", "ownerId", "createdAt", "updatedAt"]
+    },
+    "CustomerAccount": {
+      "title": "CustomerAccount",
+      "description": "Verified storefront customer profile linked to Payhip purchase verification by verified email (zero passwords stored).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "emailVerified": { "type": "boolean" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "authProvider": {
+          "type": "string",
+          "enum": ["password", "google.com", "firebase"]
+        },
+        "lastSignInAt": { "type": "string", "maxLength": 64 },
+        "lastDevice": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "emailVerified", "displayName", "authProvider", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -164,6 +184,10 @@
     "/analytics_snapshots/{snapshotId}": {
       "schema": { "$ref": "#/entities/AnalyticsSnapshot" },
       "description": "Persistent cloud snapshot of live Owner Studio analytics."
+    },
+    "/customers/{userId}": {
+      "schema": { "$ref": "#/entities/CustomerAccount" },
+      "description": "Verified customer account records strictly isolated to each customer UID and studio admins."
     }
   }
 }
