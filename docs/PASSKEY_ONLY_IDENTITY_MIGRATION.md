@@ -89,3 +89,49 @@ A passkey alone proves possession of a device credential; it does not prove that
 - No Google Sign-In button, Firebase Auth redirect, or Firebase ID-token dependency remains after the retirement phase.
 - No production data is deleted, reset, or made publicly writable.
 - The migration has a tested rollback path before production cutover.
+## Repository audit — 2026-12-12
+
+The following details were confirmed directly in the current branch and must be handled before production cutover:
+
+### Current passkey implementation is Owner-only
+
+- `/api/studio/webauthn/challenge`, `/register`, `/verify`, and credential deletion are currently scoped to Owner Studio.
+- A successful passkey assertion currently creates an `owner_studio` session. The credential record has no profile ID or role field, so it cannot safely distinguish Owner from Customer.
+- The authentication challenge response currently offers all stored passkey credential IDs; credentials are not scoped to a profile.
+- The expected RP ID and origin can currently be derived from request host/origin headers when environment overrides are absent. Production migration must use fixed configured values and reject unapproved origins.
+- Registration currently accepts a client-supplied SPKI public key after checking `clientDataJSON`; it does not validate a full WebAuthn attestation object. Do not expand this enrollment flow to customer self-registration without replacing it with complete WebAuthn registration verification.
+- Passkey challenge storage is process memory. It is single-use in the current process, but would not be reliable across multiple Worker instances or restarts.
+
+### Current customer entitlement path
+
+- `/api/customer/session`, `/api/library/purchases`, and `/api/library/download/:gameId` cryptographically verify Firebase ID tokens.
+- Purchase lookup is keyed by the verified Firebase email and compares it with the existing Payhip purchase ledger email.
+- Download access also checks the verified purchase state and game availability. Refund state must remain enforced in the replacement.
+- Customer UI still assumes a Firebase `User`, email verification, and Firebase ID token. The library and account pages must be migrated together with the server routes, not independently.
+
+### Current Owner cloud-save path
+
+- `src/lib/studioCloudSync.ts` performs direct browser Firestore reads and writes and uses `auth.currentUser` / verified owner email to authorize owner operations.
+- `OwnerStudioPage.tsx` subscribes to Firebase Auth state and uses Firebase user state for cloud identity.
+- `firestore.rules` is default-deny and contains Firebase Auth-based owner checks. Keep that protection; do not open the database to anonymous browser writes.
+- Replacing the login button alone would strand the existing auto-save and cloud data paths. Each cloud operation needs a trusted server-side authorization path before Firebase Auth can be retired.
+
+### Hosting/runtime blocker to resolve first
+
+- `package.json` defines `build` as `vite build`; `server.ts` is a separate Express/Node server started by `tsx server.ts` or `node server.ts`.
+- `server.ts` uses Node filesystem persistence (`.data/store.json`, backups, and uploads), Node crypto APIs, Express middleware, and in-memory challenge/session maps.
+- The repository root listing contains no `wrangler.toml`, `wrangler.jsonc`, or Worker entrypoint/adapter. The live storefront is on Cloudflare Workers, but the repository alone does not identify how its `/api/*` requests are currently served.
+- A Cloudflare pull-request build comment for commit `9be1086` reported **Failed / Not deployed**. The preview must be made buildable and its logs understood before treating any branch change as deployable.
+- Therefore, do not put customer identities or passkey records into the current filesystem/in-memory store and assume they will persist on Cloudflare Workers. First establish the actual persistent backend available to this Worker (for example, an existing supported database binding) and the secure route from that backend to the existing Firestore database.
+
+### Implementation order after the audit
+
+1. Identify the Cloudflare Worker entrypoint, build configuration, API routing, and persistent storage bindings; inspect the failed preview build.
+2. Add automated tests for WebAuthn validation, role isolation, session revocation, Payhip entitlement matching, and refunds.
+3. Implement a shared identity service with profile-bound credentials, complete WebAuthn registration/assertion validation, fixed RP/origin allowlists, durable challenges, rate limiting, and revocable role-bearing sessions.
+4. Migrate Owner identity first and prove every Owner Studio operation, including cloud auto-save, works without Firebase Auth.
+5. Add Customer passkeys and an explicit verified purchase-claim path; preserve the current purchase ledger and guest checkout.
+6. Move Firestore operations behind trusted role-checked API routes using a supported secure backend identity; retain the current database and default-deny rules.
+7. Switch the UI to shared passkey identity and the Owner/Customer tags; only then retire Google/Firebase Auth.
+
+**Do not merge or deploy the identity cutover until the Cloudflare runtime, durable storage, Firestore access, and purchase-claim path have passing tests.**
