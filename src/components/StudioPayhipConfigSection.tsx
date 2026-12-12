@@ -67,6 +67,7 @@ export function StudioPayhipConfigSection({
   onUnauthorized,
 }: StudioPayhipConfigSectionProps) {
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedLibraryKey, setCopiedLibraryKey] = useState<string | null>(null);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [savingGameId, setSavingGameId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, GamePayhipDraft>>({});
@@ -114,6 +115,28 @@ export function StudioPayhipConfigSection({
     lastEventType: null,
     lastMessage:
       'Webhook endpoint ready (/api/webhooks/payhip). Local handler self-check has not been run yet.',
+  };
+
+  const handleCopyText = async (text: string, key: string, label: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const input = document.createElement('textarea');
+        input.value = text;
+        input.style.position = 'fixed';
+        input.style.opacity = '0';
+        document.body.appendChild(input);
+        input.select();
+        document.execCommand('copy');
+        document.body.removeChild(input);
+      }
+      setCopiedLibraryKey(key);
+      onStatusMessage(`Copied ${label} to clipboard.`);
+      window.setTimeout(() => setCopiedLibraryKey(null), 2500);
+    } catch {
+      onStatusMessage('Unable to copy automatically — tap and select the text directly.');
+    }
   };
 
   const handleCopyWebhookUrl = async () => {
@@ -725,6 +748,69 @@ export function StudioPayhipConfigSection({
                       />
                     </div>
                   </div>
+
+                  {/* Automatic Adventure Forge Library Link for Payhip Beta Content Editor (Unlisted / Draft Safe) */}
+                  {(() => {
+                    const origin =
+                      typeof window !== 'undefined' ? window.location.origin : '';
+                    const libraryLink = `${origin}/#/library?game=${encodeURIComponent(game.id)}`;
+                    const betaContentBlock = `Download "${draft.title || game.title}" in your Adventure Forge Customer Library:\n${libraryLink}\n\nSign in with the same email address used at checkout (or enter your Payhip Transaction ID in Customer Account) to unlock and download your verified ZIP release.`;
+                    return (
+                      <div className="rounded-2xl border border-amber-400/20 bg-[#07080A] p-4 space-y-2.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-amber-300">
+                              Payhip Beta Content Editor Delivery Link (Auto-Generated)
+                            </p>
+                            <p className="text-[11px] text-zinc-400">
+                              Paste into Payhip&apos;s Beta Content Editor for this Unlisted/Published product. Never upload ZIP files directly to Payhip.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopyText(
+                                  libraryLink,
+                                  `lib-${game.id}`,
+                                  `Library link for ${draft.title || game.title}`,
+                                )
+                              }
+                              className="min-h-[38px] px-3 rounded-xl border border-amber-400/40 bg-amber-400/15 hover:bg-amber-400/25 text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {copiedLibraryKey === `lib-${game.id}` ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>Copy Library URL</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopyText(
+                                  betaContentBlock,
+                                  `beta-${game.id}`,
+                                  `Payhip Beta Content message for ${draft.title || game.title}`,
+                                )
+                              }
+                              className="min-h-[38px] px-3 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {copiedLibraryKey === `beta-${game.id}` ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>Copy Beta Content Block</span>
+                            </button>
+                          </div>
+                        </div>
+                        <p className="font-mono text-xs text-sky-300 break-all select-all rounded-xl border border-white/[0.06] bg-[#0E1116] px-3 py-2">
+                          {libraryLink}
+                        </p>
+                      </div>
+                    );
+                  })()}
 
                   {/* Generated Custom Buy Now Button Preview + Save Action */}
                   <div className="rounded-2xl border border-white/[0.07] bg-[#07080A] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">

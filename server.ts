@@ -30,9 +30,12 @@ import {
   getDurableStorageStatus,
   getGcsConfig,
   getGcsDownloadDelivery,
+  isTimestampNewer,
   migrateLocalDataToDurableStorage,
   normalizeGcsKey,
+  syncStoreToFirestoreAdmin,
   uploadObjectToGcs,
+  verifyAndParseBackupEnvelope,
 } from './server/storage.ts';
 
 dotenv.config();
@@ -44,6 +47,7 @@ const DATA_DIR = process.env.STORE_DATA_DIR?.trim()
   : path.join(ROOT_DIR, '.data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 
 const OWNER_COOKIE_NAME = 'af_owner_session';
 const CUSTOMER_COOKIE_NAME = 'af_customer_session';
@@ -51,6 +55,7 @@ const CUSTOMER_COOKIE_NAME = 'af_customer_session';
 interface FirebaseProjectSummary {
   projectId: string;
   firestoreDatabaseId: string;
+  storageBucket?: string;
 }
 
 function loadFirebaseProjectConfig(): FirebaseProjectSummary {
@@ -64,12 +69,14 @@ function loadFirebaseProjectConfig(): FirebaseProjectSummary {
           typeof parsed.firestoreDatabaseId === 'string'
             ? parsed.firestoreDatabaseId.trim()
             : '',
+        storageBucket:
+          typeof parsed.storageBucket === 'string' ? parsed.storageBucket.trim() : '',
       };
     }
   } catch {
     // Ignore malformed or missing Firebase config
   }
-  return {projectId: '', firestoreDatabaseId: ''};
+  return {projectId: '', firestoreDatabaseId: '', storageBucket: ''};
 }
 
 const FIREBASE_PROJECT = loadFirebaseProjectConfig();
@@ -557,6 +564,91 @@ function toPublicCustomerAccount(c: StoredCustomerAccount): CustomerAccountRecor
   };
 }
 
+function buildLiveAnalyticsSummary(store: StoreState): LiveAnalyticsSummary {
+  const analytics = store.analytics ?? createEmptyAnalyticsState();
+
+  const verifiedPurchases = store.purchases.filter((p) => p.status === 'verified').length;
+  const pendingPurchases = store.purchases.filter((p) => p.status === 'pending_verification').length;
+  const refundedPurchases = store.purchases.filter((p) => p.status === 'refunded').length;
+
+  const byRoute = Object.entries(analytics.byRoute)
+    .map(([route, views]) => ({route, views}))
+    .sort((a, b) => b.views - a.views);
+
+  const byDevice = Object.entries(analytics.byDevice)
+    .map(([device, events]) => ({device, events}))
+    .sort((a, b) => b.events - a.events);
+
+  const seenGameIds = new Set<string>();
+  const perGame: AnalyticsGameMetrics[] = store.games.map((g) => {
+    seenGameIds.add(g.id);
+    const gm = analytics.byGame[g.id];
+    const gamePurchases = store.purchases.filter((p) => p.gameId === g.id);
+    return {
+      gameId: g.id,
+      gameTitle: g.title,
+      status: g.status,
+      gameViews: gm?.gameViews ?? 0,
+      checkoutClicks: gm?.checkoutClicks ?? 0,
+      trailerPlays: gm?.trailerPlays ?? 0,
+      authorizedDownloads: gm?.authorizedDownloads ?? 0,
+      verifiedPurchases: gamePurchases.filter((p) => p.status === 'verified').length,
+      refundedPurchases: gamePurchases.filter((p) => p.status === 'refunded').length,
+      lastActivityAt: gm?.lastActivityAt ?? null,
+    };
+  });
+
+  for (const [gameId, gm] of Object.entries(analytics.byGame)) {
+    if (!seenGameIds.has(gameId)) {
+      const gamePurchases = store.purchases.filter((p) => p.gameId === gameId);
+      perGame.push({
+        gameId,
+        gameTitle: gameId,
+        status: 'draft',
+        gameViews: gm.gameViews,
+        checkoutClicks: gm.checkoutClicks,
+        trailerPlays: gm.trailerPlays,
+        authorizedDownloads: gm.authorizedDownloads,
+        verifiedPurchases: gamePurchases.filter((p) => p.status === 'verified').length,
+        refundedPurchases: gamePurchases.filter((p) => p.status === 'refunded').length,
+        lastActivityAt: gm.lastActivityAt,
+      });
+    }
+  }
+
+  const daily: AnalyticsDailyBucket[] = Object.entries(analytics.daily)
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, 30)
+    .map(([date, bucket]) => ({
+      date,
+      ...bucket,
+    }));
+
+  return {
+    startedAt: analytics.startedAt,
+    lastUpdatedAt: analytics.lastUpdatedAt,
+    totals: {
+      pageViews: analytics.totals.pageViews,
+      uniqueVisitors: analytics.visitorHashes.length,
+      gameViews: analytics.totals.gameViews,
+      checkoutClicks: analytics.totals.checkoutClicks,
+      trailerPlays: analytics.totals.trailerPlays,
+      authorizedDownloads: analytics.totals.authorizedDownloads,
+      verifiedPurchases,
+      pendingPurchases,
+      refundedPurchases,
+      totalGames: store.games.length,
+      publishedGames: store.games.filter((g) => g.status === 'published').length,
+      draftGames: store.games.filter((g) => g.status === 'draft').length,
+    },
+    byRoute,
+    byDevice,
+    perGame,
+    daily,
+    recentEvents: analytics.recentEvents,
+  };
+}
+
 const DEFAULT_WEBHOOK_TEST_STATUS: WebhookTestStatus = {
   tested: false,
   verified: false,
@@ -771,6 +863,58 @@ function getSessionSigningKey(): string {
   return generated;
 }
 
+let cloudWriteThroughTimer: ReturnType<typeof setTimeout> | null = null;
+let lastKnownFirestoreReachable: boolean | null = null;
+
+function writeVerifiedRollingBackup(state: StoreState) {
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    fs.mkdirSync(BACKUPS_DIR, {recursive: true});
+  }
+  const envelope = JSON.stringify(
+    {
+      format: 'adventure-forge-independent-backup-v1',
+      exportedAt: new Date().toISOString(),
+      snapshot: {
+        games: state.games,
+        purchases: state.purchases,
+        customers: state.customers.map(toPublicCustomerAccount),
+        analytics: buildLiveAnalyticsSummary(state),
+        webhookTestStatus: state.webhookTestStatus,
+      },
+    },
+    null,
+    2,
+  );
+  const sha256 = computeSha256Hex(Buffer.from(envelope, 'utf8'));
+  const targetJson = path.join(BACKUPS_DIR, 'latest-verified-backup.json');
+  const targetSha = path.join(BACKUPS_DIR, 'latest-verified-backup.sha256');
+  const tmpJson = `${targetJson}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const tmpSha = `${targetSha}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpJson, envelope);
+  fs.renameSync(tmpJson, targetJson);
+  fs.writeFileSync(tmpSha, `${sha256}\n`);
+  fs.renameSync(tmpSha, targetSha);
+}
+
+function scheduleAutomaticCloudMirror() {
+  if (lastKnownFirestoreReachable !== true) return;
+  if (cloudWriteThroughTimer) clearTimeout(cloudWriteThroughTimer);
+  cloudWriteThroughTimer = setTimeout(() => {
+    cloudWriteThroughTimer = null;
+    const latest = loadStore();
+    void syncStoreToFirestoreAdmin({
+      firebaseConfig: FIREBASE_PROJECT,
+      mirror: {
+        games: latest.games,
+        purchases: latest.purchases,
+        customers: latest.customers.map(toPublicCustomerAccount),
+        analyticsSummary: buildLiveAnalyticsSummary(latest),
+        studioSessionVersion: latest.studioSessionVersion,
+      },
+    }).catch(() => undefined);
+  }, 500);
+}
+
 function saveStore(state: StoreState) {
   ensureStorageDirs();
   writeAtomicJsonFile(STORE_FILE, state);
@@ -782,6 +926,14 @@ function saveStore(state: StoreState) {
     Boolean(state.analytics && state.analytics.totals.pageViews > 0);
   if (hasDurableData || !fs.existsSync(STORE_BACKUP_FILE)) {
     writeAtomicJsonFile(STORE_BACKUP_FILE, state);
+  }
+  if (state.games.length > 0 || state.purchases.length > 0 || state.customers.length > 0) {
+    try {
+      writeVerifiedRollingBackup(state);
+    } catch {
+      // Never block primary write if backup dir write fails
+    }
+    scheduleAutomaticCloudMirror();
   }
 }
 
@@ -4173,7 +4325,151 @@ async function startServer() {
         webhookTestStatus: store.webhookTestStatus,
       },
     });
-    res.json(backup);
+    res.json({
+      ...backup,
+      integrityVerified: true,
+      backupLocation: backup.uploadedToGcs && backup.gcsUri
+        ? backup.gcsUri
+        : path.join(BACKUPS_DIR, 'latest-verified-backup.json'),
+    });
+  });
+
+  // Safe, checksum-verified non-destructive recovery: merges missing/newer catalog, purchases, and customer entitlements
+  // while preserving newer existing records, never un-refunding refunded purchases, and preserving customer credentials/passkeys.
+  app.post('/api/studio/storage/restore', requireStudioAuth, (req, res) => {
+    const backupDocument =
+      typeof req.body?.backupDocument === 'string'
+        ? req.body.backupDocument
+        : req.body?.backupObject && typeof req.body.backupObject === 'object'
+          ? JSON.stringify(req.body.backupObject)
+          : '';
+    const expectedSha256 =
+      typeof req.body?.expectedSha256 === 'string' ? req.body.expectedSha256 : undefined;
+
+    const verified = verifyAndParseBackupEnvelope({backupDocument, expectedSha256});
+    if (!verified.ok) {
+      res.status(400).json({restored: false, error: verified.error});
+      return;
+    }
+
+    const store = loadStore();
+    let gamesAdded = 0;
+    let gamesUpdated = 0;
+    let gamesSkippedNewer = 0;
+    let purchasesAdded = 0;
+    let purchasesUpdated = 0;
+    let purchasesSkippedNewerOrRefunded = 0;
+    let customersAdded = 0;
+    let customersUpdated = 0;
+
+    for (const incomingGame of verified.parsed.games) {
+      const idx = store.games.findIndex((g) => g.id === incomingGame.id);
+      if (idx === -1) {
+        store.games.push(incomingGame);
+        gamesAdded += 1;
+      } else if (isTimestampNewer(incomingGame.updatedAt, store.games[idx].updatedAt)) {
+        store.games[idx] = {
+          ...store.games[idx],
+          ...incomingGame,
+        };
+        gamesUpdated += 1;
+      } else {
+        gamesSkippedNewer += 1;
+      }
+    }
+
+    for (const incomingPurchase of verified.parsed.purchases) {
+      const idx = store.purchases.findIndex(
+        (p) =>
+          p.id === incomingPurchase.id ||
+          (incomingPurchase.payhipTransactionId &&
+            p.payhipTransactionId === incomingPurchase.payhipTransactionId),
+      );
+      if (idx === -1) {
+        store.purchases.push(incomingPurchase);
+        purchasesAdded += 1;
+      } else {
+        const existing = store.purchases[idx];
+        // Security invariant: never downgrade a refunded record back to verified/pending
+        if (existing.status === 'refunded' && incomingPurchase.status !== 'refunded') {
+          purchasesSkippedNewerOrRefunded += 1;
+          continue;
+        }
+        const incomingTs = incomingPurchase.updatedAt || incomingPurchase.recordedAt;
+        const existingTs = existing.updatedAt || existing.recordedAt;
+        if (
+          incomingPurchase.status === 'refunded' && existing.status !== 'refunded'
+        ) {
+          store.purchases[idx] = {
+            ...existing,
+            ...incomingPurchase,
+            status: 'refunded',
+          };
+          purchasesUpdated += 1;
+        } else if (isTimestampNewer(incomingTs, existingTs)) {
+          store.purchases[idx] = {
+            ...existing,
+            ...incomingPurchase,
+          };
+          purchasesUpdated += 1;
+        } else {
+          purchasesSkippedNewerOrRefunded += 1;
+        }
+      }
+    }
+
+    for (const incomingCust of verified.parsed.customers) {
+      const normalizedEmail = incomingCust.email.trim().toLowerCase();
+      const idx = store.customers.findIndex(
+        (c) => c.uid === incomingCust.uid || c.email.toLowerCase() === normalizedEmail,
+      );
+      if (idx === -1) {
+        // Note: backup intentionally excludes passcodes/passkeys; restored stub gets random unusable scrypt hash until owner/passkey recovery or password set
+        store.customers.push({
+          uid: incomingCust.uid,
+          email: normalizedEmail,
+          displayName: incomingCust.displayName || normalizedEmail.split('@')[0],
+          passcodeHash: hashPasscode(crypto.randomBytes(24).toString('hex')),
+          emailVerified: Boolean(incomingCust.emailVerified),
+          authProvider: incomingCust.authProvider === 'passkey' ? 'passkey' : 'passcode',
+          sessionVersion: 1,
+          passkeys: [],
+          createdAt: incomingCust.createdAt || verified.parsed.exportedAt,
+          updatedAt: incomingCust.updatedAt || verified.parsed.exportedAt,
+          ...(incomingCust.lastSignInAt ? {lastSignInAt: incomingCust.lastSignInAt} : {}),
+          ...(incomingCust.lastDevice ? {lastDevice: incomingCust.lastDevice} : {}),
+        });
+        customersAdded += 1;
+      } else {
+        const existing = store.customers[idx];
+        if (isTimestampNewer(incomingCust.updatedAt, existing.updatedAt)) {
+          store.customers[idx] = {
+            ...existing,
+            displayName: incomingCust.displayName || existing.displayName,
+            emailVerified: existing.emailVerified || Boolean(incomingCust.emailVerified),
+            updatedAt: incomingCust.updatedAt || existing.updatedAt,
+          };
+          customersUpdated += 1;
+        }
+      }
+    }
+
+    saveStore(store);
+    res.json({
+      restored: true,
+      sha256: verified.parsed.sha256,
+      exportedAt: verified.parsed.exportedAt,
+      summary: {
+        gamesAdded,
+        gamesUpdated,
+        gamesSkippedNewer,
+        purchasesAdded,
+        purchasesUpdated,
+        purchasesSkippedNewerOrRefunded,
+        customersAdded,
+        customersUpdated,
+      },
+    });
   });
 
   app.post('/api/studio/upload', requireStudioAuth, async (req, res) => {
@@ -4665,91 +4961,6 @@ async function startServer() {
     saveStore(store);
   }
 
-  function buildLiveAnalyticsSummary(store: StoreState): LiveAnalyticsSummary {
-    const analytics = store.analytics ?? createEmptyAnalyticsState();
-
-    const verifiedPurchases = store.purchases.filter((p) => p.status === 'verified').length;
-    const pendingPurchases = store.purchases.filter((p) => p.status === 'pending_verification').length;
-    const refundedPurchases = store.purchases.filter((p) => p.status === 'refunded').length;
-
-    const byRoute = Object.entries(analytics.byRoute)
-      .map(([route, views]) => ({route, views}))
-      .sort((a, b) => b.views - a.views);
-
-    const byDevice = Object.entries(analytics.byDevice)
-      .map(([device, events]) => ({device, events}))
-      .sort((a, b) => b.events - a.events);
-
-    const seenGameIds = new Set<string>();
-    const perGame: AnalyticsGameMetrics[] = store.games.map((g) => {
-      seenGameIds.add(g.id);
-      const gm = analytics.byGame[g.id];
-      const gamePurchases = store.purchases.filter((p) => p.gameId === g.id);
-      return {
-        gameId: g.id,
-        gameTitle: g.title,
-        status: g.status,
-        gameViews: gm?.gameViews ?? 0,
-        checkoutClicks: gm?.checkoutClicks ?? 0,
-        trailerPlays: gm?.trailerPlays ?? 0,
-        authorizedDownloads: gm?.authorizedDownloads ?? 0,
-        verifiedPurchases: gamePurchases.filter((p) => p.status === 'verified').length,
-        refundedPurchases: gamePurchases.filter((p) => p.status === 'refunded').length,
-        lastActivityAt: gm?.lastActivityAt ?? null,
-      };
-    });
-
-    for (const [gameId, gm] of Object.entries(analytics.byGame)) {
-      if (!seenGameIds.has(gameId)) {
-        const gamePurchases = store.purchases.filter((p) => p.gameId === gameId);
-        perGame.push({
-          gameId,
-          gameTitle: gameId,
-          status: 'draft',
-          gameViews: gm.gameViews,
-          checkoutClicks: gm.checkoutClicks,
-          trailerPlays: gm.trailerPlays,
-          authorizedDownloads: gm.authorizedDownloads,
-          verifiedPurchases: gamePurchases.filter((p) => p.status === 'verified').length,
-          refundedPurchases: gamePurchases.filter((p) => p.status === 'refunded').length,
-          lastActivityAt: gm.lastActivityAt,
-        });
-      }
-    }
-
-    const daily: AnalyticsDailyBucket[] = Object.entries(analytics.daily)
-      .sort(([a], [b]) => b.localeCompare(a))
-      .slice(0, 30)
-      .map(([date, bucket]) => ({
-        date,
-        ...bucket,
-      }));
-
-    return {
-      startedAt: analytics.startedAt,
-      lastUpdatedAt: analytics.lastUpdatedAt,
-      totals: {
-        pageViews: analytics.totals.pageViews,
-        uniqueVisitors: analytics.visitorHashes.length,
-        gameViews: analytics.totals.gameViews,
-        checkoutClicks: analytics.totals.checkoutClicks,
-        trailerPlays: analytics.totals.trailerPlays,
-        authorizedDownloads: analytics.totals.authorizedDownloads,
-        verifiedPurchases,
-        pendingPurchases,
-        refundedPurchases,
-        totalGames: store.games.length,
-        publishedGames: store.games.filter((g) => g.status === 'published').length,
-        draftGames: store.games.filter((g) => g.status === 'draft').length,
-      },
-      byRoute,
-      byDevice,
-      perGame,
-      daily,
-      recentEvents: analytics.recentEvents,
-    };
-  }
-
   const ALLOWED_PUBLIC_ROUTES = new Set([
     'home',
     'discover',
@@ -5066,6 +5277,19 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Adventure Forge Games Hub listening on http://0.0.0.0:${PORT}`);
+    void getDurableStorageStatus({
+      dataDir: DATA_DIR,
+      storeFile: STORE_FILE,
+      uploadsDir: UPLOADS_DIR,
+      firebaseConfig: FIREBASE_PROJECT,
+    })
+      .then((status) => {
+        lastKnownFirestoreReachable = status.firestoreAdminReachable;
+        console.log(
+          `[Storage Probe] FirestoreAdmin=${status.firestoreAdminReachable} GCS=${status.gcsReachable} DurableReady=${status.durableReady}`,
+        );
+      })
+      .catch(() => undefined);
   });
 }
 

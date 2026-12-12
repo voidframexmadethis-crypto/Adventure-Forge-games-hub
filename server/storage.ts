@@ -14,6 +14,7 @@ import type {
 export interface FirebaseConfigSummary {
   projectId: string;
   firestoreDatabaseId: string;
+  storageBucket?: string;
 }
 
 export interface DurableCustomerSummary {
@@ -66,14 +67,27 @@ function formatCloudError(err: unknown): string {
   return String(err);
 }
 
-export function getGcsConfig() {
-  const bucketName = (process.env.GCS_BUCKET_NAME || '').trim();
+export function getGcsConfig(firebaseConfig?: FirebaseConfigSummary) {
+  const explicitBucket = (process.env.GCS_BUCKET_NAME || '').trim();
+  const candidateBuckets: string[] = [];
+  if (explicitBucket) {
+    candidateBuckets.push(explicitBucket);
+  } else {
+    const fbBucket = (firebaseConfig?.storageBucket || '').trim();
+    if (fbBucket) candidateBuckets.push(fbBucket);
+    if (firebaseConfig?.projectId?.trim()) {
+      const appspot = `${firebaseConfig.projectId.trim()}.appspot.com`;
+      if (!candidateBuckets.includes(appspot)) candidateBuckets.push(appspot);
+    }
+  }
+  const bucketName = explicitBucket;
   const backupBucketName = (process.env.GCS_BACKUP_BUCKET_NAME || bucketName || '').trim();
   const rawPrefix = (process.env.GCS_PREFIX || 'adventure-forge').trim();
   const prefix = rawPrefix.replace(/^\/+|\/+$/g, '') || 'adventure-forge';
   return {
     bucketName,
     backupBucketName,
+    candidateBuckets,
     prefix,
     configured: Boolean(bucketName),
   };
@@ -162,7 +176,7 @@ export async function getDurableStorageStatus(params: {
   const {dataDir, storeFile, uploadsDir, firebaseConfig} = params;
   const localUploads = scanLocalUploads(uploadsDir);
   const localUploadsBytes = localUploads.reduce((sum, item) => sum + item.sizeBytes, 0);
-  const gcs = getGcsConfig();
+  const gcs = getGcsConfig(firebaseConfig);
 
   const runtimePlatform = process.env.K_SERVICE
     ? `Google Cloud Run (${process.env.K_SERVICE})`
@@ -194,31 +208,62 @@ export async function getDurableStorageStatus(params: {
     }
   }
 
+  let detectedBucketName = gcs.bucketName;
   let gcsReachable = false;
   let gcsBlocker: string | null = null;
-  if (!gcs.configured) {
+  const client = getGcsClient();
+
+  if (!client) {
+    gcsBlocker = 'Google Cloud Storage client could not initialize.';
+  } else if (gcs.candidateBuckets.length === 0) {
     gcsBlocker =
-      'GCS_BUCKET_NAME is not configured. Private Cloud Storage bucket must be created and granted IAM access without billing surprises.';
+      'GCS_BUCKET_NAME is not configured and no storageBucket was found in firebase-applet-config.json.';
   } else {
-    const client = getGcsClient();
-    if (!client) {
-      gcsBlocker = 'Google Cloud Storage client could not initialize.';
-    } else {
+    const probeErrors: string[] = [];
+    for (const candidate of gcs.candidateBuckets) {
       try {
         const [exists] = await withTimeout(
-          client.bucket(gcs.bucketName).exists(),
+          client.bucket(candidate).exists(),
           3500,
-          'GCS bucket probe',
+          `GCS bucket probe (${candidate})`,
         );
         if (exists) {
+          detectedBucketName = candidate;
           gcsReachable = true;
-        } else {
-          gcsBlocker = `Configured GCS bucket "${gcs.bucketName}" does not exist or is unreachable.`;
+          gcsBlocker = null;
+          break;
         }
+        probeErrors.push(`Bucket "${candidate}" does not exist.`);
       } catch (err) {
-        gcsBlocker = formatCloudError(err);
+        probeErrors.push(`${candidate}: ${formatCloudError(err)}`);
       }
     }
+    if (!gcsReachable) {
+      gcsBlocker = gcs.configured
+        ? probeErrors[0] || `Configured GCS bucket "${gcs.bucketName}" is unreachable.`
+        : `No authorized Cloud Storage bucket found (${probeErrors.join(' | ')}). Creating a bucket requires Cloud Billing & IAM access.`;
+    }
+  }
+
+  let lastBackupAt: string | null = null;
+  let lastBackupSha256: string | null = null;
+  let lastBackupLocation: string | null = null;
+  try {
+    const rollingPath = path.join(dataDir, 'backups', 'latest-verified-backup.json');
+    const rollingShaPath = path.join(dataDir, 'backups', 'latest-verified-backup.sha256');
+    if (fs.existsSync(rollingPath) && fs.existsSync(rollingShaPath)) {
+      const raw = fs.readFileSync(rollingPath, 'utf8');
+      const expectedSha = fs.readFileSync(rollingShaPath, 'utf8').trim();
+      const actualSha = computeSha256Hex(Buffer.from(raw, 'utf8'));
+      if (expectedSha && expectedSha === actualSha) {
+        const parsed = JSON.parse(raw) as {exportedAt?: string};
+        lastBackupAt = typeof parsed.exportedAt === 'string' ? parsed.exportedAt : null;
+        lastBackupSha256 = actualSha;
+        lastBackupLocation = rollingPath;
+      }
+    }
+  } catch {
+    // Ignore unreadable backup cache
   }
 
   const durableReady = firestoreAdminReachable && gcsReachable;
@@ -226,7 +271,7 @@ export async function getDurableStorageStatus(params: {
     'Durable cloud storage is active: metadata in Firestore and binaries in Google Cloud Storage.';
   if (!durableReady) {
     summaryMessage =
-      'Local .data/ storage is ephemeral container storage and does NOT survive Cloud Run redeployments. Configure reachable Firestore Admin IAM and GCS_BUCKET_NAME before live deployment.';
+      'Local .data/ storage persists across normal server restarts only and is ephemeral across Cloud Run redeployments. Firestore Admin IAM and a Cloud Storage bucket (which requires billing approval) are still needed for off-container cloud persistence.';
   }
 
   return {
@@ -240,13 +285,16 @@ export async function getDurableStorageStatus(params: {
     firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
     firestoreAdminReachable,
     firestoreBlocker,
-    gcsConfigured: gcs.configured,
-    gcsBucketName: gcs.bucketName,
-    gcsBackupBucketName: gcs.backupBucketName,
+    gcsConfigured: Boolean(detectedBucketName),
+    gcsBucketName: detectedBucketName,
+    gcsBackupBucketName: gcs.backupBucketName || detectedBucketName,
     gcsReachable,
     gcsBlocker,
     durableReady,
     summaryMessage,
+    lastBackupAt,
+    lastBackupSha256,
+    lastBackupLocation,
   };
 }
 
@@ -731,3 +779,87 @@ export async function migrateLocalDataToDurableStorage(params: {
     blockers,
   };
 }
+
+export interface ParsedBackupSnapshot {
+  format: 'adventure-forge-independent-backup-v1';
+  exportedAt: string;
+  sha256: string;
+  games: StudioGameRecord[];
+  purchases: PurchaseLedgerRecord[];
+  customers: DurableCustomerSummary[];
+}
+
+export function verifyAndParseBackupEnvelope(params: {
+  backupDocument: string;
+  expectedSha256?: string;
+}):
+  | {ok: true; parsed: ParsedBackupSnapshot}
+  | {ok: false; error: string} {
+  const raw = typeof params.backupDocument === 'string' ? params.backupDocument : '';
+  if (!raw.trim()) {
+    return {ok: false, error: 'Backup document is empty.'};
+  }
+  const actualSha = computeSha256Hex(Buffer.from(raw, 'utf8'));
+  const expected = typeof params.expectedSha256 === 'string' ? params.expectedSha256.trim().toLowerCase() : '';
+  if (expected && expected !== actualSha) {
+    return {
+      ok: false,
+      error: `Backup SHA-256 verification failed (expected ${expected.slice(0, 12)}..., computed ${actualSha.slice(0, 12)}...).`,
+    };
+  }
+
+  try {
+    const obj = JSON.parse(raw) as {
+      format?: string;
+      exportedAt?: string;
+      snapshot?: {
+        games?: unknown;
+        purchases?: unknown;
+        customers?: unknown;
+      };
+    };
+    if (obj.format !== 'adventure-forge-independent-backup-v1' || !obj.snapshot || typeof obj.snapshot !== 'object') {
+      return {ok: false, error: 'Unrecognized backup format. Expected adventure-forge-independent-backup-v1.'};
+    }
+    const games = Array.isArray(obj.snapshot.games)
+      ? obj.snapshot.games.filter(
+          (g): g is StudioGameRecord => Boolean(g && typeof g === 'object' && typeof (g as StudioGameRecord).id === 'string'),
+        )
+      : [];
+    const purchases = Array.isArray(obj.snapshot.purchases)
+      ? obj.snapshot.purchases.filter(
+          (p): p is PurchaseLedgerRecord =>
+            Boolean(p && typeof p === 'object' && typeof (p as PurchaseLedgerRecord).id === 'string'),
+        )
+      : [];
+    const customers = Array.isArray(obj.snapshot.customers)
+      ? obj.snapshot.customers.filter(
+          (c): c is DurableCustomerSummary =>
+            Boolean(c && typeof c === 'object' && typeof (c as DurableCustomerSummary).uid === 'string' && typeof (c as DurableCustomerSummary).email === 'string'),
+        )
+      : [];
+
+    return {
+      ok: true,
+      parsed: {
+        format: 'adventure-forge-independent-backup-v1',
+        exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : new Date().toISOString(),
+        sha256: actualSha,
+        games,
+        purchases,
+        customers,
+      },
+    };
+  } catch {
+    return {ok: false, error: 'Backup document is not valid JSON.'};
+  }
+}
+
+export function isTimestampNewer(candidateIso: string | undefined, currentIso: string | undefined): boolean {
+  const cMs = candidateIso ? Date.parse(candidateIso) : 0;
+  const curMs = currentIso ? Date.parse(currentIso) : 0;
+  if (!Number.isFinite(cMs)) return false;
+  if (!Number.isFinite(curMs)) return cMs > 0;
+  return cMs > curMs;
+}
+

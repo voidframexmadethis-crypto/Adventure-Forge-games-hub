@@ -211,6 +211,7 @@ export function OwnerStudioPage({
   const [storageLoading, setStorageLoading] = useState(false);
   const [migratingStorage, setMigratingStorage] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
   const [storageFeedback, setStorageFeedback] = useState<string | null>(null);
   const [migrationReport, setMigrationReport] = useState<{
     ok: boolean;
@@ -440,6 +441,57 @@ export function OwnerStudioPage({
       setStorageFeedback('Network error exporting independent backup.');
     } finally {
       setExportingBackup(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !studioToken) return;
+    setRestoringBackup(true);
+    setStorageFeedback(null);
+    try {
+      const backupDocument = await file.text();
+      const res = await fetch('/api/studio/storage/restore', {
+        method: 'POST',
+        headers: ownerAuthHeaders(studioToken, true),
+        credentials: 'include',
+        body: JSON.stringify({backupDocument}),
+      });
+      if (res.status === 401) {
+        onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const data = (await res.json()) as {
+        restored?: boolean;
+        sha256?: string;
+        error?: string;
+        summary?: {
+          gamesAdded: number;
+          gamesUpdated: number;
+          gamesSkippedNewer: number;
+          purchasesAdded: number;
+          purchasesUpdated: number;
+          purchasesSkippedNewerOrRefunded: number;
+          customersAdded: number;
+          customersUpdated: number;
+        };
+      };
+      if (!res.ok || !data.restored || !data.summary) {
+        setStorageFeedback(data.error || 'Backup verification or safe recovery failed.');
+        return;
+      }
+      await fetchStudioData();
+      await fetchStorageStatus();
+      await onRefreshCatalog();
+      const s = data.summary;
+      setStorageFeedback(
+        `Verified & merged backup (SHA-256: ${data.sha256?.slice(0, 12)}...): +${s.gamesAdded} games (${s.gamesSkippedNewer} newer kept), +${s.purchasesAdded} purchases (${s.purchasesSkippedNewerOrRefunded} newer/refunded kept), +${s.customersAdded} customers.`,
+      );
+    } catch {
+      setStorageFeedback('Network error verifying or restoring backup file.');
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -1263,10 +1315,26 @@ export function OwnerStudioPage({
               <Download className="w-3.5 h-3.5" />
               <span>{exportingBackup ? 'Exporting...' : 'Download JSON Backup'}</span>
             </button>
+
+            <label className="min-h-[40px] px-3.5 rounded-full border border-white/15 bg-white/[0.04] hover:bg-white/[0.09] text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              <span>{restoringBackup ? 'Restoring...' : 'Verify & Restore Backup'}</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                disabled={restoringBackup}
+                onChange={(e) => void handleRestoreBackupFile(e)}
+                className="sr-only"
+              />
+            </label>
           </div>
         </div>
 
-        {(storageStatus?.firestoreBlocker || storageStatus?.gcsBlocker || storageFeedback || migrationReport) && (
+        {(storageStatus?.firestoreBlocker ||
+          storageStatus?.gcsBlocker ||
+          storageStatus?.lastBackupSha256 ||
+          storageFeedback ||
+          migrationReport) && (
           <div className="pt-3 border-t border-white/[0.07] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
               <p className="font-semibold text-zinc-200">
@@ -1288,6 +1356,11 @@ export function OwnerStudioPage({
                   : storageStatus?.gcsBlocker || 'Not configured'}
               </p>
             </div>
+            {storageStatus?.lastBackupSha256 && (
+              <div className="md:col-span-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] px-3.5 py-2 text-emerald-200 font-mono text-[11px] break-all">
+                Latest verified backup: {storageStatus.lastBackupLocation} (SHA-256: {storageStatus.lastBackupSha256.slice(0, 16)}...)
+              </div>
+            )}
             {storageFeedback && (
               <div className="md:col-span-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3.5 py-2 text-amber-200">
                 {storageFeedback}

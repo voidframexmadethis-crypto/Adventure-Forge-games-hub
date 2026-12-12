@@ -136,6 +136,9 @@ export interface DurableStorageStatus {
   gcsBlocker: string | null;
   durableReady: boolean;
   summaryMessage: string;
+  lastBackupAt?: string | null;
+  lastBackupSha256?: string | null;
+  lastBackupLocation?: string | null;
 }
 
 export interface IntegrationReadiness {
