@@ -17,7 +17,12 @@ import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
 import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
-import {clearLocalOwnerSession, fetchOwnerSession, logoutOwnerSession} from './lib/localAuth.ts';
+import {
+  clearLocalOwnerSession,
+  fetchOwnerSession,
+  logoutOwnerSession,
+  openOwnerStudioWithName,
+} from './lib/localAuth.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -270,6 +275,31 @@ export default function App() {
   const isOwnerRoute = route === 'owner-login' || route === 'studio';
   const lastTrackedVisitRef = useRef<string | null>(null);
 
+  // Keep asking the server while the studio runs on this device alone. When the
+  // server answers, the studio switches back to a normal server session.
+  useEffect(() => {
+    if (!studioSession?.offline) return;
+    const savedName = studioSession.ownerName?.trim();
+    if (!savedName) return;
+    let cancelled = false;
+    const reconnect = () => {
+      void openOwnerStudioWithName(savedName)
+        .then((next) => {
+          if (cancelled || next.offline) return;
+          lastActivityRef.current = Date.now();
+          setStudioSession(next);
+          void loadStorefront();
+        })
+        .catch(() => undefined);
+    };
+    reconnect();
+    const timer = window.setInterval(reconnect, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [studioSession, loadStorefront]);
+
   useEffect(() => {
     if (loading) return;
     if (isOwnerRoute) return;
@@ -384,16 +414,8 @@ export default function App() {
             {isOwnerRoute &&
               (sessionValid && studioSession ? (
                 <>
-                  {studioSession.offline && (
-                    <div
-                      role="status"
-                      className="mb-4 rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 text-xs sm:text-sm text-amber-200"
-                    >
-                      Owner Studio is open on this device. The server did not answer, so
-                      listings and changes cannot load or save until it comes back.
-                    </div>
-                  )}
                   <OwnerStudioPage
+                  key={studioSession.token}
                   studioToken={studioSession.token}
                   ownerName={studioSession.ownerName}
                   sessionExpiresAt={studioSession.expiresAt}
