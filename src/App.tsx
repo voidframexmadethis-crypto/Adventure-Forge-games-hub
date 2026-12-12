@@ -395,7 +395,6 @@ export default function App() {
                 />
               ) : (
                 <OwnerLoginPage
-                  integrations={integrations}
                   sessionNotice={ownerSessionNotice}
                   onLoginSuccess={async (sess) => {
                     lastActivityRef.current = Date.now();
@@ -411,8 +410,6 @@ export default function App() {
                     navigate('studio');
                   }}
                   onBackToStorefront={() => navigate('home')}
-                  onNavigateToCustomerLibrary={() => navigate('access')}
-                  onNavigateToAccount={() => navigate('access')}
                 />
               ))}
 

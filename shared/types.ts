@@ -166,20 +166,6 @@ export interface CustomerAccountRecord {
   updatedAt?: string;
 }
 
-export interface CustomerPurchaseMatch {
-  id: string;
-  gameId: string;
-  gameTitle: string;
-  payhipProductId: string;
-  payhipTransactionId: string;
-  status: 'pending_verification' | 'verified' | 'refunded';
-  source: 'payhip_webhook' | 'studio_manual';
-  recordedAt: string;
-  updatedAt?: string;
-  refundedAt?: string;
-  downloadAvailable: boolean;
-}
-
 export interface DurableStorageStatus {
   runtimePlatform: string;
   ephemeralLocalPath: string;
@@ -215,11 +201,6 @@ export interface IntegrationReadiness {
   studioPasskeyRpConfigured: boolean;
   studioPasskeyEnrolled: boolean;
   studioRecoveryConfigured: boolean;
-  customerAuthConfigured: boolean;
-  customerAuthProvider?: string;
-  customerPasskeySupported?: boolean;
-  customerEmailVerificationRequired?: boolean;
-  customerCloudProfilesEnabled?: boolean;
   studioEnvOverride: boolean;
   studioPasswordConfigured: boolean;
   gcsConfigured?: boolean;
