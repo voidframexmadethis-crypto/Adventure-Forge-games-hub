@@ -181,6 +181,18 @@ export function StudioUploaderView({
   };
 
   const uploadZipBundleWithProgress = (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      onStatusMessage('Choose a .zip file for the game package.');
+      return;
+    }
+    if (file.size < 22) {
+      onStatusMessage('This ZIP file is too small to be a valid archive.');
+      return;
+    }
+    if (file.size > 50 * 1024 * 1024) {
+      onStatusMessage('Game packages must be 50 MB or smaller.');
+      return;
+    }
     setUploadProgress({label: `Uploading game package (${file.name})...`, percent: 8});
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/studio/pwa-zip');
