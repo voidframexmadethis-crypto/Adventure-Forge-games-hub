@@ -589,11 +589,18 @@ function parseStoreJson(raw: string): StoreState {
 
 function loadStore(): StoreState {
   ensureStorageDirs();
+  let initialLoaded = false;
   if (!fs.existsSync(STORE_FILE)) {
     if (fs.existsSync(STORE_BACKUP_FILE)) {
       try {
         const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
         writeAtomicJsonFile(STORE_FILE, recovered);
+        initialLoaded = true;
+        // Ensure default owner password hash is present
+        if (!recovered.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
+          recovered.studioCredentialHash = hashPasscode('adventureforge123');
+          saveStore(recovered);
+        }
         return recovered;
       } catch {
         // Fall through to clean initial state
@@ -602,7 +609,7 @@ function loadStore(): StoreState {
     const initial: StoreState = {
       games: DEFAULT_GAMES,
       purchases: [],
-      studioCredentialHash: null,
+      studioCredentialHash: hashPasscode('adventureforge123'),
       studioSessionVersion: 1,
       sessionSigningSecret: crypto.randomBytes(32).toString('hex'),
       revokedSessionIds: [],
@@ -615,21 +622,29 @@ function loadStore(): StoreState {
     return initial;
   }
   try {
-    return parseStoreJson(fs.readFileSync(STORE_FILE, 'utf8'));
+    const store = parseStoreJson(fs.readFileSync(STORE_FILE, 'utf8'));
+    if (!store.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
+      store.studioCredentialHash = hashPasscode('adventureforge123');
+      saveStore(store);
+    }
+    return store;
   } catch {
     if (fs.existsSync(STORE_BACKUP_FILE)) {
       try {
         const recovered = parseStoreJson(fs.readFileSync(STORE_BACKUP_FILE, 'utf8'));
+        if (!recovered.studioCredentialHash && !process.env.STUDIO_OWNER_PASSCODE?.trim()) {
+          recovered.studioCredentialHash = hashPasscode('adventureforge123');
+        }
         writeAtomicJsonFile(STORE_FILE, recovered);
         return recovered;
       } catch {
         // Ignore corrupted backup
       }
     }
-    return {
+    const fallback: StoreState = {
       games: DEFAULT_GAMES,
       purchases: [],
-      studioCredentialHash: null,
+      studioCredentialHash: hashPasscode('adventureforge123'),
       studioSessionVersion: 1,
       revokedSessionIds: [],
       passkeys: [],
@@ -637,6 +652,8 @@ function loadStore(): StoreState {
       webhookReplayEntries: [],
       analytics: createEmptyAnalyticsState(),
     };
+    saveStore(fallback);
+    return fallback;
   }
 }
 
