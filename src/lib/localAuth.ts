@@ -14,6 +14,75 @@ export interface StudioSessionPayload {
   idleTimeoutMs: number;
   rememberMe?: boolean;
   generatedRecoveryCode?: string;
+  // True when the studio was opened on this device because the server did not answer.
+  offline?: boolean;
+}
+
+// A device-only owner session. It opens the studio when /api cannot be reached.
+export const LOCAL_OWNER_TOKEN = 'local_owner_session';
+const LOCAL_OWNER_STORAGE_KEY = 'adventure-forge-owner-name-session-v1';
+const LOCAL_OWNER_TTL_MS = 1000 * 60 * 60 * 24 * 30;
+
+export function isLocalOwnerSession(token?: string | null): boolean {
+  return token === LOCAL_OWNER_TOKEN;
+}
+
+function saveLocalOwnerName(name: string, expiresAt: number) {
+  try {
+    localStorage.setItem(
+      LOCAL_OWNER_STORAGE_KEY,
+      JSON.stringify({ownerName: name, expiresAt}),
+    );
+  } catch {
+    // Private browsing can block storage; the studio still opens for this visit.
+  }
+}
+
+export function loadLocalOwnerSession(): StudioSessionPayload | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_OWNER_STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as {ownerName?: unknown; expiresAt?: unknown};
+    if (typeof data?.expiresAt !== 'number' || data.expiresAt <= Date.now()) {
+      localStorage.removeItem(LOCAL_OWNER_STORAGE_KEY);
+      return null;
+    }
+    return {
+      token: LOCAL_OWNER_TOKEN,
+      role: 'owner_studio',
+      ownerName: typeof data.ownerName === 'string' ? data.ownerName : undefined,
+      expiresAt: data.expiresAt,
+      idleExpiresAt: data.expiresAt,
+      idleTimeoutMs: LOCAL_OWNER_TTL_MS,
+      rememberMe: true,
+      offline: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearLocalOwnerSession() {
+  try {
+    localStorage.removeItem(LOCAL_OWNER_STORAGE_KEY);
+  } catch {
+    // Nothing to clear when storage is blocked.
+  }
+}
+
+function createLocalOwnerSession(name: string): StudioSessionPayload {
+  const expiresAt = Date.now() + LOCAL_OWNER_TTL_MS;
+  saveLocalOwnerName(name, expiresAt);
+  return {
+    token: LOCAL_OWNER_TOKEN,
+    role: 'owner_studio',
+    ownerName: name,
+    expiresAt,
+    idleExpiresAt: expiresAt,
+    idleTimeoutMs: LOCAL_OWNER_TTL_MS,
+    rememberMe: true,
+    offline: true,
+  };
 }
 
 export function bufferToBase64Url(buf: ArrayBuffer): string {
@@ -88,30 +157,41 @@ export async function fetchOwnerSession(
 ): Promise<StudioSessionPayload | null> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch('/api/studio/session', {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as {
-    authenticated?: boolean;
-    ownerName?: string;
-    expiresAt?: number;
-    idleExpiresAt?: number;
-    idleTimeoutMs?: number;
-    rememberMe?: boolean;
-  };
-  if (!data.authenticated || typeof data.expiresAt !== 'number') return null;
-  return {
-    token: token || 'cookie_session',
-    role: 'owner_studio',
-    ownerName: data.ownerName,
-    expiresAt: data.expiresAt,
-    idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-    idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 30,
-    rememberMe: data.rememberMe ?? true,
-  };
+  try {
+    const res = await fetch('/api/studio/session', {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+    });
+    if (res.status === 401 || res.status === 403) {
+      // The server is up and does not know this device. Ask for the name again.
+      clearLocalOwnerSession();
+      return null;
+    }
+    if (!res.ok) return loadLocalOwnerSession();
+    const data = (await res.json()) as {
+      authenticated?: boolean;
+      ownerName?: string;
+      expiresAt?: number;
+      idleExpiresAt?: number;
+      idleTimeoutMs?: number;
+      rememberMe?: boolean;
+    };
+    if (!data.authenticated || typeof data.expiresAt !== 'number') {
+      return loadLocalOwnerSession();
+    }
+    return {
+      token: token || 'cookie_session',
+      role: 'owner_studio',
+      ownerName: data.ownerName,
+      expiresAt: data.expiresAt,
+      idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
+      idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 30,
+      rememberMe: data.rememberMe ?? true,
+    };
+  } catch {
+    return loadLocalOwnerSession();
+  }
 }
 
 export async function setupOwnerPasscode(
@@ -150,28 +230,42 @@ export async function setupOwnerPasscode(
 }
 
 export async function openOwnerStudioWithName(name: string): Promise<StudioSessionPayload> {
-  const res = await fetch('/api/studio/name-access', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    credentials: 'include',
-    body: JSON.stringify({name}),
-  });
-  if (!res.ok) {
-    throw await parseError(res, 'Could not open Owner Studio.');
+  const ownerName = name.trim();
+  try {
+    const res = await fetch('/api/studio/name-access', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      credentials: 'include',
+      body: JSON.stringify({name: ownerName}),
+      signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+        ? AbortSignal.timeout(10000)
+        : undefined,
+    });
+    if (res.ok) {
+      let data: Partial<StudioSessionPayload> | null = null;
+      try {
+        data = (await res.json()) as Partial<StudioSessionPayload>;
+      } catch {
+        data = null;
+      }
+      if (data && data.token && typeof data.expiresAt === 'number') {
+        const session: StudioSessionPayload = {
+          token: data.token,
+          role: 'owner_studio',
+          ownerName: data.ownerName ?? ownerName,
+          expiresAt: data.expiresAt,
+          idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
+          idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
+          rememberMe: true,
+        };
+        saveLocalOwnerName(session.ownerName ?? ownerName, session.expiresAt);
+        return session;
+      }
+    }
+  } catch {
+    // Server unreachable or timed out. Open the studio on this device instead.
   }
-  const data = (await res.json()) as Partial<StudioSessionPayload>;
-  if (!data.token || typeof data.expiresAt !== 'number') {
-    throw new Error('Server did not return a valid Owner Studio session.');
-  }
-  return {
-    token: data.token,
-    role: 'owner_studio',
-    ownerName: data.ownerName,
-    expiresAt: data.expiresAt,
-    idleExpiresAt: data.idleExpiresAt ?? data.expiresAt,
-    idleTimeoutMs: data.idleTimeoutMs ?? 1000 * 60 * 60 * 24 * 30,
-    rememberMe: true,
-  };
+  return createLocalOwnerSession(ownerName);
 }
 
 export async function loginOwnerWithPasscode(

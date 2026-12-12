@@ -17,7 +17,7 @@ import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
 import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
-import {fetchOwnerSession, logoutOwnerSession} from './lib/localAuth.ts';
+import {clearLocalOwnerSession, fetchOwnerSession, logoutOwnerSession} from './lib/localAuth.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -164,7 +164,13 @@ export default function App() {
 
   const handleStudioLogout = useCallback(
     (reason?: string) => {
+      // A device-only session has no server session to end. Keep it open so the
+      // owner is not pushed back to the name form.
+      if (studioSession?.offline && reason) {
+        return;
+      }
       const currentToken = studioSession?.token;
+      clearLocalOwnerSession();
       setStudioSession(null);
       setGeneratedRecoveryCode(null);
       setOwnerSessionNotice(reason || 'You have signed out of Owner Studio.');
@@ -173,7 +179,7 @@ export default function App() {
         navigate('owner-login');
       }
     },
-    [studioSession?.token, route, navigate],
+    [studioSession, route, navigate],
   );
 
   useEffect(() => {
@@ -377,7 +383,17 @@ export default function App() {
             {/* Dedicated Owner-Only Route Gate: direct URL entry never bypasses server login */}
             {isOwnerRoute &&
               (sessionValid && studioSession ? (
-                <OwnerStudioPage
+                <>
+                  {studioSession.offline && (
+                    <div
+                      role="status"
+                      className="mb-4 rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 text-xs sm:text-sm text-amber-200"
+                    >
+                      Owner Studio is open on this device. The server did not answer, so
+                      listings and changes cannot load or save until it comes back.
+                    </div>
+                  )}
+                  <OwnerStudioPage
                   studioToken={studioSession.token}
                   ownerName={studioSession.ownerName}
                   sessionExpiresAt={studioSession.expiresAt}
@@ -393,6 +409,7 @@ export default function App() {
                   generatedRecoveryCode={generatedRecoveryCode}
                   onDismissRecoveryCode={() => setGeneratedRecoveryCode(null)}
                 />
+                </>
               ) : (
                 <OwnerLoginPage
                   sessionNotice={ownerSessionNotice}

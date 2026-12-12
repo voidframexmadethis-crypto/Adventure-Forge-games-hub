@@ -47,6 +47,7 @@ import type {
 import {
   base64UrlToBuffer,
   bufferToBase64Url,
+  isLocalOwnerSession,
   revokeAllOwnerSessions,
   updateOwnerRecoveryCode,
 } from '../lib/localAuth.ts';
@@ -253,7 +254,7 @@ export function OwnerStudioPage({
   }, [sessionExpiresAt]);
 
   const fetchStudioData = useCallback(async () => {
-    if (!studioToken) return;
+    if (!studioToken || isLocalOwnerSession(studioToken)) return;
     try {
       const res = await fetch('/api/studio/games', {
         headers: ownerAuthHeaders(studioToken),
@@ -282,7 +283,7 @@ export function OwnerStudioPage({
   }, [studioToken, onLogout, purchaseGameId]);
 
   const fetchStorageStatus = useCallback(async () => {
-    if (!studioToken) return;
+    if (!studioToken || isLocalOwnerSession(studioToken)) return;
     setStorageLoading(true);
     try {
       const res = await fetch('/api/studio/storage/status', {
@@ -489,7 +490,7 @@ export function OwnerStudioPage({
   };
 
   const fetchAnalytics = useCallback(async () => {
-    if (!studioToken) return;
+    if (!studioToken || isLocalOwnerSession(studioToken)) return;
     setAnalyticsLoading(true);
     setAnalyticsError(null);
     try {

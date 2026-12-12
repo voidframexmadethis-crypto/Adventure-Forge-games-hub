@@ -800,16 +800,24 @@ function loadStore(): StoreState {
   }
 }
 
+let inMemorySessionSigningKey: string | null = null;
+
 function getSessionSigningKey(): string {
   const envSecret = process.env.STUDIO_SESSION_SECRET?.trim();
   if (envSecret) return envSecret;
+  if (inMemorySessionSigningKey) return inMemorySessionSigningKey;
   const store = loadStore();
   if (store.sessionSigningSecret && store.sessionSigningSecret.length >= 32) {
     return store.sessionSigningSecret;
   }
   const generated = crypto.randomBytes(32).toString('hex');
   store.sessionSigningSecret = generated;
-  saveStore(store);
+  inMemorySessionSigningKey = generated;
+  try {
+    saveStore(store);
+  } catch {
+    // Keep the key in memory so a read-only disk cannot block sign-in.
+  }
   return generated;
 }
 
@@ -2706,19 +2714,31 @@ async function startServer() {
       return;
     }
 
-    const store = loadStore();
-    store.studioOwnerName = name;
-    saveStore(store);
+    try {
+      const store = loadStore();
+      store.studioOwnerName = name;
+      // A read-only or full disk must not block the owner from entering.
+      try {
+        saveStore(store);
+      } catch {
+        // Ignore the save failure and keep the session.
+      }
 
-    const session = createStudioSession(store.studioSessionVersion, true);
-    setSessionCookie(
-      req,
-      res,
-      OWNER_COOKIE_NAME,
-      session.token,
-      STUDIO_SESSION_REMEMBERED_TTL_MS,
-    );
-    res.json({...session, ownerName: name});
+      const session = createStudioSession(store.studioSessionVersion, true);
+      setSessionCookie(
+        req,
+        res,
+        OWNER_COOKIE_NAME,
+        session.token,
+        STUDIO_SESSION_REMEMBERED_TTL_MS,
+      );
+      res.json({...session, ownerName: name});
+    } catch {
+      res.status(503).json({
+        code: 'OWNER_SESSION_UNAVAILABLE',
+        error: 'Owner Studio could not reach its server. The studio opens on this device instead.',
+      });
+    }
   });
 
   app.post('/api/studio/logout', (req, res) => {
