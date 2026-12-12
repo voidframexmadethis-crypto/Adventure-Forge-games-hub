@@ -126,7 +126,7 @@ The following details were confirmed directly in the current branch and must be 
 
 ### Implementation order after the audit
 
-1. Identify the Cloudflare Worker entrypoint, build configuration, API routing, and persistent storage bindings; inspect the failed preview build.
+1. Identify the currently deployed Cloudflare Worker entrypoint, API routing, and persistent storage bindings. Treat deployment success as confirmed; verify application behavior and backend routing separately.
 2. Add automated tests for WebAuthn validation, role isolation, session revocation, Payhip entitlement matching, and refunds.
 3. Implement a shared identity service with profile-bound credentials, complete WebAuthn registration/assertion validation, fixed RP/origin allowlists, durable challenges, rate limiting, and revocable role-bearing sessions.
 4. Migrate Owner identity first and prove every Owner Studio operation, including cloud auto-save, works without Firebase Auth.
@@ -135,3 +135,16 @@ The following details were confirmed directly in the current branch and must be 
 7. Switch the UI to shared passkey identity and the Owner/Customer tags; only then retire Google/Firebase Auth.
 
 **Do not merge or deploy the identity cutover until the Cloudflare runtime, durable storage, Firestore access, and purchase-claim path have passing tests.**
+
+
+## Delivery priority — first-game storefront release
+
+The immediate product goal is to get the storefront ready for the owner's first game upload without destabilizing the currently successful live deployment.
+
+- Keep all identity migration work isolated on `feature/passkey-only-access` until the full flow is verified.
+- Do not block storefront browsing or the owner's ability to prepare a first game listing on optional polish.
+- Prioritize, in order: (1) confirm the live Owner Studio and upload/package flow, (2) confirm the live customer/guest storefront and checkout links, (3) verify protected purchase/download and refund enforcement, (4) complete the passkey identity replacement across Owner, Customer, cloud save, and library APIs, and (5) remove Firebase Auth only after the replacement passes.
+- Batch safe repository changes and automated checks; do not ask the owner to approve every internal implementation step.
+- Ask the owner only for a genuinely unavoidable external permission, credential, or product decision. Never ask them to expose secrets in chat.
+- Preserve the live storefront, existing game records, Payhip purchase history, download packages, and Firestore data. No destructive migrations, public database rules, or production cutovers without a verified rollback.
+- A release is ready only when the owner can sign in, create and save the first game listing, attach its download package, preview the customer-facing listing, and verify the intended purchase/download path without losing existing records.
