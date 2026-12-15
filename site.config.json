@@ -3,6 +3,6 @@
   "name": "Adventure Forge Games Hub",
   "previewUrl": "https://adventure-forge-games-hub-ahbmti-preview.freebuff.site",
   "productionUrl": "https://adventure-forge-games-hub-ahbmti.freebuff.site",
-  "storage": "Built-in site object storage (binding FILES), preview and production",
+  "storage": "Game ZIPs: GitHub Releases via Worker secret GITHUB_TOKEN (repo voidframexmadethis-crypto/Adventure-Forge-games-hub). Release records, catalog, and images: built-in site object storage (binding FILES).",
   "auth": "No sign-in, keys, or setup for owner writes; same-origin requests only"
 }

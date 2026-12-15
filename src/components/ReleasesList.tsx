@@ -1,4 +1,4 @@
-import {CalendarDays, Download, FileArchive, Package} from 'lucide-react';
+import {CalendarDays, Download, FileArchive, Package, Trash2} from 'lucide-react';
 import type {GameRelease} from '../../shared/types.ts';
 import {
   formatReleaseBytes,
@@ -10,6 +10,8 @@ interface ReleasesListProps {
   showGameTitle?: boolean;
   onSelectGame?: (gameId: string) => void;
   emptyMessage?: string;
+  onDeleteRelease?: (release: GameRelease) => void;
+  deletingReleaseId?: string | null;
 }
 
 function formatDate(value: string): string {
@@ -28,6 +30,8 @@ export function ReleasesList({
   showGameTitle = true,
   onSelectGame,
   emptyMessage,
+  onDeleteRelease,
+  deletingReleaseId,
 }: ReleasesListProps) {
   if (releases.length === 0) {
     return emptyMessage ? (
@@ -95,14 +99,28 @@ export function ReleasesList({
                 )}
               </div>
 
-              <a
-                href={releaseDownloadHref(release)}
-                download={release.fileName || 'release.zip'}
-                className="af-primary inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 rounded-full px-4 text-xs font-bold sm:text-sm"
-              >
-                <Download className="h-4 w-4" />
-                <span>Download ZIP</span>
-              </a>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <a
+                  href={releaseDownloadHref(release)}
+                  download={release.fileName || 'release.zip'}
+                  className="af-primary inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full px-4 text-xs font-bold sm:text-sm"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Download ZIP</span>
+                </a>
+                {onDeleteRelease && (
+                  <button
+                    type="button"
+                    disabled={deletingReleaseId === release.id}
+                    onClick={() => onDeleteRelease(release)}
+                    aria-label={`Delete release ${release.title} v${release.version}`}
+                    className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/10 px-4 text-xs font-bold text-rose-200 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    <span>{deletingReleaseId === release.id ? 'Deleting...' : 'Delete'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </li>
         );

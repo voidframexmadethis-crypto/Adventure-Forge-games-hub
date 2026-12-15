@@ -22,6 +22,10 @@ import {
   syncPersistentStudioData,
   uploadFileToPersistentStorage,
 } from './persistentStore.ts';
+import {
+  uploadZipToGitHubRelease,
+  type GitHubUploadedRelease,
+} from './githubReleases.ts';
 
 export interface DirectUploadProgress {
   percent: number;
@@ -38,6 +42,8 @@ interface DirectUploadBaseParams {
 export interface GamePackageUploadOptions extends DirectUploadBaseParams {
   gameId?: string;
   title?: string;
+  version?: string;
+  description?: string;
   publishNow?: boolean;
   externalStoragePath?: string;
 }
@@ -63,6 +69,8 @@ type InternalParams = DirectUploadBaseParams & {
   kind: UploadKind;
   gameId?: string;
   title?: string;
+  version?: string;
+  description?: string;
   publishNow?: boolean;
   externalStoragePath?: string;
 };
@@ -106,37 +114,63 @@ async function runLocalUpload(
     emit(
       params,
       5,
-      persistent
-        ? `Uploading ${file.name} to persistent storage...`
-        : `Saving ${file.name} in this browser...`,
+      persistent ? `Uploading ${file.name}...` : `Saving ${file.name} in this browser...`,
     );
 
     let fileUrl = '';
     let storagePath = '';
     let storageType = file.type || 'application/octet-stream';
     let storageLabel = 'Browser only (not persistent yet)';
+    let githubRelease: GitHubUploadedRelease | null = null;
 
     if (persistent) {
-      // The file goes straight to persistent storage. It is not copied into
-      // browser storage, so the browser's own quota is not a limit.
       storagePath = createLocalFilePath(file, kind);
-      try {
-        const remote = await uploadFileToPersistentStorage(file, storagePath, (progress) => {
-          emit(params, progress.percent, progress.label);
+      if (kind === 'package') {
+        // Game ZIPs live as GitHub Release assets. The client stages the file
+        // in temporary site storage; the Worker streams it to GitHub, then
+        // deletes the temporary copy.
+        const github = await uploadZipToGitHubRelease({
+          file,
+          title: params.title?.trim() || file.name.replace(/\.[^.]+$/, '') || 'Untitled',
+          version: params.version,
+          description: params.description,
+          gameId: params.gameId,
+          onProgress: (progress) => emit(params, progress.percent, progress.label),
         });
-        fileUrl = remote.url;
-        storageLabel = 'Persistent storage';
-      } catch (err) {
-        return {
-          ok: false,
-          status: 502,
-          code: 'PERSISTENT_UPLOAD_FAILED',
-          error: `Persistent upload failed: ${
-            err instanceof Error ? err.message : 'unknown error'
-          } The file was not saved.`,
-        };
+        if (!github.ok) {
+          return {
+            ok: false,
+            status: github.status || 502,
+            code: github.code || 'GITHUB_UPLOAD_FAILED',
+            error: `GitHub Releases upload failed: ${
+              github.error || 'unknown error'
+            } The file was not saved.`,
+          };
+        }
+        githubRelease = github.release;
+        fileUrl = github.release.downloadUrl;
+        storagePath = github.release.storageKey;
+        storageType = file.type || 'application/zip';
+        storageLabel = 'GitHub Releases';
+      } else {
+        try {
+          const remote = await uploadFileToPersistentStorage(file, storagePath, (progress) => {
+            emit(params, progress.percent, progress.label);
+          });
+          fileUrl = remote.url;
+          storageLabel = 'Persistent storage';
+        } catch (err) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'PERSISTENT_UPLOAD_FAILED',
+            error: `Persistent upload failed: ${
+              err instanceof Error ? err.message : 'unknown error'
+            } The file was not saved.`,
+          };
+        }
+        setLocalPreviewUrl(storagePath, file);
       }
-      setLocalPreviewUrl(storagePath, file);
     } else {
       const stored = await saveLocalFile(file, kind);
       storagePath = stored.path;
@@ -150,15 +184,27 @@ async function runLocalUpload(
       const title =
         params.title?.trim() || existing?.title || file.name.replace(/\.[^.]+$/, '') || 'Untitled';
       const pwaBundle = buildPwaBundle(file);
+      const githubFields = githubRelease
+        ? {
+            storageProvider: 'github' as const,
+            githubReleaseId: githubRelease.githubReleaseId,
+            githubAssetId: githubRelease.githubAssetId,
+            githubTag: githubRelease.githubTag,
+            githubHtmlUrl: githubRelease.htmlUrl,
+          }
+        : {};
       const game = await saveLocalGamePatch(existing?.id ?? null, {
         title,
         status: params.publishNow ? 'published' : existing?.status || 'draft',
         hasDownloadPackage: true,
-        downloadPackageName: file.name,
+        downloadPackageName: githubRelease?.fileName || file.name,
         downloadPackageUrl: fileUrl,
-        externalStoragePath: params.externalStoragePath?.trim() || existing?.externalStoragePath || fileUrl,
+        externalStoragePath: githubRelease
+          ? githubRelease.htmlUrl || fileUrl
+          : params.externalStoragePath?.trim() || existing?.externalStoragePath || fileUrl,
         storageProviderLabel: storageLabel,
         gcsObjectKey: storagePath,
+        ...githubFields,
         pwaBundle,
         deliveryType: existing?.deliveryType || 'download',
         downloadFormatLabel: existing?.downloadFormatLabel || 'Static package',
@@ -172,10 +218,14 @@ async function runLocalUpload(
             ok: false,
             status: 502,
             code: synced.code || 'PERSISTENT_CATALOG_FAILED',
-            error: `The file reached persistent storage, but the catalog could not be saved: ${synced.error || 'unknown error'}`,
+            error: `The file reached GitHub Releases, but the catalog could not be saved: ${synced.error || 'unknown error'}`,
           };
         }
-        emit(params, 100, 'Saved in persistent storage.');
+        emit(
+          params,
+          100,
+          kind === 'package' ? 'Uploaded to GitHub Releases.' : 'Saved in persistent storage.',
+        );
       } else {
         emit(
           params,

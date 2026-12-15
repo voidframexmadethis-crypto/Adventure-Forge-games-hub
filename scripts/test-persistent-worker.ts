@@ -411,16 +411,21 @@ async function main() {
   );
   assert.deepEqual(Array.from(new Uint8Array(await res.arrayBuffer())), Array.from(zipBytes));
 
-  // 12. Deleting a release removes its file when asked, and leaves other releases.
+  // 12. Deleting a release leaves other releases intact. A ZIP still used by
+  // another release is kept until the last release using it is deleted.
   const linkedRelease = {
     ...publishedRelease,
     id: 'rel-zip',
     downloadUrl: `/api/media/${zipKey}`,
     storageKey: zipKey,
   };
+  const sharedRelease = {
+    ...linkedRelease,
+    id: 'rel-zip-shared',
+  };
   res = await handleRequest(
     makeRequest('/api/studio/releases', 'PUT', {
-      body: JSON.stringify({releases: [linkedRelease]}),
+      body: JSON.stringify({releases: [linkedRelease, sharedRelease]}),
     }),
     env,
     auth,
@@ -432,8 +437,26 @@ async function main() {
     auth,
   );
   assert.equal(res.status, 200);
-  const afterDelete = await res.json();
-  assert.equal(afterDelete.releases.length, 2);
+  const afterFirstDelete = await res.json();
+  assert.equal(afterFirstDelete.releases.length, 3);
+  assert.equal(afterFirstDelete.fileKeptByReference, true);
+  assert.equal(
+    afterFirstDelete.releases.some((item: {id: string}) => item.id === 'rel-zip-shared'),
+    true,
+  );
+  assert.equal(bucket.objects.has(zipKey), true);
+  res = await handleRequest(makeRequest(`/api/media/${zipKey}`), env, auth);
+  assert.equal(res.status, 200);
+
+  res = await handleRequest(
+    makeRequest('/api/studio/releases/rel-zip-shared?deleteFile=1', 'DELETE'),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  const afterSecondDelete = await res.json();
+  assert.equal(afterSecondDelete.releases.length, 2);
+  assert.equal(afterSecondDelete.fileDeleted, true);
   assert.equal(bucket.objects.has(zipKey), false);
   res = await handleRequest(makeRequest(`/api/media/${zipKey}`), env, auth);
   assert.equal(res.status, 404);
@@ -443,6 +466,266 @@ async function main() {
   assert.equal(res.status, 200);
   res = await handleRequest(makeRequest('/api/catalog'), env, null);
   assert.equal(res.status, 200);
+
+  // 14. Game ZIPs upload to GitHub Releases and delete with their release.
+  res = await handleRequest(makeRequest('/api/studio/github/status'), env, auth);
+  assert.equal(res.status, 200);
+  data = await res.json();
+  assert.equal(data.configured, false);
+  assert.match(data.error, /GITHUB_TOKEN/);
+
+  const stageZip = async (key: string, name: string, bytes: Uint8Array) => {
+    const startRes = await handleRequest(
+      makeRequest('/api/studio/upload/start', 'POST', {
+        body: JSON.stringify({key, name, contentType: 'application/zip'}),
+      }),
+      env,
+      auth,
+    );
+    assert.equal(startRes.status, 200);
+    const startData = await startRes.json();
+    const partRes = await handleRequest(
+      makeRequest(
+        `/api/studio/upload/part?key=${encodeURIComponent(key)}&uploadId=${startData.uploadId}&partNumber=1`,
+        'PUT',
+        {body: bytes, contentType: 'application/octet-stream'},
+      ),
+      env,
+      auth,
+    );
+    assert.equal(partRes.status, 200);
+    const partData = await partRes.json();
+    const completeRes = await handleRequest(
+      makeRequest('/api/studio/upload/complete', 'POST', {
+        body: JSON.stringify({key, uploadId: startData.uploadId, parts: [partData]}),
+      }),
+      env,
+      auth,
+    );
+    assert.equal(completeRes.status, 200);
+  };
+
+  const ghKey = 'uploads/package/github-test.zip';
+  const ghBytes = new Uint8Array([80, 75, 3, 4, 9, 8, 7, 6]);
+  await stageZip(ghKey, 'github-test.zip', ghBytes);
+  res = await handleRequest(
+    makeRequest('/api/studio/github/releases', 'POST', {
+      body: JSON.stringify({
+        key: ghKey,
+        fileName: 'github-test.zip',
+        title: 'GitHub Test',
+        version: '2.0.0',
+      }),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).code, 'GITHUB_NOT_CONFIGURED');
+  assert.equal(bucket.objects.has(ghKey), false, 'staged ZIP is removed when GitHub is not configured');
+
+  const githubEnv = {...env, GITHUB_TOKEN: 'test-token', GITHUB_REPO: 'owner/repo'};
+  const githubCalls: Array<{
+    url: string;
+    method: string;
+    headers: Headers;
+    body?: Uint8Array | null;
+  }> = [];
+  let githubUploadFails = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as Request).url;
+    const method = init?.method || 'GET';
+    const headers = new Headers(init?.headers);
+    let body: Uint8Array | null = null;
+    if (method !== 'GET' && method !== 'HEAD' && init?.body != null) {
+      body = await toBytes(init.body);
+    }
+    githubCalls.push({url, method, headers, body});
+    if (url === 'https://api.github.com/repos/owner/repo/releases' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 4242,
+          html_url: 'https://github.com/owner/repo/releases/tag/github-test-tag',
+          upload_url:
+            'https://uploads.github.com/repos/owner/repo/releases/4242/assets{?name,label}',
+        }),
+        {status: 201, headers: {'content-type': 'application/json'}},
+      );
+    }
+    if (
+      url.startsWith('https://uploads.github.com/repos/owner/repo/releases/4242/assets') &&
+      method === 'POST'
+    ) {
+      if (githubUploadFails) {
+        return new Response(JSON.stringify({message: 'Validation Failed'}), {
+          status: 422,
+          headers: {'content-type': 'application/json'},
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          id: 777,
+          name: 'github-test.zip',
+          browser_download_url:
+            'https://github.com/owner/repo/releases/download/github-test-tag/github-test.zip',
+          size: ghBytes.length,
+        }),
+        {status: 201, headers: {'content-type': 'application/json'}},
+      );
+    }
+    if (
+      url.startsWith('https://api.github.com/repos/owner/repo/releases/') &&
+      method === 'DELETE'
+    ) {
+      return new Response(null, {status: 204});
+    }
+    return new Response(
+      JSON.stringify({message: `Unexpected GitHub call ${method} ${url}`}),
+      {status: 500, headers: {'content-type': 'application/json'}},
+    );
+  }) as typeof fetch;
+
+  try {
+    await stageZip(ghKey, 'github-test.zip', ghBytes);
+    res = await handleRequest(
+      makeRequest('/api/studio/github/releases', 'POST', {
+        body: JSON.stringify({
+          key: ghKey,
+          fileName: 'github-test.zip',
+          title: 'GitHub Test',
+          version: '2.0.0',
+          description: 'GitHub-hosted build',
+        }),
+      }),
+      githubEnv,
+      auth,
+    );
+    assert.equal(res.status, 200);
+    const ghUpload = await res.json();
+    assert.equal(ghUpload.ok, true);
+    assert.equal(
+      ghUpload.release.downloadUrl,
+      'https://github.com/owner/repo/releases/download/github-test-tag/github-test.zip',
+    );
+    assert.equal(ghUpload.release.githubReleaseId, 4242);
+    assert.equal(ghUpload.release.githubAssetId, 777);
+    assert.ok(ghUpload.release.githubTag.startsWith('af-github-test-v2.0.0-'));
+    assert.equal(
+      bucket.objects.has(ghKey),
+      false,
+      'temporary ZIP is removed after GitHub upload',
+    );
+
+    const createCall = githubCalls.find(
+      (call) =>
+        call.url === 'https://api.github.com/repos/owner/repo/releases' && call.method === 'POST',
+    );
+    assert.ok(createCall);
+    assert.equal(createCall.headers.get('authorization'), 'Bearer test-token');
+    const createBody = JSON.parse(
+      new TextDecoder().decode(createCall.body as Uint8Array),
+    ) as {tag_name: string; name: string; body: string; draft: boolean};
+    assert.equal(createBody.tag_name, ghUpload.release.githubTag);
+    assert.equal(createBody.name, 'GitHub Test v2.0.0');
+    assert.equal(createBody.body, 'GitHub-hosted build');
+    assert.equal(createBody.draft, false);
+
+    const assetCall = githubCalls.find((call) =>
+      call.url.startsWith('https://uploads.github.com/'),
+    );
+    assert.ok(assetCall);
+    assert.equal(assetCall.headers.get('authorization'), 'Bearer test-token');
+    assert.equal(assetCall.headers.get('content-type'), 'application/zip');
+    assert.equal(assetCall.headers.get('content-length'), String(ghBytes.length));
+    assert.deepEqual(Array.from(assetCall.body as Uint8Array), Array.from(ghBytes));
+
+    const ghRelease = {
+      id: 'rel-gh',
+      title: 'GitHub Test',
+      version: '2.0.0',
+      description: 'GitHub-hosted build',
+      releaseDate: '2026-12-15',
+      fileName: 'github-test.zip',
+      sizeBytes: ghBytes.length,
+      downloadUrl: ghUpload.release.downloadUrl,
+      storageKey: ghUpload.release.storageKey,
+      storageProvider: 'github',
+      githubReleaseId: ghUpload.release.githubReleaseId,
+      githubAssetId: ghUpload.release.githubAssetId,
+      githubTag: ghUpload.release.githubTag,
+      githubHtmlUrl: ghUpload.release.htmlUrl,
+      contentType: 'application/zip',
+      status: 'published',
+      createdAt: new Date().toISOString(),
+      publishedAt: new Date().toISOString(),
+    };
+    res = await handleRequest(
+      makeRequest('/api/studio/releases', 'PUT', {
+        body: JSON.stringify({releases: [ghRelease]}),
+      }),
+      githubEnv,
+      auth,
+    );
+    assert.equal(res.status, 200);
+    currentUser = null;
+    res = await handleRequest(makeRequest('/api/releases'), githubEnv, auth);
+    data = await res.json();
+    const publicGh = data.releases.find((item: {id: string}) => item.id === 'rel-gh');
+    assert.ok(publicGh);
+    assert.equal(publicGh.githubReleaseId, 4242);
+    assert.equal(publicGh.githubTag, ghUpload.release.githubTag);
+
+    res = await handleRequest(
+      makeRequest('/api/studio/releases/rel-gh?deleteFile=1', 'DELETE'),
+      githubEnv,
+      auth,
+    );
+    assert.equal(res.status, 200);
+    const ghDeleted = await res.json();
+    assert.equal(ghDeleted.fileDeleted, true);
+    assert.equal(ghDeleted.fileKeptByReference, false);
+    const deleteCall = githubCalls.find(
+      (call) =>
+        call.method === 'DELETE' &&
+        call.url === 'https://api.github.com/repos/owner/repo/releases/4242',
+    );
+    assert.ok(deleteCall, 'GitHub release is deleted with the release record');
+
+    // A failed asset upload removes both the staged copy and the empty GitHub release.
+    await stageZip(ghKey, 'github-test.zip', ghBytes);
+    githubUploadFails = true;
+    res = await handleRequest(
+      makeRequest('/api/studio/github/releases', 'POST', {
+        body: JSON.stringify({
+          key: ghKey,
+          fileName: 'github-test.zip',
+          title: 'GitHub Test',
+          version: '2.0.1',
+        }),
+      }),
+      githubEnv,
+      auth,
+    );
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).code, 'GITHUB_UPLOAD_FAILED');
+    assert.equal(bucket.objects.has(ghKey), false);
+    assert.ok(
+      githubCalls.filter(
+        (call) =>
+          call.method === 'DELETE' &&
+          call.url === 'https://api.github.com/repos/owner/repo/releases/4242',
+      ).length >= 2,
+      'failed upload deletes the created GitHub release',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 
   console.log('PASS  persistent storage worker checks');
 }
