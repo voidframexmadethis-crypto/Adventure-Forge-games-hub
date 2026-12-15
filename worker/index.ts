@@ -1,17 +1,33 @@
-// Worker for the Adventure Forge static site and optional Splain explainer API.
-// There is no hosted persistent storage or file upload route.
+// Worker for the Adventure Forge static site, first-party storage API, and
+// optional Splain explainer API. Persistent storage uses a SQLite-backed
+// Durable Object bound as STORAGE_LIBRARY.
 import {
   createSplainExplainer,
   SplainApiError,
   SPLAIN_MAX_QUESTION_LENGTH,
 } from '../server/splain.ts';
+export {StorageDurableObject} from './storageDo.ts';
 
 interface StaticAssetsBinding {
   fetch(request: Request): Promise<Response>;
 }
 
+interface DurableObjectIdLike {
+  toString(): string;
+}
+
+interface DurableObjectStubLike {
+  fetch(request: Request): Promise<Response>;
+}
+
+interface DurableObjectNamespaceLike {
+  idFromName(name: string): DurableObjectIdLike;
+  get(id: DurableObjectIdLike): DurableObjectStubLike;
+}
+
 interface WorkerEnv {
   ASSETS: StaticAssetsBinding;
+  STORAGE_LIBRARY?: DurableObjectNamespaceLike;
   APP_ORIGIN?: string;
   SPLAIN_API_KEY?: string;
 }
@@ -52,6 +68,18 @@ function isSameOriginRequest(request: Request, env: WorkerEnv): boolean {
   } catch {
     return false;
   }
+}
+
+async function forwardToStorage(request: Request, env: WorkerEnv): Promise<Response> {
+  if (!env.STORAGE_LIBRARY) {
+    return json(503, {
+      code: 'STORAGE_UNAVAILABLE',
+      error: 'Adventure Forge Storage is not bound in this deployment.',
+    });
+  }
+  const id = env.STORAGE_LIBRARY.idFromName('adventure-forge-library');
+  const stub = env.STORAGE_LIBRARY.get(id);
+  return stub.fetch(request);
 }
 
 export async function handleRequest(
@@ -101,6 +129,23 @@ export async function handleRequest(
         });
       }
       throw err;
+    }
+  }
+
+  // First-party persistent storage and dynamic storefront documents.
+  if (
+    path === '/api/storage' ||
+    path.startsWith('/api/storage/') ||
+    path === '/catalog.json' ||
+    path === '/releases.json'
+  ) {
+    try {
+      return await forwardToStorage(request, env);
+    } catch (err) {
+      return json(500, {
+        code: 'STORAGE_ERROR',
+        error: err instanceof Error ? err.message : 'Adventure Forge Storage request failed.',
+      });
     }
   }
 
