@@ -1,7 +1,7 @@
 # Local Owner Studio and Publish to Store
 
-Adventure Forge runs as a static site. It does not use Google Cloud Run,
-Google sign-in, hosted persistent storage, a Cloudflare R2 bucket, or API keys.
+Adventure Forge runs as a static site. It uses no backend server, hosted
+persistent storage, external accounts, or API keys.
 
 Owner Studio saves games, releases, and uploaded files in this browser's
 IndexedDB. No file is sent to a hosted storage provider.
@@ -64,7 +64,26 @@ GitHub's web upload accepts files up to 25 MB. Files larger than that need
 another delivery method, such as the external storage link field in Owner
 Studio.
 
+## Game drop alerts
+
+Visitors can open **Game Drop Alerts** from the navigation bar, the home banner,
+and the **Alerts** tab in the mobile bottom bar. New games, upcoming games, and
+published releases appear in the drop list and as an in-store notice.
+
+On phones and computers, visitors can turn on device alerts to show new drops
+in the notification box or lock screen. Adventure Forge checks the public
+`catalog.json` and `releases.json` when the store opens, when the tab becomes
+active, and about once a minute while it stays open.
+
+When visitors install the store as an app on Android or a supported computer
+browser, the browser can also run background checks while the app is closed.
+The browser decides when those checks run. iPhone Safari tabs and console
+browsers cannot run background checks without a push server, so they show drop
+alerts while the store is open. Xbox One, Xbox One S, Xbox Series S,
+Xbox Series X, Xbox Scorpio, and Wii U browsers show drop alerts inside the store
+page. No account, token, or outside service is required.
+
 ## Existing data
 
-Removing this storage path does not delete stored releases or game files. No
+Removing hosted storage does not delete stored releases or game files. No
 existing release or game file was deleted during this change.

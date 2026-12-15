@@ -482,13 +482,13 @@ export function OwnerStudioPage({
         );
       } else if (data.ok) {
         setStorageFeedback(
-          `Verified migration complete: ${migratedCount} upload(s) checksummed to GCS and catalog synced to Firestore.`,
+          `Verified migration complete: ${migratedCount} upload(s) stored and catalog synced.`,
         );
         await fetchStudioData();
       } else {
         setStorageFeedback(
           blockers[0] ||
-            'Migration stayed safely in read-only mode because GCS/Firestore access is not yet granted.',
+            'Migration stayed safely in read-only mode because hosted storage access is not yet granted.',
         );
       }
     } catch {
@@ -1540,18 +1540,18 @@ export function OwnerStudioPage({
             <div className="min-w-0">
               <p className="text-sm font-semibold text-white">
                 {storageStatus?.durableReady
-                  ? 'Durable Storage Active (Firestore + Google Cloud Storage)'
+                  ? 'Hosted Storage Active'
                   : storageProbeError
                     ? 'Storage Status Unavailable — Backend API Not Connected'
                     : storageStatus
-                      ? 'Cloud Storage Not Ready — Durable Storage Pending'
-                      : 'Checking Firestore and Google Cloud Storage readiness...'}
+                      ? 'Hosted Storage Not Ready — Pending'
+                      : 'Checking hosted storage readiness...'}
               </p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
                 {storageProbeError
                   ? storageProbeError
                   : storageStatus?.summaryMessage ||
-                    'Checking Firestore and Google Cloud Storage readiness...'}
+                    'Checking hosted storage readiness...'}
                 {storageStatus
                   ? ` Local files: ${storageStatus.localUploadsCount} (${(
                       storageStatus.localUploadsBytes /
@@ -1590,8 +1590,8 @@ export function OwnerStudioPage({
               onClick={() => void handleRunStorageMigration(false)}
               title={
                 storageStatus?.durableReady
-                  ? 'Copy local uploads to GCS and sync metadata to Firestore without deleting originals'
-                  : 'Requires Firestore IAM & GCS_BUCKET_NAME before live migration can run'
+                  ? 'Copy local uploads to hosted storage without deleting originals'
+                  : 'Hosted storage is not configured in this browser mode'
               }
               className="min-h-[40px] px-3.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
             >
@@ -1637,7 +1637,7 @@ export function OwnerStudioPage({
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
               <p className="font-semibold text-zinc-200">Cloud provider</p>
               <p className="text-zinc-300">
-                {storageStatus?.storageProviderLabel || 'Google Cloud Storage'}
+                {storageStatus?.storageProviderLabel || 'Browser local storage'}
               </p>
               <p className="text-zinc-500">
                 Runtime: {storageStatus?.runtimePlatform || 'unknown'}
@@ -1645,7 +1645,7 @@ export function OwnerStudioPage({
             </div>
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
               <p className="font-semibold text-zinc-200">
-                Bucket ({storageStatus?.gcsBucketName || 'GCS_BUCKET_NAME unset'})
+                Bucket ({storageStatus?.gcsBucketName || 'not set'})
               </p>
               <p className={storageStatus?.gcsReachable ? 'text-emerald-300' : 'text-amber-300'}>
                 {storageStatus?.gcsReachable
@@ -1671,12 +1671,12 @@ export function OwnerStudioPage({
                 {!storageStatus
                   ? 'Unknown: storage status not loaded'
                   : storageStatus.gcsCredentials === 'none'
-                    ? 'No Google Cloud credentials on the backend'
+                    ? 'No hosted credentials configured'
                     : storageStatus.gcsCredentials === 'emulator'
-                      ? 'Local Cloud Storage emulator (STORAGE_EMULATOR_HOST)'
+                      ? 'Local storage test mode'
                       : storageStatus.gcsCredentials === 'service-account-key'
-                        ? 'Service-account key file (GOOGLE_APPLICATION_CREDENTIALS)'
-                        : 'Cloud Run runtime service account (ambient credentials)'}
+                        ? 'Service-account key file'
+                        : 'Runtime service account credentials'}
               </p>
               {storageStatus?.gcsServiceAccountEmail && (
                 <p className="text-zinc-500 break-all">{storageStatus.gcsServiceAccountEmail}</p>
@@ -1692,7 +1692,7 @@ export function OwnerStudioPage({
             </div>
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
               <p className="font-semibold text-zinc-200">
-                Firestore ({storageStatus?.firestoreProjectId || 'unconfigured'})
+                Hosted metadata ({storageStatus?.firestoreProjectId || 'not configured'})
               </p>
               <p className={storageStatus?.firestoreAdminReachable ? 'text-emerald-300' : 'text-amber-300'}>
                 {storageStatus?.firestoreAdminReachable
@@ -1704,7 +1704,7 @@ export function OwnerStudioPage({
               <p className="font-semibold text-zinc-200">Durable storage</p>
               <p className={storageStatus?.durableReady ? 'text-emerald-300' : 'text-amber-300'}>
                 {storageStatus?.durableReady
-                  ? 'Ready: metadata in Firestore and files in Cloud Storage'
+                  ? 'Ready: metadata and files stored'
                   : 'Not ready: .data/ files are temporary and are lost when the container is replaced'}
               </p>
             </div>
@@ -3071,7 +3071,7 @@ export function OwnerStudioPage({
         <section className="rounded-2xl border border-amber-400/25 bg-[#0E1116] p-6 space-y-3">
           <h2 className="font-display text-xl font-bold text-white">Local Owner Studio</h2>
           <p className="text-sm text-zinc-300 leading-relaxed">
-            This studio runs in your browser with no backend and no Google sign-in. Anyone with
+            This studio runs in your browser with no backend and no account sign-in. Anyone with
             access to this browser profile can open Owner Studio by entering a name. Keep this
             device private.
           </p>
@@ -3256,11 +3256,11 @@ export function OwnerStudioPage({
             <div className="flex items-center gap-2.5">
               <ShieldCheck className="w-5 h-5 text-emerald-400" />
               <h2 className="font-display text-lg font-semibold text-white">
-                Payhip Checkout &amp; Durable Storage
+                Payhip Checkout &amp; Storage
               </h2>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks. Game ZIP packages belong in private Google Cloud Storage (<span className="font-mono text-zinc-200">GCS_BUCKET_NAME</span>) or signed external storage (<span className="font-mono text-zinc-200">OWNER_STORAGE_BASE_URL</span>).
+              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks. Game ZIP packages stay in this browser and are included in the site update ZIP when you publish.
             </p>
             <dl className="divide-y divide-white/[0.07] text-xs">
               <div className="py-3 flex justify-between gap-4">
@@ -3302,7 +3302,7 @@ export function OwnerStudioPage({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Firestore Metadata Store</dt>
+                <dt className="text-zinc-400">Hosted Metadata Store</dt>
                 <dd
                   className={
                     storageStatus?.firestoreAdminReachable ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
@@ -3314,7 +3314,7 @@ export function OwnerStudioPage({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Google Cloud Storage Bucket</dt>
+                <dt className="text-zinc-400">Hosted Storage Bucket</dt>
                 <dd
                   className={
                     storageStatus?.gcsReachable ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
@@ -3322,7 +3322,7 @@ export function OwnerStudioPage({
                 >
                   {storageStatus?.gcsReachable
                     ? storageStatus.gcsBucketName
-                    : 'Not connected (see Durable Storage panel)'}
+                    : 'Not connected'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">

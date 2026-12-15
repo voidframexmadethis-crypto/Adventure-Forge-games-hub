@@ -1,8 +1,6 @@
 {
   "siteId": "8c1f2a4e-5b6d-4c7a-9e8f-1a2b3c4d5e6f",
   "name": "Adventure Forge Games Hub",
-  "previewUrl": "https://adventure-forge-games-hub-ahbmti-preview.freebuff.site",
-  "productionUrl": "https://adventure-forge-games-hub-ahbmti.freebuff.site",
   "storage": "Browser local storage (IndexedDB) plus Publish to Store site update ZIP with Base64 and Base85 encoded files; verify live before marking published",
   "auth": "Local Owner Studio name only; no sign-in, keys, or hosted storage",
   "devices": "Phones, tablets, computers, Xbox One, Xbox One S, Xbox Series S, Xbox Series X, Xbox Scorpio, Wii U"

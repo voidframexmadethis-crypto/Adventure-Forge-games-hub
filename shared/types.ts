@@ -194,7 +194,7 @@ export interface CustomerAccountRecord {
   email: string;
   emailVerified: boolean;
   displayName: string;
-  authProvider: 'passcode' | 'passkey' | 'password' | 'firebase';
+  authProvider: 'passcode' | 'passkey' | 'password';
   passkeyCount?: number;
   lastSignInAt?: string;
   lastDevice?: string;

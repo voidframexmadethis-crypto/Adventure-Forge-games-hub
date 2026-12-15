@@ -3,6 +3,11 @@ import {Gamepad2, Lock} from 'lucide-react';
 import type {GameCategory, GameRelease, IntegrationReadiness, PublicGameListing} from '../shared/types.ts';
 import {AccessPage} from './components/AccessPage.tsx';
 import {AboutPage} from './components/AboutPage.tsx';
+import {
+  DropAlertToast,
+  DropAlertsBanner,
+  DropAlertsPanel,
+} from './components/DropAlertsCenter.tsx';
 import {CategoriesPage} from './components/CategoriesPage.tsx';
 import {DiscoverPage} from './components/DiscoverPage.tsx';
 import {GameDetailPage} from './components/GameDetailPage.tsx';
@@ -13,10 +18,10 @@ import type {StudioSessionPayload} from './components/OwnerLoginPage.tsx';
 import {OwnerStudioPage} from './components/OwnerStudioPage.tsx';
 import {SearchOverlay} from './components/SearchOverlay.tsx';
 import {StorefrontHome} from './components/StorefrontHome.tsx';
+import {useDropAlerts, type StoreDrop} from './hooks/useDropAlerts.ts';
 import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
-import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
 import {fetchPublicReleases} from './lib/releasesStore.ts';
 import {
   clearLocalOwnerSession,
@@ -86,6 +91,7 @@ export default function App() {
   const [integrations, setIntegrations] = useState<IntegrationReadiness | null>(null);
   const [loading, setLoading] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [dropAlertsOpen, setDropAlertsOpen] = useState(false);
 
   // Strictly server-verified Owner Studio state (zero localStorage secrets/tokens)
   const [studioSession, setStudioSession] = useState<StudioSessionPayload | null>(null);
@@ -96,9 +102,8 @@ export default function App() {
   const loadStorefront = useCallback(async () => {
     try {
       await primeLocalMediaUrls().catch(() => undefined);
-      const [catRes, cloudGames, publicReleases] = await Promise.all([
+      const [catRes, publicReleases] = await Promise.all([
         fetch('/catalog.json', {cache: 'no-store'}).catch(() => null),
-        fetchPublicGamesFromCloud().catch(() => []),
         fetchPublicReleases().catch(() => []),
       ]);
       const readJson = async <T,>(res: Response | null): Promise<T | null> => {
@@ -117,11 +122,6 @@ export default function App() {
       const mergedById = new Map<string, PublicGameListing>();
       for (const sg of staticGames) {
         if (sg) mergedById.set(sg.id, sg);
-      }
-      if (Array.isArray(cloudGames)) {
-        for (const cg of cloudGames) {
-          if (cg && cg.status !== 'draft') mergedById.set(cg.id, cg);
-        }
       }
       // Local IndexedDB listings are private drafts until the public site
       // actually serves them from catalog.json and releases.json.
@@ -249,6 +249,49 @@ export default function App() {
 
   const openGame = (gameId: string) => navigate('game', gameId);
   const selectedGame = games.find((g) => g.id === selectedGameId) || null;
+  const dropAlerts = useDropAlerts({
+    games,
+    releases,
+    loading,
+    onOpenGame: openGame,
+  });
+
+  const openDropAlertsPanel = useCallback(() => {
+    dropAlerts.markAllSeen();
+    dropAlerts.dismissActiveDrop();
+    setDropAlertsOpen(true);
+  }, [dropAlerts]);
+
+  const handleSelectDrop = useCallback(
+    (drop: StoreDrop) => {
+      dropAlerts.markDropSeen(drop.key);
+      dropAlerts.dismissActiveDrop();
+      setDropAlertsOpen(false);
+      if (drop.gameId) openGame(drop.gameId);
+    },
+    [dropAlerts, openGame],
+  );
+
+  // Check for new public drops while the storefront stays open, including
+  // while the tab is in the background so device notifications can fire.
+  useEffect(() => {
+    const refreshStorefront = () => {
+      void loadStorefront();
+    };
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshStorefront();
+    };
+    const timer = window.setInterval(refreshStorefront, 60000);
+    window.addEventListener('focus', refreshStorefront);
+    window.addEventListener('online', refreshStorefront);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshStorefront);
+      window.removeEventListener('online', refreshStorefront);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, [loadStorefront]);
 
   const cyclePrimaryRoute = useCallback(
     (delta: number) => {
@@ -332,6 +375,9 @@ export default function App() {
         onNavigate={(next) => navigate(next)}
         onOpenStudioTab={handleOpenStudioTab}
         onOpenSearch={() => setSearchOpen(true)}
+        onOpenDropAlerts={openDropAlertsPanel}
+        dropUnreadCount={dropAlerts.unreadCount}
+        dropAlertsOn={dropAlerts.deliveryMode === 'native'}
       />
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-24 pt-6 sm:px-6 sm:pt-8 lg:pb-16">
@@ -350,19 +396,22 @@ export default function App() {
         ) : (
           <>
             {route === 'home' && (
-              <StorefrontHome
-                games={games}
-                releases={releases}
-                onSelectGame={openGame}
-                onNavigate={(next) => {
-                  if (next === 'discover') setDiscoverCategory('All');
-                  navigate(next);
-                }}
-                onBrowseCategory={(category) => {
-                  setDiscoverCategory(category);
-                  navigate('discover');
-                }}
-              />
+              <div className="space-y-6">
+                <DropAlertsBanner alerts={dropAlerts} onManage={openDropAlertsPanel} />
+                <StorefrontHome
+                  games={games}
+                  releases={releases}
+                  onSelectGame={openGame}
+                  onNavigate={(next) => {
+                    if (next === 'discover') setDiscoverCategory('All');
+                    navigate(next);
+                  }}
+                  onBrowseCategory={(category) => {
+                    setDiscoverCategory(category);
+                    navigate('discover');
+                  }}
+                />
+              </div>
             )}
 
             {route === 'discover' && (
@@ -536,6 +585,23 @@ export default function App() {
         games={games}
         onClose={() => setSearchOpen(false)}
         onSelectGame={openGame}
+      />
+
+      {!dropAlertsOpen && (
+        <DropAlertToast
+          drop={dropAlerts.activeDrop}
+          onView={() => {
+            if (dropAlerts.activeDrop) handleSelectDrop(dropAlerts.activeDrop);
+          }}
+          onDismiss={dropAlerts.dismissActiveDrop}
+        />
+      )}
+
+      <DropAlertsPanel
+        open={dropAlertsOpen}
+        alerts={dropAlerts}
+        onClose={() => setDropAlertsOpen(false)}
+        onSelectDrop={handleSelectDrop}
       />
 
       <OfflineIndicator />

@@ -1,7 +1,7 @@
 # Storage limits for Adventure Forge
 
-Adventure Forge does not use hosted persistent storage. It keeps no Cloudflare
-R2 bucket and no site storage binding.
+Adventure Forge does not use hosted persistent storage. It keeps uploaded files
+in this browser only.
 
 ## Where data lives
 
@@ -26,6 +26,6 @@ R2 bucket and no site storage binding.
 
 ## No hosted provider
 
-No replacement storage provider was connected. No API keys, tokens, or new
-accounts were added. Removing hosted storage keeps uploaded files local to one
-device until the site update ZIP is published.
+No hosted storage provider is connected. No API keys, tokens, or new accounts
+were added. Removing hosted storage keeps uploaded files local to one device
+until the site update ZIP is published.

@@ -1,5 +1,5 @@
 // Worker for the Adventure Forge static site and optional Splain explainer API.
-// There is no hosted persistent storage, R2 binding, or file upload route.
+// There is no hosted persistent storage or file upload route.
 import {
   createSplainExplainer,
   SplainApiError,

@@ -1,5 +1,5 @@
 // Owner Studio opens on this device with a display name only.
-// There is no Google sign-in and no backend session service.
+// There is no account sign-in and no backend session service.
 
 export interface PasskeyMeta {
   credentialId: string;

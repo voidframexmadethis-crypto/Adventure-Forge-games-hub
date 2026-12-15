@@ -1,6 +1,6 @@
 {
   // Local development config for the Worker (wrangler dev).
-  // The site is static. No storage binding, R2 bucket, or sign-in is used.
+  // The site is static. No hosted storage binding or sign-in is used.
   "name": "adventure-forge-games-hub",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",

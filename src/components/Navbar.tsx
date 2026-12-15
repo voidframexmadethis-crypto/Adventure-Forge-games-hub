@@ -1,5 +1,6 @@
 import {useState} from 'react';
 import {
+  Bell,
   Compass,
   Flame,
   Grid2X2,
@@ -44,6 +45,9 @@ interface NavbarProps {
   onNavigate: (route: AppRoute) => void;
   onOpenStudioTab?: (tab: StudioLaunchTab) => void;
   onOpenSearch: () => void;
+  onOpenDropAlerts?: () => void;
+  dropUnreadCount?: number;
+  dropAlertsOn?: boolean;
 }
 
 const NAV_ITEMS: Array<{route: AppRoute; label: string; icon: typeof Home}> = [
@@ -59,6 +63,9 @@ export function Navbar({
   onNavigate,
   onOpenStudioTab,
   onOpenSearch,
+  onOpenDropAlerts,
+  dropUnreadCount = 0,
+  dropAlertsOn = false,
 }: NavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -78,6 +85,7 @@ export function Navbar({
 
   const isActive = (route: AppRoute) =>
     activeRoute === route || (route === 'discover' && activeRoute === 'game');
+  const unreadLabel = dropUnreadCount > 9 ? '9+' : String(dropUnreadCount);
 
   return (
     <>
@@ -134,6 +142,30 @@ export function Navbar({
               </kbd>
             </button>
 
+            {onOpenDropAlerts && (
+              <button
+                type="button"
+                onClick={onOpenDropAlerts}
+                aria-label={`Game drop alerts${
+                  dropUnreadCount > 0 ? `, ${dropUnreadCount} unread` : ''
+                }`}
+                title="Game Drop Alerts"
+                className={`relative hidden min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-full border px-3.5 text-sm font-medium transition-colors md:inline-flex ${
+                  dropAlertsOn
+                    ? 'border-amber-400/40 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20'
+                    : 'border-white/10 bg-white/[0.03] text-zinc-300 hover:border-white/25 hover:text-white'
+                }`}
+              >
+                <Bell className="h-4 w-4 shrink-0" />
+                <span>Drop Alerts</span>
+                {dropUnreadCount > 0 && (
+                  <span className="absolute -right-1 -top-1 inline-flex min-h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#ff5f28] px-1 text-[10px] font-extrabold leading-none text-[#07080A]">
+                    {unreadLabel}
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => go('access')}
@@ -174,7 +206,7 @@ export function Navbar({
         aria-label="Mobile navigation"
         className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-[#0a0b0e]/96 backdrop-blur-xl pb-safe pl-safe pr-safe lg:hidden"
       >
-        <div className="grid h-14 grid-cols-5">
+        <div className={`grid h-14 ${onOpenDropAlerts ? 'grid-cols-6' : 'grid-cols-5'}`}>
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = isActive(item.route);
@@ -203,6 +235,31 @@ export function Navbar({
               </button>
             );
           })}
+          {onOpenDropAlerts && (
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenDropAlerts();
+              }}
+              aria-label={`Game drop alerts${
+                dropUnreadCount > 0 ? `, ${dropUnreadCount} unread` : ''
+              }`}
+              className={`relative flex min-h-[44px] cursor-pointer flex-col items-center justify-center gap-1 ${
+                dropAlertsOn ? 'text-amber-300' : 'text-zinc-400'
+              }`}
+            >
+              <span className="relative">
+                <Bell className="h-[18px] w-[18px]" />
+                {dropUnreadCount > 0 && (
+                  <span className="absolute -right-2.5 -top-1.5 inline-flex min-h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[#ff5f28] px-0.5 text-[9px] font-extrabold leading-none text-[#07080A]">
+                    {unreadLabel}
+                  </span>
+                )}
+              </span>
+              <span className="text-[10px] font-semibold leading-none">Alerts</span>
+            </button>
+          )}
         </div>
       </nav>
 
@@ -245,6 +302,25 @@ export function Navbar({
                   </button>
                 );
               })}
+
+              {onOpenDropAlerts && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenDropAlerts();
+                  }}
+                  className="flex min-h-[48px] w-full items-center gap-3 rounded-xl border border-[#ff6b35] bg-black px-3.5 text-left text-sm font-medium text-white transition-colors hover:border-[#e11d2e] hover:bg-[#e11d2e] hover:text-white"
+                >
+                  <Bell className="h-4 w-4 shrink-0 text-white" />
+                  <span>Game Drop Alerts</span>
+                  {dropUnreadCount > 0 && (
+                    <span className="ml-auto rounded-full bg-[#ff5f28] px-2 py-0.5 text-[10px] font-extrabold text-[#07080A]">
+                      {unreadLabel}
+                    </span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"
