@@ -667,6 +667,8 @@ export async function deleteGcsObject(
 export async function getGcsDownloadDelivery(params: {
   objectKey: string;
   downloadName: string;
+  /** Serve inline (storefront media) instead of as an attachment. */
+  inline?: boolean;
 }): Promise<
   | {mode: 'signed_url'; url: string}
   | {mode: 'stream'; stream: Readable; sizeBytes?: number; contentType?: string}
@@ -698,7 +700,9 @@ export async function getGcsDownloadDelivery(params: {
           version: 'v4',
           action: 'read',
           expires: Date.now() + 120 * 1000,
-          responseDisposition: `attachment; filename="${safeDispositionName}"`,
+          ...(params.inline
+            ? {}
+            : {responseDisposition: `attachment; filename="${safeDispositionName}"`}),
         }),
         4000,
         'GCS V4 signed URL',

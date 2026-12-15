@@ -1,41 +1,62 @@
-// Direct-to-cloud game package upload used by both Owner Studio uploader screens.
+// Direct-to-cloud upload used by every Owner Studio uploader.
 // 1. Ask the server for a Cloud Storage resumable session (authenticated).
-// 2. Send the ZIP straight from the browser to Cloud Storage, with real progress.
+// 2. Send the file straight from the browser to Cloud Storage, with real progress.
 // 3. Resume from the last accepted byte after a dropped connection.
-// 4. Ask the server to verify the stored object and register the game.
-import {
-  DEFAULT_ZIP_POLICY,
-  zipSizeError,
-  type ZipSizePolicy,
-} from '../../shared/uploadLimits.ts';
+// 4. Ask the server to verify the file format and register the game or the media file.
+// There is no application minimum or maximum file size here.
 import {
   DIRECT_UPLOAD_COMPLETE_PATH,
   DIRECT_UPLOAD_INIT_PATH,
   type DirectUploadCompleteResponse,
   type DirectUploadInitResponse,
+  type UploadedPublicAsset,
 } from '../../shared/uploadProtocol.ts';
+import type {UploadKind} from '../../shared/uploadTypes.ts';
 import type {PwaBundleInfo, StudioGameRecord} from '../../shared/types.ts';
-
-export type DirectUploadResult =
-  | {ok: true; game: StudioGameRecord; pwaBundle: PwaBundleInfo}
-  | {ok: false; status: number; error: string; code?: string};
 
 export interface DirectUploadProgress {
   percent: number;
   label: string;
 }
 
-export interface DirectUploadParams {
+interface DirectUploadBaseParams {
   file: File;
   /** Extra headers for the Adventure Forge API calls, for example an owner bearer token. */
   authHeaders?: Record<string, string>;
-  policy?: ZipSizePolicy;
+  onProgress?: (progress: DirectUploadProgress) => void;
+}
+
+export interface GamePackageUploadOptions extends DirectUploadBaseParams {
   gameId?: string;
   title?: string;
   publishNow?: boolean;
   externalStoragePath?: string;
-  onProgress?: (progress: DirectUploadProgress) => void;
 }
+
+export interface MediaUploadOptions extends DirectUploadBaseParams {}
+
+export interface UploadFailure {
+  ok: false;
+  status: number;
+  error: string;
+  code?: string;
+}
+
+export type PackageUploadResult =
+  | {ok: true; kind: 'package'; game: StudioGameRecord; pwaBundle: PwaBundleInfo}
+  | UploadFailure;
+
+export type MediaUploadResult =
+  | {ok: true; kind: 'media'; asset: UploadedPublicAsset}
+  | UploadFailure;
+
+type InternalParams = DirectUploadBaseParams & {
+  kind: UploadKind;
+  gameId?: string;
+  title?: string;
+  publishNow?: boolean;
+  externalStoragePath?: string;
+};
 
 const MAX_UPLOAD_ATTEMPTS = 4;
 
@@ -46,11 +67,7 @@ function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
-function emit(
-  params: DirectUploadParams,
-  percent: number,
-  label: string,
-): void {
+function emit(params: DirectUploadBaseParams, percent: number, label: string): void {
   params.onProgress?.({percent: clampPercent(percent), label});
 }
 
@@ -76,6 +93,9 @@ function describeStorageError(xhr: XMLHttpRequest): string {
   if (xhr.status === 412) {
     return 'Cloud Storage rejected the upload because the target already exists. Start the upload again.';
   }
+  if (xhr.status === 413) {
+    return 'Cloud Storage rejected the upload because it is larger than the bucket allows.';
+  }
   if (xhr.status === 503) {
     return 'Cloud Storage is temporarily unavailable. Try again in a moment.';
   }
@@ -83,8 +103,8 @@ function describeStorageError(xhr: XMLHttpRequest): string {
 }
 
 async function requestUploadSession(
-  params: DirectUploadParams,
-): Promise<{ok: true; session: DirectUploadInitResponse} | {ok: false; failure: DirectUploadResult}> {
+  params: InternalParams,
+): Promise<{ok: true; session: DirectUploadInitResponse} | {ok: false; failure: UploadFailure}> {
   let res: Response;
   try {
     res = await fetch(DIRECT_UPLOAD_INIT_PATH, {
@@ -94,6 +114,7 @@ async function requestUploadSession(
       body: JSON.stringify({
         filename: params.file.name,
         sizeBytes: params.file.size,
+        kind: params.kind,
         gameId: params.gameId || '',
         title: params.title || '',
         publish: Boolean(params.publishNow),
@@ -135,6 +156,7 @@ async function requestUploadSession(
 
 function sendFileBytes(opts: {
   sessionUrl: string;
+  contentType: string;
   file: File;
   offset: number;
   onLoaded: (absoluteBytes: number) => void;
@@ -142,13 +164,13 @@ function sendFileBytes(opts: {
   return new Promise((resolve, reject) => {
     const total = opts.file.size;
     if (total <= 0) {
-      reject(new Error('The selected ZIP file is empty.'));
+      reject(new Error('The selected file is empty (0 bytes).'));
       return;
     }
     const chunk = opts.offset > 0 ? opts.file.slice(opts.offset) : opts.file;
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', opts.sessionUrl);
-    xhr.setRequestHeader('Content-Type', 'application/zip');
+    xhr.setRequestHeader('Content-Type', opts.contentType || 'application/octet-stream');
     xhr.setRequestHeader('Content-Range', `bytes ${opts.offset}-${total - 1}/${total}`);
 
     xhr.upload.onprogress = (event) => {
@@ -210,14 +232,17 @@ function queryUploadPosition(
   });
 }
 
-export async function uploadGamePackageDirect(
-  params: DirectUploadParams,
-): Promise<DirectUploadResult> {
+async function runDirectUpload(
+  params: InternalParams,
+): Promise<{ok: true; response: DirectUploadCompleteResponse} | UploadFailure> {
   const {file} = params;
-  const policy = params.policy || DEFAULT_ZIP_POLICY;
-  const sizeError = zipSizeError(file.size, policy);
-  if (sizeError) {
-    return {ok: false, status: 400, error: sizeError, code: 'PACKAGE_SIZE_REJECTED'};
+  if (file.size === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'The file is empty (0 bytes). Choose a file that contains data.',
+      code: 'EMPTY_FILE',
+    };
   }
 
   emit(params, 1, 'Starting the cloud upload...');
@@ -225,11 +250,7 @@ export async function uploadGamePackageDirect(
   if (!started.ok) return started.failure;
 
   const session = started.session;
-  const serverPolicy = session.policy || policy;
-  const serverSizeError = zipSizeError(file.size, serverPolicy);
-  if (serverSizeError) {
-    return {ok: false, status: 400, error: serverSizeError, code: 'PACKAGE_SIZE_REJECTED'};
-  }
+  const contentType = session.contentType || 'application/octet-stream';
 
   let offset = 0;
   let uploaded = false;
@@ -262,14 +283,11 @@ export async function uploadGamePackageDirect(
     try {
       await sendFileBytes({
         sessionUrl: session.sessionUrl,
+        contentType,
         file,
         offset,
         onLoaded: (absoluteBytes) => {
-          emit(
-            params,
-            (absoluteBytes / file.size) * 100,
-            `Uploading ${file.name}...`,
-          );
+          emit(params, (absoluteBytes / file.size) * 100, `Uploading ${file.name}...`);
         },
       });
       uploaded = true;
@@ -296,7 +314,7 @@ export async function uploadGamePackageDirect(
     };
   }
 
-  emit(params, 99, 'Verifying the package on the server...');
+  emit(params, 99, 'Verifying the file on the server...');
   let res: Response;
   try {
     res = await fetch(DIRECT_UPLOAD_COMPLETE_PATH, {
@@ -320,17 +338,58 @@ export async function uploadGamePackageDirect(
     error?: string;
     code?: string;
   };
-  if (!res.ok || !body.game || !body.pwaBundle) {
+  if (!res.ok || !body) {
     return {
       ok: false,
       status: res.status,
       error:
         body.error ||
-        'The package was uploaded but could not be verified. Try again or choose a different ZIP.',
+        'The file was uploaded but could not be verified. Try again or choose a different file.',
       code: body.code || 'UPLOAD_COMPLETION_FAILED',
     };
   }
+  if (body.kind === 'media' && (body as Partial<{asset?: UploadedPublicAsset}>).asset) {
+    return {ok: true, response: body as DirectUploadCompleteResponse};
+  }
+  if (
+    body.kind === 'package' &&
+    (body as Partial<{game?: StudioGameRecord}>).game &&
+    (body as Partial<{pwaBundle?: PwaBundleInfo}>).pwaBundle
+  ) {
+    return {ok: true, response: body as DirectUploadCompleteResponse};
+  }
+  return {
+    ok: false,
+    status: res.status,
+    error: body.error || 'The file was uploaded but could not be verified. Try again.',
+    code: body.code || 'UPLOAD_COMPLETION_FAILED',
+  };
+}
 
-  emit(params, 100, 'Package verified and registered');
-  return {ok: true, game: body.game, pwaBundle: body.pwaBundle};
+// Uploads a game ZIP package, HTML game, or other supported game file and registers it.
+export async function uploadGamePackageDirect(
+  params: GamePackageUploadOptions,
+): Promise<PackageUploadResult> {
+  const result = await runDirectUpload({...params, kind: 'package'});
+  if (!result.ok) return result;
+  const response = result.response;
+  if (response.kind !== 'package') {
+    return {ok: false, status: 500, error: 'Unexpected upload response.', code: 'UPLOAD_RESPONSE_MISMATCH'};
+  }
+  emit(params, 100, 'Game file verified and registered');
+  return {ok: true, kind: 'package', game: response.game, pwaBundle: response.pwaBundle};
+}
+
+// Uploads public storefront media (cover art, banner, screenshot, audio or video).
+export async function uploadMediaFileDirect(
+  params: MediaUploadOptions,
+): Promise<MediaUploadResult> {
+  const result = await runDirectUpload({...params, kind: 'media'});
+  if (!result.ok) return result;
+  const response = result.response;
+  if (response.kind !== 'media') {
+    return {ok: false, status: 500, error: 'Unexpected upload response.', code: 'UPLOAD_RESPONSE_MISMATCH'};
+  }
+  emit(params, 100, 'Media file verified');
+  return {ok: true, kind: 'media', asset: response.asset};
 }

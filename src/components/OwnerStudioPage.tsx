@@ -58,8 +58,12 @@ import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
 import {APP_CATEGORIES, type AppDeliveryType} from '../../shared/types.ts';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
 import {StudioReviewsManager} from './StudioReviewsManager.tsx';
-import {zipSizeError} from '../../shared/uploadLimits.ts';
-import {uploadGamePackageDirect} from '../lib/directUpload.ts';
+import {
+  IMAGE_ACCEPT_ATTRIBUTE,
+  UPLOAD_ACCEPT_ATTRIBUTE,
+  VIDEO_ACCEPT_ATTRIBUTE,
+} from '../../shared/uploadTypes.ts';
+import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
 import type {UploaderFormState} from './StudioUploaderView.tsx';
 
@@ -824,12 +828,6 @@ export function OwnerStudioPage({
   ) => {
     const file = e.target.files?.[0];
     if (!file || !studioToken) return;
-    const sizeError = zipSizeError(file.size);
-    if (sizeError) {
-      setStudioStatus(sizeError);
-      e.target.value = '';
-      return;
-    }
     setPwaUploading(true);
     setStudioStatus(null);
     try {
@@ -955,47 +953,34 @@ export function OwnerStudioPage({
     }
   };
 
+  // Uploads cover art and trailer straight to Cloud Storage. There is no file size limit
+  // here; the server verifies the real file format after the upload.
   const handleFileUpload = async (
     e: ChangeEvent<HTMLInputElement>,
-    field: 'coverImage' | 'heroImage' | 'trailerUrl' | 'downloadPackageUrl',
+    field: 'coverImage' | 'heroImage' | 'trailerUrl',
   ) => {
     const file = e.target.files?.[0];
     if (!file || !studioToken) return;
     setUploadingField(field);
     setStudioStatus(null);
     try {
-      const reader = new FileReader();
-      const base64 = await new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('File read failed'));
-        reader.readAsDataURL(file);
+      const result = await uploadMediaFileDirect({
+        file,
+        authHeaders: ownerAuthHeaders(studioToken),
+        onProgress: ({percent, label}) => setStudioStatus(`${label} ${percent}%`),
       });
-
-      const res = await fetch('/api/studio/upload', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({filename: file.name, dataBase64: base64}),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
+      if (!result.ok) {
+        if (result.status === 401) {
+          onLogout('Your Owner Studio session expired. Please sign in again.');
+          return;
+        }
+        setStudioStatus(result.error);
         return;
       }
-      const data = (await res.json()) as {url?: string; originalName?: string; error?: string};
-      if (!res.ok || !data.url) {
-        setStudioStatus(data.error || 'Upload failed.');
-        return;
-      }
-      setForm((prev) => ({
-        ...prev,
-        [field]: data.url || prev[field],
-        ...(field === 'downloadPackageUrl'
-          ? {downloadPackageName: data.originalName || file.name}
-          : {}),
-      }));
-      setStudioStatus(`Uploaded ${data.originalName || file.name} successfully.`);
+      setForm((prev) => ({...prev, [field]: result.asset.url}));
+      setStudioStatus(`Uploaded ${result.asset.originalName} successfully.`);
     } catch {
-      setStudioStatus('Upload failed. Ensure file is under 10 MB.');
+      setStudioStatus('Upload failed. Check your connection and try again.');
     } finally {
       setUploadingField(null);
       e.target.value = '';
@@ -1808,10 +1793,10 @@ export function OwnerStudioPage({
 
               <label className="md:col-span-4 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full gold-pill-button px-4 text-sm font-extrabold text-[#07080A] transition-colors cursor-pointer whitespace-nowrap">
                 <Upload className="w-4 h-4 shrink-0" />
-                <span>{pwaUploading ? 'Indexing ZIP...' : 'Upload Package ZIP (.zip)'}</span>
+                <span>{pwaUploading ? 'Uploading...' : 'Upload Game File'}</span>
                 <input
                   type="file"
-                  accept=".zip,application/zip"
+                  accept={UPLOAD_ACCEPT_ATTRIBUTE}
                   disabled={pwaUploading}
                   className="hidden"
                   onChange={(e) =>
@@ -1917,10 +1902,10 @@ export function OwnerStudioPage({
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <label className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-white/10 hover:border-emerald-400/40 text-xs font-medium text-zinc-200 cursor-pointer">
                       <FileArchive className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>{pwaUploading ? '...' : 'Attach ZIP'}</span>
+                      <span>{pwaUploading ? '...' : 'Attach File'}</span>
                       <input
                         type="file"
-                        accept=".zip,application/zip"
+                        accept={UPLOAD_ACCEPT_ATTRIBUTE}
                         disabled={pwaUploading}
                         className="hidden"
                         onChange={(e) =>
@@ -2246,7 +2231,7 @@ export function OwnerStudioPage({
                     <span>{uploadingField === 'coverImage' ? '...' : 'Upload'}</span>
                     <input
                       type="file"
-                      accept=".jpg,.jpeg,.png,.webp"
+                      accept={IMAGE_ACCEPT_ATTRIBUTE}
                       className="hidden"
                       onChange={(e) => handleFileUpload(e, 'coverImage')}
                     />
@@ -2271,7 +2256,7 @@ export function OwnerStudioPage({
                     <span>{uploadingField === 'trailerUrl' ? '...' : 'Upload'}</span>
                     <input
                       type="file"
-                      accept=".mp4,.webm"
+                      accept={VIDEO_ACCEPT_ATTRIBUTE}
                       className="hidden"
                       onChange={(e) => handleFileUpload(e, 'trailerUrl')}
                     />
@@ -2310,24 +2295,32 @@ export function OwnerStudioPage({
 
               <div className="md:col-span-2">
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  Downloadable ZIP / Archive Filename &amp; Fallback Upload
+                  Downloadable Game File / Archive Filename &amp; Upload
                 </label>
                 <div className="flex gap-2">
                   <input
                     type="text"
                     value={form.downloadPackageUrl}
                     onChange={(e) => setForm({...form, downloadPackageUrl: e.target.value})}
-                    placeholder="Upload .zip or configure External Storage path above"
+                    placeholder="Upload a ZIP, HTML or other game file, or set the External Storage path above"
                     className="flex-1 min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3 text-xs text-white focus:outline-none focus:border-sky-400"
                   />
                   <label className="min-h-[44px] px-3 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 inline-flex items-center gap-1.5 text-xs text-zinc-200 cursor-pointer shrink-0">
                     <Upload className="w-3.5 h-3.5" />
-                    <span>{uploadingField === 'downloadPackageUrl' ? '...' : 'Raw ZIP'}</span>
+                    <span>{pwaUploading ? '...' : 'Upload Game File'}</span>
                     <input
                       type="file"
-                      accept=".zip"
+                      accept={UPLOAD_ACCEPT_ATTRIBUTE}
                       className="hidden"
-                      onChange={(e) => handleFileUpload(e, 'downloadPackageUrl')}
+                      disabled={pwaUploading}
+                      onChange={(e) =>
+                        void handlePwaZipUpload(e, {
+                          gameId: form.id || undefined,
+                          publishNow: form.status === 'published',
+                          title: form.title,
+                          syncEditor: true,
+                        })
+                      }
                     />
                   </label>
                 </div>
@@ -2439,10 +2432,10 @@ export function OwnerStudioPage({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <label className="min-h-[44px] inline-flex items-center gap-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
-                    <span>{pwaUploading ? 'Inspecting...' : 'Upload Package ZIP'}</span>
+                    <span>{pwaUploading ? 'Uploading...' : 'Upload Game File'}</span>
                     <input
                       type="file"
-                      accept=".zip,application/zip"
+                      accept={UPLOAD_ACCEPT_ATTRIBUTE}
                       disabled={pwaUploading}
                       className="hidden"
                       onChange={(e) =>

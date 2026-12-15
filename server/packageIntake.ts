@@ -1,14 +1,17 @@
-// Direct-to-cloud package intake: upload sessions, size policy and streaming inspection.
+// Direct-to-cloud upload intake: upload sessions, file type rules and storage moves.
+// There is no application minimum or maximum file size. Archives are still checked for
+// unsafe structure and decompression bombs.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  DEFAULT_ZIP_POLICY,
   MAX_PACKAGE_COVER_BYTES,
   MAX_PACKAGE_MANIFEST_BYTES,
+  MAX_ZIP_CENTRAL_DIRECTORY_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_ZIP_ENTRY_NAME_CHARS,
+  MAX_ZIP_UNCOMPRESSED_BYTES,
   formatZipBytes,
-  zipSizeError,
-  type ZipSizePolicy,
 } from '../shared/uploadLimits.ts';
 import {
   isPackageManifestPath,
@@ -21,7 +24,15 @@ import {
 import {
   MAX_ACTIVE_UPLOADS_PER_OWNER,
   UPLOAD_SESSION_TTL_MS,
+  type UploadedPublicAsset,
 } from '../shared/uploadProtocol.ts';
+import {
+  getUploadType,
+  isPublicMediaType,
+  uploadTypeSummary,
+  type UploadFileType,
+  type UploadKind,
+} from '../shared/uploadTypes.ts';
 import {
   cancelGcsResumableSession,
   createGcsResumableUpload,
@@ -32,10 +43,14 @@ import {
 } from './storage.ts';
 import {readZipEntryBytes, scanZipDirectory, type ZipEntry, type ZipRangeReader} from './zipInspector.ts';
 
-export interface PackageUploadSession {
+export interface UploadSession {
   uploadId: string;
+  kind: UploadKind;
   ownerKey: string;
   filename: string;
+  ext: string;
+  contentType: string;
+  type: UploadFileType;
   sizeBytes: number;
   gameId: string;
   title: string;
@@ -49,9 +64,10 @@ export interface PackageUploadSession {
   expiresAtMs: number;
   finalObjectKey?: string;
   completedGameId?: string;
+  completedAsset?: UploadedPublicAsset;
 }
 
-const sessions = new Map<string, PackageUploadSession>();
+const sessions = new Map<string, UploadSession>();
 
 function readPositiveIntEnv(name: string, fallback: number): number {
   const raw = (process.env[name] || '').trim();
@@ -61,34 +77,37 @@ function readPositiveIntEnv(name: string, fallback: number): number {
   return Math.floor(value);
 }
 
-// The active upload policy. Defaults come from shared/uploadLimits.ts and every bound
-// can be changed with an environment variable instead of a code edit.
-export function getPackageUploadPolicy(): ZipSizePolicy {
-  const minBytes = readPositiveIntEnv('STUDIO_MIN_ZIP_BYTES', DEFAULT_ZIP_POLICY.minBytes);
-  const configuredMax = readPositiveIntEnv('STUDIO_MAX_ZIP_BYTES', DEFAULT_ZIP_POLICY.maxBytes);
-  const maxBytes = Math.max(minBytes, configuredMax);
-  return {
-    minBytes,
-    maxBytes,
-    minLabel: formatZipBytes(minBytes),
-    maxLabel: formatZipBytes(maxBytes),
-  };
+// Archive inspection guard. This protects the inspector from decompression bombs.
+// It is not a file size policy and it can be raised with STUDIO_MAX_UNCOMPRESSED_BYTES.
+export function getMaxUncompressedBytes(): number {
+  return readPositiveIntEnv('STUDIO_MAX_UNCOMPRESSED_BYTES', MAX_ZIP_UNCOMPRESSED_BYTES);
 }
 
-export function validatePackageSize(
-  sizeBytes: number,
-  policy: ZipSizePolicy = getPackageUploadPolicy(),
-): string | null {
-  return zipSizeError(sizeBytes, policy);
+export const ARCHIVE_SAFETY_LIMITS = {
+  maxEntries: MAX_ZIP_ENTRIES,
+  maxCentralDirectoryBytes: MAX_ZIP_CENTRAL_DIRECTORY_BYTES,
+  maxEntryNameChars: MAX_ZIP_ENTRY_NAME_CHARS,
+};
+
+export function archiveUncompressedLimitError(): string {
+  return `The archive contents expand beyond the configured decompression-safety limit of ${formatZipBytes(
+    getMaxUncompressedBytes(),
+  )}. Raise STUDIO_MAX_UNCOMPRESSED_BYTES to inspect larger archives.`;
 }
 
-export function sanitizePackageFilename(raw: unknown): string | null {
+// Returns a safe base filename with a supported extension, or null.
+export function sanitizeUploadFilename(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const base = path.basename(raw.trim().replace(/\\/g, '/'));
   const cleaned = base.replace(/[^a-zA-Z0-9._ -]/g, '-').replace(/\s+/g, ' ').trim();
   if (!cleaned || cleaned === '.' || cleaned === '..') return null;
-  if (!/\.zip$/i.test(cleaned)) return null;
-  return cleaned.slice(0, 180);
+  const dot = cleaned.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const extension = cleaned.slice(dot).toLowerCase();
+  const stem = cleaned.slice(0, dot).slice(0, 160) || 'file';
+  const safeName = `${stem}${extension}`;
+  if (!getUploadType(safeName)) return null;
+  return safeName;
 }
 
 export function buildIncomingObjectKey(prefix: string, uploadId: string, filename: string): string {
@@ -97,10 +116,11 @@ export function buildIncomingObjectKey(prefix: string, uploadId: string, filenam
   return [safePrefix, 'uploads', 'incoming', `${uploadId}-${safeName}`].filter(Boolean).join('/');
 }
 
-export async function createPackageUploadSession(params: {
+export async function createUploadSession(params: {
   ownerKey: string;
   filename: string;
   sizeBytes: number;
+  kind: UploadKind;
   gameId: string;
   title: string;
   publish: boolean;
@@ -108,16 +128,40 @@ export async function createPackageUploadSession(params: {
   prefix: string;
   origin?: string;
 }): Promise<
-  {ok: true; session: PackageUploadSession} | {ok: false; status: number; code: string; error: string}
+  {ok: true; session: UploadSession} | {ok: false; status: number; code: string; error: string}
 > {
-  const policy = getPackageUploadPolicy();
-  const sizeError = validatePackageSize(params.sizeBytes, policy);
-  if (sizeError) {
+  const type = getUploadType(params.filename);
+  if (!type) {
     return {
       ok: false,
-      status: params.sizeBytes > policy.maxBytes ? 413 : 400,
-      code: 'PACKAGE_SIZE_REJECTED',
-      error: sizeError,
+      status: 400,
+      code: 'UNSUPPORTED_FILE_TYPE',
+      error: `Unsupported file type. Supported files: ${uploadTypeSummary()}.`,
+    };
+  }
+  if (params.kind === 'media' && !isPublicMediaType(type.ext)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNSUPPORTED_MEDIA_TYPE',
+      error:
+        'This field takes storefront media only. Supported media: images (PNG, JPG, WEBP, GIF, AVIF), audio (MP3, WAV, OGG, M4A, AAC, FLAC, OPUS) and video (MP4, WEBM, MOV, M4V, OGV).',
+    };
+  }
+  if (!Number.isFinite(params.sizeBytes) || params.sizeBytes < 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_FILE_SIZE',
+      error: 'The file size could not be read. Choose the file again.',
+    };
+  }
+  if (params.sizeBytes === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EMPTY_FILE',
+      error: 'The file is empty (0 bytes). Choose a file that contains data.',
     };
   }
   if (countActiveSessionsForOwner(params.ownerKey) >= MAX_ACTIVE_UPLOADS_PER_OWNER) {
@@ -133,7 +177,7 @@ export async function createPackageUploadSession(params: {
   const objectKey = buildIncomingObjectKey(params.prefix, uploadId, params.filename);
   const created = await createGcsResumableUpload({
     objectKey,
-    contentType: 'application/zip',
+    contentType: type.contentType,
     origin: params.origin,
     metadata: {
       uploadId,
@@ -141,6 +185,7 @@ export async function createPackageUploadSession(params: {
       filename: params.filename,
       declaredSize: String(params.sizeBytes),
       gameId: params.gameId,
+      kind: params.kind,
     },
   });
   if (!created.ok) {
@@ -153,10 +198,14 @@ export async function createPackageUploadSession(params: {
   }
 
   const now = Date.now();
-  const session: PackageUploadSession = {
+  const session: UploadSession = {
     uploadId,
+    kind: params.kind,
     ownerKey: params.ownerKey,
     filename: params.filename,
+    ext: type.ext,
+    contentType: type.contentType,
+    type,
     sizeBytes: params.sizeBytes,
     gameId: params.gameId,
     title: params.title,
@@ -172,11 +221,11 @@ export async function createPackageUploadSession(params: {
   return {ok: true, session};
 }
 
-export function findPackageUploadSession(uploadId: string): PackageUploadSession | null {
+export function findUploadSession(uploadId: string): UploadSession | null {
   return sessions.get(uploadId) || null;
 }
 
-export function markPackageUploadCompleted(
+export function markUploadSessionCompletedGame(
   uploadId: string,
   gameId: string,
   finalObjectKey: string,
@@ -187,16 +236,25 @@ export function markPackageUploadCompleted(
   session.finalObjectKey = finalObjectKey;
 }
 
+export function markUploadSessionCompletedAsset(uploadId: string, asset: UploadedPublicAsset): void {
+  const session = sessions.get(uploadId);
+  if (!session) return;
+  session.completedAsset = asset;
+  session.finalObjectKey = asset.gcsObjectKey;
+}
+
 export function countActiveSessionsForOwner(ownerKey: string): number {
   let count = 0;
   for (const session of sessions.values()) {
-    if (session.ownerKey === ownerKey && !session.completedGameId) count += 1;
+    if (session.ownerKey === ownerKey && !session.completedGameId && !session.completedAsset) {
+      count += 1;
+    }
   }
   return count;
 }
 
 // Removes a failed or rejected upload: cancels the session and deletes the partial object.
-export async function discardPackageUpload(session: PackageUploadSession): Promise<void> {
+export async function discardUploadSession(session: UploadSession): Promise<void> {
   sessions.delete(session.uploadId);
   await cancelGcsResumableSession(session.sessionUrl);
   try {
@@ -207,24 +265,25 @@ export async function discardPackageUpload(session: PackageUploadSession): Promi
 }
 
 // Cancels uploads that were never finished, so abandoned sessions do not hold storage.
-export async function pruneExpiredPackageUploads(now = Date.now()): Promise<number> {
+export async function pruneExpiredUploadSessions(now = Date.now()): Promise<number> {
   let removed = 0;
   for (const session of [...sessions.values()]) {
-    if (session.completedGameId) {
+    const finished = Boolean(session.completedGameId || session.completedAsset);
+    if (finished) {
       if (now - session.expiresAtMs > UPLOAD_SESSION_TTL_MS) {
         sessions.delete(session.uploadId);
       }
       continue;
     }
     if (now <= session.expiresAtMs) continue;
-    await discardPackageUpload(session);
+    await discardUploadSession(session);
     removed += 1;
   }
   return removed;
 }
 
 export async function movePackageToRelease(
-  session: PackageUploadSession,
+  session: UploadSession,
   stamp: number,
 ): Promise<{ok: true; objectKey: string} | {ok: false; error: string}> {
   const safePrefix = session.prefix.replace(/^\/+|\/+$/g, '');
@@ -233,8 +292,19 @@ export async function movePackageToRelease(
     .filter(Boolean)
     .join('/');
   const result = await moveGcsObject(session.objectKey, releaseKey);
+  return result.ok ? {ok: true, objectKey: releaseKey} : {ok: false, error: result.error};
+}
+
+export async function moveMediaToPublic(
+  session: UploadSession,
+  stamp: number,
+): Promise<{ok: true; objectKey: string; fileName: string} | {ok: false; error: string}> {
+  const safePrefix = session.prefix.replace(/^\/+|\/+$/g, '');
+  const fileName = `${stamp}-${session.uploadId.slice(0, 8)}${session.ext}`;
+  const mediaKey = [safePrefix, 'media', fileName].filter(Boolean).join('/');
+  const result = await moveGcsObject(session.objectKey, mediaKey);
   return result.ok
-    ? {ok: true, objectKey: releaseKey}
+    ? {ok: true, objectKey: mediaKey, fileName}
     : {ok: false, error: result.error};
 }
 
@@ -267,7 +337,12 @@ export async function inspectUploadedPackage(params: {
 }): Promise<PackageInspectionResult> {
   const reader = gcsZipReader(params.objectKey, params.sizeBytes);
 
-  const scan = await scanZipDirectory(reader);
+  const maxUncompressedBytes = getMaxUncompressedBytes();
+  const scan = await scanZipDirectory(reader, {
+    ...ARCHIVE_SAFETY_LIMITS,
+    maxUncompressedBytes,
+    uncompressedLimitLabel: formatZipBytes(maxUncompressedBytes),
+  });
   if (!scan.ok) {
     return {ok: false, status: 400, error: scan.error};
   }

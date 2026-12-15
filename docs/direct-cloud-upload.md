@@ -1,23 +1,46 @@
-# Direct cloud upload for game packages
+# Direct cloud upload for Owner Studio files
 
-Owner Studio uploads game ZIP packages straight from the browser into the Google Cloud
-Storage bucket that the store already uses. The app server creates the upload session,
-then checks the finished object and registers the game.
+Owner Studio uploads game files and storefront media straight from the browser into the
+Google Cloud Storage bucket that the store already uses. The app server creates the upload
+session, then checks the finished object and registers it.
+
+There is no application minimum or maximum file size. A valid small image, audio clip,
+HTML file and a large game package are all accepted. File size limits come from the storage
+provider and the configured infrastructure.
+
+## Supported file types
+
+| Group | Extensions |
+| --- | --- |
+| Game package | ZIP, HTML, HTM, JS, MJS, CSS, JSON, TXT, MD, XML, CSV, GLB, GLTF, OBJ, STL, FBX |
+| Images (storefront media) | PNG, JPG, JPEG, WEBP, GIF, AVIF |
+| Audio (storefront media) | MP3, WAV, OGG, OGA, OPUS, M4A, AAC, FLAC |
+| Video (storefront media) | MP4, M4V, WEBM, MOV, OGV |
+
+A ZIP is inspected as an archive: unsafe paths, encrypted entries, unsupported compression
+methods, the entry limit and decompression-bomb ratios are rejected. Every other type is
+checked by its real content signature (for example `89 50 4E 47` for PNG and `glTF` for GLB).
+A file that does not match its extension is rejected for that reason, not for its size.
+
+Only images, audio and video can be published through the public `/uploads/` route.
+HTML, JavaScript and other active content stay private because they would run on the
+storefront origin.
 
 ## How the upload runs
 
-1. `POST /api/studio/pwa-upload/init` (Owner Studio session required) checks the file size
-   against the active policy and creates a Cloud Storage resumable session.
-   The response holds `uploadId` and a session URL.
-2. The browser sends the ZIP to that session URL with `PUT` and shows real progress.
+1. `POST /api/studio/files/init` (Owner Studio session required) checks the file type and
+   creates a Cloud Storage resumable session. The request has a `kind` field:
+   - `package` — a game file or game ZIP package. Completion registers or updates the game.
+   - `media` — public storefront media for cover art, banners, screenshots and trailers.
+2. The browser sends the file to the session URL with `PUT` and shows real progress.
    If the connection drops, the browser asks Cloud Storage for the last accepted byte and
    continues from there.
-3. `POST /api/studio/pwa-upload/complete` verifies the object (size, generation, CRC32C, MD5,
-   owner marker), inspects the ZIP with ranged reads, moves it to the private `releases/`
-   prefix and registers the game.
+3. `POST /api/studio/files/complete` verifies the object (size, generation, CRC32C, MD5,
+   owner marker), checks the real file format, moves it to the `releases/` or `media/` prefix
+   and registers the game or publishes the media file.
 
-The ZIP never passes through the app server, so file size does not depend on server memory
-or on the request body limit of the host.
+The file never passes through the app server, so its size does not depend on server memory
+or on the request body limit of the host. The app server only parses small JSON bodies.
 
 ## Environment variables
 
@@ -26,11 +49,10 @@ or on the request body limit of the host.
 | `GCS_BUCKET_NAME` | Existing bucket used for releases, media and backups. Required for direct upload. |
 | `GCS_PREFIX` | Key prefix inside the bucket. Default `adventure-forge`. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Service-account key file for a host outside Google Cloud. On Cloud Run the runtime service account is used. |
-| `STUDIO_MIN_ZIP_BYTES` | Smallest accepted package. Default `524288000` (500 MB). |
-| `STUDIO_MAX_ZIP_BYTES` | Largest accepted package. Default `27487790694400` (25 TB). |
 | `STUDIO_OWNER_PASSCODE` | Owner passcode. The upload owner marker is derived from it. |
+| `STUDIO_MAX_UNCOMPRESSED_BYTES` | Optional ZIP inspection guard for how far an archive may expand. Default `27487790694400` (25 TB). This is a decompression-safety limit, not a file size limit. |
 
-If `GCS_BUCKET_NAME` is missing, `/api/studio/pwa-upload/init` answers `503` with code
+If `GCS_BUCKET_NAME` is missing, `/api/studio/files/init` answers `503` with code
 `GCS_UPLOAD_UNAVAILABLE`. It does not fall back to local disk.
 
 ## Service account permissions
@@ -39,7 +61,7 @@ The runtime service account needs these permissions on the bucket:
 
 - `storage.objects.create` — create the resumable session and the object.
 - `storage.objects.get` — read object metadata and byte ranges for inspection.
-- `storage.objects.delete` — move the object to `releases/` and remove abandoned uploads.
+- `storage.objects.delete` — move the object to its final prefix and remove abandoned uploads.
 - `storage.objects.list` — optional, for the storage status page.
 
 Cloud Storage roles `roles/storage.objectAdmin` or a custom role with the permissions above
@@ -50,7 +72,7 @@ short-lived write credential.
 
 Browser uploads do not work until the bucket CORS rule lists the storefront origin.
 Replace `https://YOUR-STORE-ORIGIN` with the real production origin, including the scheme
-and no trailing slash. Add a second entry for a local development origin only for testing.
+and no trailing slash.
 
 `cors.json`:
 
@@ -97,7 +119,7 @@ cat > lifecycle.json <<'JSON'
   "rule": [
     {
       "action": {"type": "Delete"},
-      "condition": {"age": 2, "matchesPrefix": ["uploads/incoming/"]}
+      "condition": {"age": 2, "matchesPrefix": ["adventure-forge/uploads/incoming/"]}
     }
   ]
 }
@@ -105,24 +127,21 @@ JSON
 gcloud storage buckets update gs://YOUR_BUCKET_NAME --lifecycle-file=lifecycle.json
 ```
 
-The prefix above assumes `GCS_PREFIX=adventure-forge`, so full keys start with
-`adventure-forge/uploads/incoming/`. Add the prefix to the rule if you change `GCS_PREFIX`.
+The prefix above assumes `GCS_PREFIX=adventure-forge`. Add your own prefix if it differs.
 
 ## Safeguards
 
-- Package size policy: `STUDIO_MIN_ZIP_BYTES` to `STUDIO_MAX_ZIP_BYTES`.
-- Entry limit: 200,000 files per archive.
-- Uncompressed limit: the package maximum, read from the archive directory.
-- Compression-ratio guard: one entry that expands more than 1000 times and is larger than
-  64 MB is rejected as a possible archive bomb.
-- Unsafe paths (`..`, absolute paths, drive letters, control characters) are rejected.
-- Encrypted entries and unsupported compression methods are rejected.
+- Real format checks: file signatures are verified from the first bytes of the object.
+- ZIP archives: entry limit (200,000), directory guard, unsafe paths (`..`, absolute paths,
+  drive letters, control characters), encrypted entries and compression-ratio checks.
 - Only the manifest (2 MB) and the cover image (8 MB) are decompressed, by ranged read.
 - Each session belongs to one studio owner. The owner marker is stored in the object
   metadata and checked again at completion, so one creator cannot register another
   creator's object.
-- A finished session is idempotent: asking again returns the same game, it does not
-  create a second listing.
+- A finished session is idempotent: asking again returns the same game or media file.
+- When Cloud Storage returns a real error (quota, permission, bucket policy), the browser
+  shows that error instead of a size message.
 
-Storage is not unlimited. The real limits are the bucket quota, the project quota and the
-billing account limits of the Google Cloud project.
+Storage is not unlimited. The real limits are the bucket quota, the project quota, the
+Google Cloud Storage object limit (5 TiB per object) and the billing account limits of the
+Google Cloud project.

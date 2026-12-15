@@ -41,6 +41,21 @@ export interface ZipEntry {
   encrypted: boolean;
 }
 
+export interface ZipScanLimits {
+  maxEntries: number;
+  maxUncompressedBytes: number;
+  maxCentralDirectoryBytes: number;
+  maxEntryNameChars: number;
+  uncompressedLimitLabel?: string;
+}
+
+export const DEFAULT_ZIP_SCAN_LIMITS: ZipScanLimits = {
+  maxEntries: MAX_ZIP_ENTRIES,
+  maxUncompressedBytes: MAX_ZIP_UNCOMPRESSED_BYTES,
+  maxCentralDirectoryBytes: MAX_ZIP_CENTRAL_DIRECTORY_BYTES,
+  maxEntryNameChars: MAX_ZIP_ENTRY_NAME_CHARS,
+};
+
 export type ZipScanResult =
   | {ok: true; entries: ZipEntry[]; totalUncompressedBytes: number}
   | {ok: false; error: string};
@@ -50,7 +65,7 @@ export type ZipEntryReadResult = {ok: true; data: Buffer} | {ok: false; error: s
 function readBigUInt64(buffer: Buffer, offset: number): number {
   const value = buffer.readBigUInt64LE(offset);
   if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error('ZIP archive declares a size that is too large to handle.');
+    throw new Error('ZIP archive declares a size outside the supported 64-bit range.');
   }
   return Number(value);
 }
@@ -108,9 +123,10 @@ interface DirectoryLocation {
 
 async function locateCentralDirectory(
   reader: ZipRangeReader,
+  limits: ZipScanLimits,
 ): Promise<{ok: true; location: DirectoryLocation} | {ok: false; error: string}> {
   if (reader.size < EOCD_MIN_BYTES) {
-    return {ok: false, error: 'The file is too small to be a ZIP archive.'};
+    return {ok: false, error: 'This file is not a ZIP archive: it has no ZIP end record.'};
   }
   const tailLength = Math.min(reader.size, EOCD_SEARCH_BYTES);
   const tailStart = reader.size - tailLength;
@@ -152,16 +168,16 @@ async function locateCentralDirectory(
     directoryOffset = readBigUInt64(zip64Header, 48);
   }
 
-  if (entryCount > MAX_ZIP_ENTRIES) {
+  if (entryCount > limits.maxEntries) {
     return {
       ok: false,
-      error: `ZIP archive exceeds the ${MAX_ZIP_ENTRIES.toLocaleString('en-US')} file limit.`,
+      error: `ZIP archive exceeds the ${limits.maxEntries.toLocaleString('en-US')} file limit.`,
     };
   }
-  if (directorySize > MAX_ZIP_CENTRAL_DIRECTORY_BYTES) {
+  if (directorySize > limits.maxCentralDirectoryBytes) {
     return {
       ok: false,
-      error: 'ZIP archive directory is too large to inspect safely.',
+      error: 'ZIP archive directory exceeds the configured inspection guard.',
     };
   }
   if (directoryOffset + directorySize > reader.size) {
@@ -172,10 +188,13 @@ async function locateCentralDirectory(
 }
 
 // Reads and validates the archive directory without extracting file contents.
-export async function scanZipDirectory(reader: ZipRangeReader): Promise<ZipScanResult> {
+export async function scanZipDirectory(
+  reader: ZipRangeReader,
+  limits: ZipScanLimits = DEFAULT_ZIP_SCAN_LIMITS,
+): Promise<ZipScanResult> {
   let location: DirectoryLocation;
   try {
-    const located = await locateCentralDirectory(reader);
+    const located = await locateCentralDirectory(reader, limits);
     if (!located.ok) return located;
     location = located.location;
   } catch (err) {
@@ -212,8 +231,8 @@ export async function scanZipDirectory(reader: ZipRangeReader): Promise<ZipScanR
     }
 
     const rawName = directory.toString('utf8', nameStart, nameEnd);
-    if (rawName.length > MAX_ZIP_ENTRY_NAME_CHARS) {
-      return {ok: false, error: 'ZIP archive contains an entry name that is too long.'};
+    if (rawName.length > limits.maxEntryNameChars) {
+      return {ok: false, error: 'ZIP archive contains an entry name longer than the inspection guard.'};
     }
 
     const needsZip64 =
@@ -264,10 +283,13 @@ export async function scanZipDirectory(reader: ZipRangeReader): Promise<ZipScanR
         return {ok: false, error: 'ZIP archive entry points past the end of the file.'};
       }
       totalUncompressedBytes += sizeBytes;
-      if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      if (totalUncompressedBytes > limits.maxUncompressedBytes) {
+        const label = limits.uncompressedLimitLabel
+          ? ` of ${limits.uncompressedLimitLabel}`
+          : '';
         return {
           ok: false,
-          error: `ZIP uncompressed contents exceed the ${MAX_ZIP_UNCOMPRESSED_BYTES.toLocaleString('en-US')} byte limit.`,
+          error: `ZIP archive contents expand beyond the configured decompression-safety limit${label}.`,
         };
       }
       entries.push({
@@ -288,10 +310,10 @@ export async function scanZipDirectory(reader: ZipRangeReader): Promise<ZipScanR
   if (files.length === 0) {
     return {ok: false, error: 'ZIP archive contains no files.'};
   }
-  if (location.entryCount > MAX_ZIP_ENTRIES) {
+  if (location.entryCount > limits.maxEntries) {
     return {
       ok: false,
-      error: `ZIP archive exceeds the ${MAX_ZIP_ENTRIES.toLocaleString('en-US')} file limit.`,
+      error: `ZIP archive exceeds the ${limits.maxEntries.toLocaleString('en-US')} file limit.`,
     };
   }
 

@@ -1,4 +1,4 @@
-// End-to-end check for the direct-to-cloud game package upload.
+// End-to-end check for the universal direct-to-cloud upload.
 // Runs the real server against a local Cloud Storage emulator and drives the same
 // resumable PUT protocol that the browser uses.
 //
@@ -70,7 +70,7 @@ function objectResource(name, entry) {
 function storeObject(name, data, session) {
   const entry = {
     data,
-    contentType: session.contentType || 'application/zip',
+    contentType: session.contentType || 'application/octet-stream',
     metadata: session.metadata || {},
     generation: String(generationCounter++),
     crc32c: 'AAAAAA==',
@@ -102,7 +102,9 @@ const gcsServer = http.createServer(async (req, res) => {
     const uploadId = `sess-${sessionCounter++}`;
     sessions.set(uploadId, {
       name,
-      contentType: payload.contentType,
+      // Real Cloud Storage takes the type from X-Upload-Content-Type.
+      contentType:
+        req.headers['x-upload-content-type'] || payload.contentType || 'application/octet-stream',
       metadata: payload.metadata || {},
       received: Buffer.alloc(0),
       total: null,
@@ -236,20 +238,62 @@ const gcsServer = http.createServer(async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Helpers for the app and the browser protocol.
+// Test file builders. The PNG, WAV and ZIP files are real files, not headers only.
 // ---------------------------------------------------------------------------
-const PNG_ICON = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-  'base64',
-);
+function runPython(script, args) {
+  return execFileSync('python3', ['-c', script, ...args], {maxBuffer: 64 * 1024 * 1024});
+}
 
-function buildZip(entries) {
-  // Entries are written as text; the icon is written as base64 so Python can keep bytes.
+const PY_MAKE_PNG = `
+import os, random, struct, sys, zlib
+out, width, height, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+rng = random.Random(seed)
+raw = bytearray()
+row_bytes = width * 3
+for y in range(height):
+    raw.append(0)
+    raw.extend(rng.randbytes(row_bytes))
+def chunk(tag, data):
+    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+png = b'\\x89PNG\\r\\n\\x1a\\n'
+png += chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+png += chunk(b'IDAT', zlib.compress(bytes(raw), 6))
+png += chunk(b'IEND', b'')
+open(out, 'wb').write(png)
+`;
+
+function makePng(width, height, seed) {
+  const target = path.join(WORK_DIR, `img-${width}x${height}-${seed}.png`);
+  runPython(PY_MAKE_PNG, [target, String(width), String(height), String(seed)]);
+  return fs.readFileSync(target);
+}
+
+const PY_MAKE_WAV = `
+import random, sys, wave
+out, seconds, rate, channels, seed = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+rng = random.Random(seed)
+frames = int(seconds * rate)
+with wave.open(out, 'wb') as w:
+    w.setnchannels(channels)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    w.writeframes(rng.randbytes(frames * channels * 2))
+`;
+
+function makeWav(seconds, rate, channels, seed) {
+  const target = path.join(WORK_DIR, `audio-${seed}.wav`);
+  runPython(PY_MAKE_WAV, [target, String(seconds), String(rate), String(channels), String(seed)]);
+  return fs.readFileSync(target);
+}
+
+function makeZip(entries) {
   const target = path.join(WORK_DIR, `pkg-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`);
+  const specPath = `${target}.json`;
+  fs.writeFileSync(specPath, JSON.stringify(entries));
   const script = `
 import base64, json, sys, zipfile
 out = sys.argv[1]
-entries = json.loads(sys.argv[2])
+entries = json.load(open(sys.argv[2], encoding='utf-8'))
 with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED) as z:
     for item in entries:
         if item.get('base64'):
@@ -257,8 +301,42 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED) as z:
         else:
             z.writestr(item['name'], item['data'])
 `;
-  execFileSync('python3', ['-c', script, target, JSON.stringify(entries)]);
+  execFileSync('python3', ['-c', script, target, specPath], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  fs.rmSync(specPath, {force: true});
   return fs.readFileSync(target);
+}
+
+const PNG_ICON = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+function makeGlb() {
+  const json = Buffer.from(
+    JSON.stringify({
+      asset: {version: '2.0', generator: 'adventure-forge-test'},
+      scene: 0,
+      scenes: [{nodes: [0]}],
+      nodes: [{mesh: 0}],
+    }),
+    'utf8',
+  );
+  const padding = (4 - (json.length % 4)) % 4;
+  const chunkData = Buffer.concat([json, Buffer.alloc(padding, 0x20)]);
+  const header = Buffer.alloc(12);
+  header.write('glTF', 0, 'latin1');
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(12 + 8 + chunkData.length, 8);
+  const chunkHeader = Buffer.alloc(8);
+  chunkHeader.writeUInt32LE(chunkData.length, 0);
+  chunkHeader.writeUInt32LE(0x4e4f534a, 4); // JSON
+  return Buffer.concat([header, chunkHeader, chunkData]);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function waitForPort(port, timeoutMs = 60000) {
@@ -283,10 +361,6 @@ function waitForPort(port, timeoutMs = 60000) {
     };
     attempt();
   });
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function waitForClose(port, timeoutMs = 15000) {
@@ -351,11 +425,11 @@ async function login() {
   return cookie;
 }
 
-function putChunk(sessionUrl, buffer, start, end, total) {
+function putChunk(sessionUrl, buffer, start, end, total, contentType = 'application/octet-stream') {
   return fetch(sessionUrl, {
     method: 'PUT',
     headers: {
-      'Content-Type': 'application/zip',
+      'Content-Type': contentType,
       'Content-Range': `bytes ${start}-${end}/${total}`,
     },
     body: buffer.subarray(start, end + 1),
@@ -363,7 +437,7 @@ function putChunk(sessionUrl, buffer, start, end, total) {
 }
 
 async function initUpload(cookie, payload) {
-  const res = await fetch(`${APP_BASE}/api/studio/pwa-upload/init`, {
+  const res = await fetch(`${APP_BASE}/api/studio/files/init`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json', cookie},
     body: JSON.stringify(payload),
@@ -372,7 +446,7 @@ async function initUpload(cookie, payload) {
 }
 
 async function completeUpload(cookie, uploadId) {
-  const res = await fetch(`${APP_BASE}/api/studio/pwa-upload/complete`, {
+  const res = await fetch(`${APP_BASE}/api/studio/files/complete`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json', cookie},
     body: JSON.stringify({uploadId}),
@@ -380,12 +454,27 @@ async function completeUpload(cookie, uploadId) {
   return {status: res.status, body: await res.json()};
 }
 
+// Runs init -> PUT -> complete for one file the way the browser does.
 async function uploadWholeFile(cookie, payload, buffer) {
   const init = await initUpload(cookie, payload);
-  assert.equal(init.status, 201, `init failed: ${JSON.stringify(init.body)}`);
-  const res = await putChunk(init.body.sessionUrl, buffer, 0, buffer.length - 1, buffer.length);
-  assert.ok([200, 201].includes(res.status), `storage PUT failed: ${res.status}`);
-  return init.body;
+  return uploadWithInit(cookie, init, payload, buffer);
+}
+
+async function uploadWithInit(cookie, init, payload, buffer) {
+  if (init.status !== 201) return {init, complete: null};
+  const put = await putChunk(
+    init.body.sessionUrl,
+    buffer,
+    0,
+    buffer.length - 1,
+    buffer.length,
+    init.body.contentType,
+  );
+  if (![200, 201].includes(put.status)) {
+    return {init, complete: {status: put.status, body: await put.text()}};
+  }
+  const complete = await completeUpload(cookie, init.body.uploadId);
+  return {init, complete};
 }
 
 const results = [];
@@ -402,30 +491,30 @@ async function main() {
   fs.mkdirSync(WORK_DIR, {recursive: true});
   await new Promise((resolve) => gcsServer.listen(GCS_PORT, '127.0.0.1', resolve));
 
-  const app = startApp({STUDIO_MIN_ZIP_BYTES: '64'});
+  const app = startApp();
   await waitForPort(APP_PORT);
   const cookie = await login();
 
-  // 1. Full upload with an interrupted transfer that resumes from the last byte.
+  // 1. ZIP game package with an interrupted transfer that resumes from the last byte.
   {
-    const zip = buildZip([
+    const zip = makeZip([
       {name: 'index.html', data: '<html><head><link rel="manifest" href="manifest.json"></head><body>Game</body></html>'},
       {name: 'manifest.json', data: JSON.stringify({name: 'Resume Test Game', description: 'Uploaded directly'})},
       {name: 'icons/icon-192.png', data: PNG_ICON.toString('base64'), base64: true},
       {name: 'js/game.js', data: 'console.log("play");'},
     ]);
-    const payload = {
+    const init = await initUpload(cookie, {
       filename: 'Resume Test Game.zip',
       sizeBytes: zip.length,
+      kind: 'package',
       title: 'Resume Test Game',
       publish: true,
-    };
-    const init = await initUpload(cookie, payload);
+    });
     assert.equal(init.status, 201, JSON.stringify(init.body));
     const sessionUrl = init.body.sessionUrl;
     const mid = Math.floor(zip.length / 2);
 
-    const first = await putChunk(sessionUrl, zip, 0, mid - 1, zip.length);
+    const first = await putChunk(sessionUrl, zip, 0, mid - 1, zip.length, init.body.contentType);
     assert.equal(first.status, 308, `first chunk: ${first.status}`);
 
     const status = await fetch(sessionUrl, {
@@ -438,11 +527,12 @@ async function main() {
     const offset = Number(/bytes=0-(\d+)/.exec(range)[1]) + 1;
     assert.equal(offset, mid, 'resume offset does not match the uploaded bytes');
 
-    const second = await putChunk(sessionUrl, zip, offset, zip.length - 1, zip.length);
+    const second = await putChunk(sessionUrl, zip, offset, zip.length - 1, zip.length, init.body.contentType);
     assert.ok([200, 201].includes(second.status), `second chunk: ${second.status}`);
 
     const done = await completeUpload(cookie, init.body.uploadId);
     assert.equal(done.status, 201, JSON.stringify(done.body));
+    assert.equal(done.body.kind, 'package');
     const game = done.body.game;
     assert.equal(game.title, 'Resume Test Game');
     assert.equal(game.status, 'published');
@@ -452,11 +542,10 @@ async function main() {
     );
     assert.ok(objects.has(game.gcsObjectKey), 'release object is missing from the bucket');
     assert.ok(!objects.has(init.body.objectKey), 'incoming object was not moved');
-    assert.equal(game.coverImage.startsWith('/uploads/'), true, 'cover image was not extracted');
     assert.ok(done.body.pwaBundle.manifestFound, 'manifest was not detected');
     assert.ok(done.body.upload.crc32c && done.body.upload.md5Hash, 'checksums were not recorded');
     assert.equal(game.packageCrc32c, done.body.upload.crc32c);
-    pass('resumable upload with resume from the last accepted byte', `${zip.length} bytes, 2 chunks`);
+    pass('ZIP game package with resumable upload', `${zip.length} bytes, 2 chunks`);
 
     const cover = await fetch(`${APP_BASE}${game.coverImage}`);
     const coverBytes = Buffer.from(await cover.arrayBuffer());
@@ -495,70 +584,254 @@ async function main() {
     pass('release archive is not served as public media');
   }
 
-  // 2. Not a ZIP.
+  // 2. Very small valid image (67 bytes) — no minimum size.
   {
-    const blob = crypto.randomBytes(4096);
-    const init = await initUpload(cookie, {
-      filename: 'not-a-zip.zip',
-      sizeBytes: blob.length,
-      title: 'Not A Zip',
-    });
-    assert.equal(init.status, 201, JSON.stringify(init.body));
-    const put = await putChunk(init.body.sessionUrl, blob, 0, blob.length - 1, blob.length);
-    assert.ok([200, 201].includes(put.status));
-    const done = await completeUpload(cookie, init.body.uploadId);
-    assert.equal(done.status, 400, JSON.stringify(done.body));
-    assert.match(done.body.error, /ZIP/i);
-    assert.ok(!objects.has(init.body.objectKey), 'rejected object was not removed');
-    pass('non-ZIP upload is rejected and removed', done.body.error);
+    const png = PNG_ICON;
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'tiny-icon.png', sizeBytes: png.length, kind: 'media'},
+      png,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.kind, 'media');
+    assert.match(out.complete.body.asset.url, /^\/uploads\/.+\.png$/);
+    assert.equal(out.complete.body.asset.sizeBytes, png.length);
+    const served = await fetch(`${APP_BASE}${out.complete.body.asset.url}`);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers.get('content-type'), 'image/png');
+    assert.ok(Buffer.from(await served.arrayBuffer()).equals(png));
+    pass('very small valid PNG is accepted', `${png.length} bytes`);
   }
 
-  // 3. Path traversal inside the archive.
+  // 3. Normal-sized image.
   {
-    const zip = buildZip([
+    const png = makePng(256, 256, 7);
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'cover.png', sizeBytes: png.length, kind: 'media'},
+      png,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    const served = await fetch(`${APP_BASE}${out.complete.body.asset.url}`);
+    assert.equal(served.status, 200);
+    assert.ok(Buffer.from(await served.arrayBuffer()).equals(png));
+    pass('normal-sized PNG is accepted', `${Math.round(png.length / 1024)} KB`);
+  }
+
+  // 4. Large image.
+  {
+    const png = makePng(1024, 1024, 11);
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'banner.png', sizeBytes: png.length, kind: 'media'},
+      png,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(objects.get(out.complete.body.asset.gcsObjectKey).data.length, png.length);
+    pass('large PNG is accepted', `${(png.length / 1024 / 1024).toFixed(2)} MB`);
+  }
+
+  // 5. Small audio file.
+  {
+    const wav = makeWav(0.05, 8000, 1, 3);
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'blip.wav', sizeBytes: wav.length, kind: 'media'},
+      wav,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.asset.contentType, 'audio/wav');
+    pass('small WAV audio is accepted', `${wav.length} bytes`);
+  }
+
+  // 6. Larger audio file.
+  {
+    const wav = makeWav(4, 44100, 2, 9);
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'theme.wav', sizeBytes: wav.length, kind: 'media'},
+      wav,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.asset.sizeBytes, wav.length);
+    pass('larger WAV audio is accepted', `${(wav.length / 1024 / 1024).toFixed(2)} MB`);
+  }
+
+  // 7. HTML game file as the game package (no ZIP required).
+  {
+    const html = Buffer.from(
+      '<!doctype html><html><head><title>HTML Game</title></head><body><canvas id="game"></canvas><script src="game.js"></script></body></html>',
+      'utf8',
+    );
+    const out = await uploadWholeFile(
+      cookie,
+      {
+        filename: 'index.html',
+        sizeBytes: html.length,
+        kind: 'package',
+        title: 'HTML Game',
+        publish: true,
+      },
+      html,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.kind, 'package');
+    assert.equal(out.complete.body.pwaBundle.entryFile, 'index.html');
+    assert.equal(out.complete.body.pwaBundle.fileCount, 1);
+    assert.ok(String(out.complete.body.game.gcsObjectKey).startsWith('adventure-forge/releases/'));
+    pass('HTML game file is accepted as a game package', `${html.length} bytes`);
+  }
+
+  // 8. 3D model (GLB) as a game file.
+  {
+    const glb = makeGlb();
+    const out = await uploadWholeFile(
+      cookie,
+      {
+        filename: 'hero.glb',
+        sizeBytes: glb.length,
+        kind: 'package',
+        title: 'GLB Model Game',
+      },
+      glb,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.pwaBundle.fileCount, 1);
+    assert.match(out.complete.body.game.downloadFormatLabel, /GLB/);
+    pass('GLB 3D model is accepted', `${glb.length} bytes`);
+  }
+
+  // 9. Larger game package.
+  {
+    const zip = makeZip([
+      {name: 'index.html', data: '<html><body><script src="bundle.js"></script></body></html>'},
+      {name: 'bundle.js', data: 'x'.repeat(2 * 1024 * 1024)},
+    ]);
+    const out = await uploadWholeFile(
+      cookie,
+      {
+        filename: 'Large Game.zip',
+        sizeBytes: zip.length,
+        kind: 'package',
+        title: 'Large Game',
+      },
+      zip,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.pwaBundle.fileCount, 2);
+    pass('larger ZIP game package is accepted', `${(zip.length / 1024 / 1024).toFixed(2)} MB`);
+  }
+
+  // 10. Size policy: no minimum and no maximum from the application.
+  {
+    const png = PNG_ICON;
+    const tiny = await initUpload(cookie, {
+      filename: 'tiny.png',
+      sizeBytes: png.length,
+      kind: 'media',
+    });
+    assert.equal(tiny.status, 201, JSON.stringify(tiny.body));
+
+    const huge = await initUpload(cookie, {
+      filename: 'big-game.zip',
+      sizeBytes: 500 * 1024 ** 3,
+      kind: 'package',
+      title: 'Huge Game',
+    });
+    assert.equal(huge.status, 201, JSON.stringify(huge.body));
+    pass('no application minimum or maximum file size', '67 B and 500 GB sessions opened');
+  }
+
+  // 11. Unsupported and mismatched types are rejected for the right reason.
+  {
+    const exe = await initUpload(cookie, {
+      filename: 'setup.exe',
+      sizeBytes: 4096,
+      kind: 'package',
+    });
+    assert.equal(exe.status, 400);
+    assert.equal(exe.body.code, 'UNSUPPORTED_FILE_TYPE');
+
+    const htmlAsMedia = await initUpload(cookie, {
+      filename: 'page.html',
+      sizeBytes: 4096,
+      kind: 'media',
+    });
+    assert.equal(htmlAsMedia.status, 400);
+    assert.equal(htmlAsMedia.body.code, 'UNSUPPORTED_MEDIA_TYPE');
+
+    const empty = await initUpload(cookie, {
+      filename: 'empty.png',
+      sizeBytes: 0,
+      kind: 'media',
+    });
+    assert.equal(empty.status, 400);
+    assert.equal(empty.body.code, 'EMPTY_FILE');
+    pass('unsupported types, media rules and empty files are rejected clearly');
+  }
+
+  // 12. Spoofed file content: a .png that is not a PNG.
+  {
+    const fake = Buffer.from('this is plain text, not a png image', 'utf8');
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'cover.png', sizeBytes: fake.length, kind: 'media'},
+      fake,
+    );
+    assert.equal(out.complete.status, 400, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.code, 'FILE_CONTENT_REJECTED');
+    assert.match(out.complete.body.error, /PNG header/i);
+    assert.ok(!objects.has(out.init.body.objectKey), 'rejected object was not removed');
+    pass('spoofed image content is rejected by signature', out.complete.body.error);
+  }
+
+  // 13. Path traversal inside a ZIP.
+  {
+    const zip = makeZip([
       {name: 'index.html', data: '<html>ok</html>'},
       {name: '../escape.html', data: 'bad'},
     ]);
-    const init = await initUpload(cookie, {
-      filename: 'traversal.zip',
-      sizeBytes: zip.length,
-      title: 'Traversal',
-    });
-    assert.equal(init.status, 201, JSON.stringify(init.body));
-    await putChunk(init.body.sessionUrl, zip, 0, zip.length - 1, zip.length);
-    const done = await completeUpload(cookie, init.body.uploadId);
-    assert.equal(done.status, 400, JSON.stringify(done.body));
-    assert.match(done.body.error, /Unsafe path/i);
-    assert.ok(!objects.has(init.body.objectKey), 'unsafe archive was not removed');
-    pass('archive with path traversal is rejected', done.body.error);
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'traversal.zip', sizeBytes: zip.length, kind: 'package', title: 'Traversal'},
+      zip,
+    );
+    assert.equal(out.complete.status, 400, JSON.stringify(out.complete.body));
+    assert.match(out.complete.body.error, /Unsafe path/i);
+    assert.ok(!objects.has(out.init.body.objectKey), 'unsafe archive was not removed');
+    pass('archive with path traversal is rejected', out.complete.body.error);
   }
 
-  // 4. Declared size does not match the stored object.
+  // 14. Declared size does not match the stored object.
   {
-    const zip = buildZip([{name: 'index.html', data: '<html>size</html>'}]);
-    const init = await initUpload(cookie, {
-      filename: 'size-mismatch.zip',
-      sizeBytes: zip.length + 32,
-      title: 'Size Mismatch',
-    });
-    assert.equal(init.status, 201, JSON.stringify(init.body));
-    await putChunk(init.body.sessionUrl, zip, 0, zip.length - 1, zip.length);
-    const done = await completeUpload(cookie, init.body.uploadId);
-    assert.equal(done.status, 409, JSON.stringify(done.body));
-    assert.equal(done.body.code, 'UPLOAD_SIZE_MISMATCH');
-    pass('size mismatch is rejected', done.body.error);
+    const zip = makeZip([{name: 'index.html', data: '<html>size</html>'}]);
+    const out = await uploadWholeFile(
+      cookie,
+      {
+        filename: 'size-mismatch.zip',
+        sizeBytes: zip.length + 32,
+        kind: 'package',
+        title: 'Size Mismatch',
+      },
+      zip,
+    );
+    assert.equal(out.complete.status, 409, JSON.stringify(out.complete.body));
+    assert.equal(out.complete.body.code, 'UPLOAD_SIZE_MISMATCH');
+    assert.match(out.complete.body.error, /expected/i);
+    pass('size mismatch between session and object is rejected');
   }
 
-  // 5. Another studio owner cannot register the object.
+  // 15. Another studio owner cannot register the object.
   {
-    const zip = buildZip([{name: 'index.html', data: '<html>owner</html>'}]);
+    const zip = makeZip([{name: 'index.html', data: '<html>owner</html>'}]);
     const init = await initUpload(cookie, {
       filename: 'owner-check.zip',
       sizeBytes: zip.length,
+      kind: 'package',
       title: 'Owner Check',
     });
     assert.equal(init.status, 201, JSON.stringify(init.body));
-    await putChunk(init.body.sessionUrl, zip, 0, zip.length - 1, zip.length);
+    await putChunk(init.body.sessionUrl, zip, 0, zip.length - 1, zip.length, init.body.contentType);
     const stored = objects.get(init.body.objectKey);
     stored.metadata = {...stored.metadata, studioOwner: 'someone-else'};
     const done = await completeUpload(cookie, init.body.uploadId);
@@ -567,85 +840,34 @@ async function main() {
     pass('object owned by another studio cannot be registered');
   }
 
-  // 6. Size policy and limits.
+  // 16. Media is served through the public media route only.
   {
-    const tooSmall = await initUpload(cookie, {
-      filename: 'tiny.zip',
-      sizeBytes: 10,
-      title: 'Tiny',
-    });
-    assert.equal(tooSmall.status, 400);
-    assert.match(tooSmall.body.error, /too small/i);
-
-    const tooBig = await initUpload(cookie, {
-      filename: 'huge.zip',
-      sizeBytes: 30 * 1024 ** 4,
-      title: 'Huge',
-    });
-    assert.equal(tooBig.status, 413);
-    assert.match(tooBig.body.error, /too large/i);
-
-    const badName = await initUpload(cookie, {
-      filename: 'game.exe',
-      sizeBytes: 4096,
-      title: 'Bad Name',
-    });
-    assert.equal(badName.status, 400);
-    pass('size policy and filename checks', 'min, max, extension');
-  }
-
-  // 7. Large sizes are accepted by policy (no transfer needed).
-  {
-    const big = await initUpload(cookie, {
-      filename: 'big-game.zip',
-      sizeBytes: 20 * 1024 ** 4,
-      title: 'Big Game',
-    });
-    assert.equal(big.status, 201, JSON.stringify(big.body));
-    assert.equal(big.body.policy.maxBytes, 25 * 1024 ** 4);
-    const stored = objects.get(big.body.objectKey);
-    assert.equal(stored, undefined);
-    pass('20 TB package is accepted by the upload policy');
+    const html = Buffer.from('<!doctype html><html><body>x</body></html>', 'utf8');
+    const out = await uploadWholeFile(
+      cookie,
+      {filename: 'page.html', sizeBytes: html.length, kind: 'package', title: 'Page Game'},
+      html,
+    );
+    assert.equal(out.complete.status, 201, JSON.stringify(out.complete.body));
+    const key = out.complete.body.game.gcsObjectKey;
+    const served = await fetch(`${APP_BASE}/uploads/${path.basename(key)}`);
+    assert.equal(served.status, 403, 'HTML package was served from the public media route');
+    pass('HTML game file stays private, not served as public media');
   }
 
   app.kill('SIGTERM');
   await waitForClose(APP_PORT);
   await sleep(300);
 
-  // 8. Default policy: 500 MB minimum, 25 TB maximum.
+  // 17. Missing Cloud Storage: clear error, no local fallback.
   {
-    const strictApp = startApp({STUDIO_MIN_ZIP_BYTES: ''});
-    await waitForPort(APP_PORT);
-    const strictCookie = await login();
-    const small = await initUpload(strictCookie, {
-      filename: 'small.zip',
-      sizeBytes: 300 * 1024 * 1024,
-      title: 'Small',
-    });
-    assert.equal(small.status, 400);
-    assert.match(small.body.error, /500 MB/);
-    const exactMin = await initUpload(strictCookie, {
-      filename: 'min.zip',
-      sizeBytes: 500 * 1024 * 1024,
-      title: 'Minimum',
-    });
-    assert.equal(exactMin.status, 201, JSON.stringify(exactMin.body));
-    assert.equal(exactMin.body.policy.minLabel, '500 MB');
-    strictApp.kill('SIGTERM');
-    await waitForClose(APP_PORT);
-    await sleep(300);
-    pass('default policy keeps the 500 MB minimum and 25 TB maximum');
-  }
-
-  // 9. No cloud storage: the upload refuses, it does not fall back to local disk.
-  {
-    const noCloudApp = startApp({GCS_BUCKET_NAME: '', STUDIO_MIN_ZIP_BYTES: '64'});
+    const noCloudApp = startApp({GCS_BUCKET_NAME: ''});
     await waitForPort(APP_PORT);
     const noCloudCookie = await login();
     const blocked = await initUpload(noCloudCookie, {
-      filename: 'game.zip',
-      sizeBytes: 4096,
-      title: 'No Cloud',
+      filename: 'game.png',
+      sizeBytes: 67,
+      kind: 'media',
     });
     assert.equal(blocked.status, 503);
     assert.equal(blocked.body.code, 'GCS_UPLOAD_UNAVAILABLE');

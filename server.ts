@@ -29,37 +29,28 @@ import {
   normalizeGameCategory,
 } from './shared/types.ts';
 import {
+  FILE_SIGNATURE_SAMPLE_BYTES,
   MAX_PACKAGE_COVER_BYTES,
-  MAX_ZIP_BYTES,
-  MAX_ZIP_ENTRIES,
-  MAX_ZIP_LABEL,
-  MAX_ZIP_UNCOMPRESSED_BYTES,
-  MIN_ZIP_BYTES,
-  MIN_ZIP_LABEL,
   formatZipBytes,
-  zipSizeError,
 } from './shared/uploadLimits.ts';
-import {
-  PACKAGE_COVER_EXTENSIONS,
-  packageCoverContentType,
-  pickPackageCoverEntry,
-  pickPackageEntryFile,
-} from './shared/packageScan.ts';
+import {packageCoverContentType} from './shared/packageScan.ts';
 import {DIRECT_UPLOAD_COMPLETE_PATH, DIRECT_UPLOAD_INIT_PATH} from './shared/uploadProtocol.ts';
+import {getUploadType, isPublicMediaType, uploadTypeSummary} from './shared/uploadTypes.ts';
 import {
-  createPackageUploadSession,
-  discardPackageUpload,
-  findPackageUploadSession,
-  getPackageUploadPolicy,
+  createUploadSession,
+  discardUploadSession,
+  findUploadSession,
   inspectUploadedPackage,
   isSafeIncomingKey,
-  markPackageUploadCompleted,
+  markUploadSessionCompletedAsset,
+  markUploadSessionCompletedGame,
+  moveMediaToPublic,
   movePackageToRelease,
-  pruneExpiredPackageUploads,
-  sanitizePackageFilename,
-  validatePackageSize,
+  pruneExpiredUploadSessions,
+  sanitizeUploadFilename,
   writePackageCoverToDisk,
 } from './server/packageIntake.ts';
+import {checkFileSignature} from './server/fileSignature.ts';
 import {
   computeSha256Hex,
   exportIndependentBackup,
@@ -89,9 +80,6 @@ const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 
-// Game package size policy (500 MB to 25 TB) lives in shared/uploadLimits.ts.
-// Upload bodies stream to disk, so the limit comes from disk and storage space, not memory.
-const ZIP_TEMP_DIR = path.join(DATA_DIR, 'tmp');
 
 const OWNER_COOKIE_NAME = 'af_owner_session';
 
@@ -695,6 +683,7 @@ function upsertGameFromPackage(params: {
   storageProviderLabel: string;
   packageCrc32c: string;
   packageMd5Hash: string;
+  downloadFormatLabel?: string;
 }): {game: StudioGameRecord} {
   const store = loadStore();
   const existingIdx = params.gameId
@@ -735,7 +724,8 @@ function upsertGameFromPackage(params: {
         'Google Cloud Storage',
       downloadPlatforms: Array.isArray(existing.downloadPlatforms) ? existing.downloadPlatforms : [],
       testedInstallPlatforms: sanitizeTestedInstallPlatforms(existing.testedInstallPlatforms),
-      downloadFormatLabel: existing.downloadFormatLabel || 'PWA / Standalone ZIP (.zip)',
+      downloadFormatLabel:
+        existing.downloadFormatLabel || params.downloadFormatLabel || 'PWA / Standalone ZIP (.zip)',
       pwaBundle: params.bundleInfo,
       hasDownloadPackage: true,
       updatedAt: new Date().toISOString(),
@@ -777,7 +767,11 @@ function upsertGameFromPackage(params: {
     packageMd5Hash: params.packageMd5Hash,
     downloadPlatforms: [],
     testedInstallPlatforms: [],
-    downloadFormatLabel: 'PWA / Standalone ZIP (.zip)',
+    downloadFormatLabel:
+      params.downloadFormatLabel ||
+      (params.filename.toLowerCase().endsWith('.zip')
+        ? 'PWA / Standalone ZIP (.zip)'
+        : `Game file (${path.extname(params.filename).toLowerCase()})`),
     hasPayhipConfig: false,
     hasDownloadPackage: true,
     pwaBundle: params.bundleInfo,
@@ -786,97 +780,6 @@ function upsertGameFromPackage(params: {
   store.games.unshift(created);
   saveStore(store);
   return {game: created};
-}
-
-function readFirstBytes(filePath: string, count: number): Buffer {
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(count);
-    const read = fs.readSync(fd, buffer, 0, count, 0);
-    return buffer.subarray(0, read);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function computeFileSha256(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolve(hash.digest('hex')));
-    stream.on('error', reject);
-  });
-}
-
-// Streams a ZIP upload to a temp file and stops it as soon as it passes the size limit,
-// so a 500 MB to 25 TB package never has to fit in memory.
-function receiveZipUploadToTempFile(
-  req: Request,
-  res: Response,
-): Promise<{tempPath: string; sizeBytes: number} | null> {
-  return new Promise((resolve) => {
-    const declaredLength = Number(req.headers['content-length'] ?? 0);
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_ZIP_BYTES) {
-      res.status(413).json({error: `ZIP package is too large. Maximum size is ${MAX_ZIP_LABEL}.`});
-      resolve(null);
-      return;
-    }
-    if (Number.isFinite(declaredLength) && declaredLength > 0 && declaredLength < MIN_ZIP_BYTES) {
-      res
-        .status(400)
-        .json({error: `ZIP package is too small. Minimum size is ${MIN_ZIP_LABEL}.`});
-      resolve(null);
-      return;
-    }
-    if (!fs.existsSync(ZIP_TEMP_DIR)) {
-      fs.mkdirSync(ZIP_TEMP_DIR, {recursive: true});
-    }
-    const tempPath = path.join(
-      ZIP_TEMP_DIR,
-      `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`,
-    );
-    const out = fs.createWriteStream(tempPath);
-    let sizeBytes = 0;
-    let settled = false;
-
-    const fail = (status: number, error: string) => {
-      if (settled) return;
-      settled = true;
-      req.unpipe(out);
-      out.destroy();
-      fs.rmSync(tempPath, {force: true});
-      if (!res.headersSent) {
-        res.status(status).json({error});
-      }
-      resolve(null);
-    };
-
-    req.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      sizeBytes += chunk.length;
-      if (sizeBytes > MAX_ZIP_BYTES) {
-        fail(413, `ZIP package is too large. Maximum size is ${MAX_ZIP_LABEL}.`);
-      }
-    });
-    req.on('aborted', () => fail(400, 'ZIP upload was aborted before it finished.'));
-    req.on('error', () => fail(400, 'ZIP upload failed while reading the request body.'));
-    out.on('error', () => fail(500, 'Failed to store the ZIP upload on disk.'));
-    out.on('finish', () => {
-      if (settled) return;
-      settled = true;
-      const sizeError = zipSizeError(sizeBytes);
-      if (sizeError) {
-        fs.rmSync(tempPath, {force: true});
-        res.status(sizeBytes > MAX_ZIP_BYTES ? 413 : 400).json({error: sizeError});
-        resolve(null);
-        return;
-      }
-      resolve({tempPath, sizeBytes});
-    });
-
-    req.pipe(out);
-  });
 }
 
 function writeAtomicJsonFile(targetPath: string, data: unknown) {
@@ -1893,27 +1796,58 @@ async function startServer() {
     }),
   );
 
-  // Serve studio-uploaded non-executable media previews safely
-  app.get('/uploads/:filename', (req, res) => {
+  // Serve storefront media. Only image, audio and video files are public here.
+  // HTML, JavaScript and other active content stays private because it would run on the
+  // storefront origin. Local files win; otherwise the private GCS media object is served.
+  app.get('/uploads/:filename', async (req, res) => {
     const rawName = path.basename(req.params.filename || '');
     if (!rawName || rawName.includes('..')) {
       res.status(400).json({error: 'Invalid file name'});
       return;
     }
-    if (path.extname(rawName).toLowerCase() === '.zip') {
+    const ext = path.extname(rawName).toLowerCase();
+    if (ext === '.zip') {
       res.status(403).json({
         error: 'Private release archives require authorized customer purchase verification.',
         code: 'PRIVATE_ARCHIVE_PROTECTED',
       });
       return;
     }
-    const resolved = path.resolve(UPLOADS_DIR, rawName);
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({error: 'File not found'});
+    if (!isPublicMediaType(ext)) {
+      res.status(403).json({
+        error: 'Only storefront images, audio and video can be served from this route.',
+        code: 'PUBLIC_MEDIA_ONLY',
+      });
       return;
     }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.sendFile(resolved);
+    const resolved = path.resolve(UPLOADS_DIR, rawName);
+    if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(resolved);
+      return;
+    }
+    const gcsCfg = getGcsConfig();
+    if (gcsCfg.configured) {
+      const delivery = await getGcsDownloadDelivery({
+        objectKey: normalizeGcsKey(gcsCfg.prefix, 'media', rawName),
+        downloadName: rawName,
+        inline: true,
+      });
+      if (delivery.mode === 'signed_url') {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.redirect(302, delivery.url);
+        return;
+      }
+      if (delivery.mode === 'stream') {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', delivery.contentType || 'application/octet-stream');
+        if (delivery.sizeBytes) res.setHeader('Content-Length', String(delivery.sizeBytes));
+        delivery.stream.pipe(res);
+        return;
+      }
+    }
+    res.status(404).json({error: 'File not found'});
   });
 
   // Public integration readiness summary (booleans only, never secrets)
@@ -3997,363 +3931,9 @@ async function startServer() {
     });
   });
 
-  app.post('/api/studio/upload', requireStudioAuth, async (req, res) => {
-    const filenameRaw = typeof req.body?.filename === 'string' ? req.body.filename : '';
-    const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
-    const ext = path.extname(filenameRaw).toLowerCase();
-    const allowedExts = new Set(['.jpg', '.jpeg', '.png', '.webp', '.mp4', '.webm', '.zip']);
-    if (!allowedExts.has(ext)) {
-      res.status(400).json({
-        error: 'Unsupported file type. Allowed: JPG, PNG, WEBP, MP4, WEBM, ZIP.',
-      });
-      return;
-    }
-    const cleanBase64 = dataBase64.includes(',') ? dataBase64.split(',')[1] || '' : dataBase64;
-    const buffer = Buffer.from(cleanBase64, 'base64');
-    if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
-      res.status(400).json({error: 'File must be between 1 byte and 10 MB.'});
-      return;
-    }
-    ensureStorageDirs();
-    const safeName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
-    const target = path.resolve(UPLOADS_DIR, safeName);
-    if (!target.startsWith(UPLOADS_DIR + path.sep)) {
-      res.status(400).json({error: 'Invalid upload destination.'});
-      return;
-    }
-    fs.writeFileSync(target, buffer);
-
-    const sha256 = computeSha256Hex(buffer);
-    const gcsCfg = getGcsConfig();
-    let gcsObjectKey = '';
-    if (gcsCfg.configured) {
-      const folder = ext === '.zip' ? 'releases' : 'media';
-      const candidateKey = normalizeGcsKey(gcsCfg.prefix, folder, safeName);
-      const contentType =
-        ext === '.zip'
-          ? 'application/zip'
-          : ext === '.png'
-            ? 'image/png'
-            : ext === '.webp'
-              ? 'image/webp'
-              : ext === '.mp4'
-                ? 'video/mp4'
-                : ext === '.webm'
-                  ? 'video/webm'
-                  : 'image/jpeg';
-      const gcsRes = await uploadObjectToGcs({
-        objectKey: candidateKey,
-        buffer,
-        contentType,
-      });
-      if (gcsRes.uploaded) {
-        gcsObjectKey = gcsRes.objectKey;
-      }
-    }
-
-    res.status(201).json({
-      url: `/uploads/${safeName}`,
-      originalName: path.basename(filenameRaw),
-      sizeBytes: buffer.length,
-      sha256,
-      gcsObjectKey: gcsObjectKey || undefined,
-    });
-  });
-
-  // Strict Download-Only PWA ZIP Packaging: inspects manifest & entry HTML metadata in memory,
-  // stores the downloadable .zip archive privately (GCS when configured + local .data/uploads/ fallback), and NEVER hosts/serves playable HTML.
-  app.post(
-    '/api/studio/pwa-zip',
-    requireStudioAuth,
-    async (req, res) => {
-      const received = await receiveZipUploadToTempFile(req, res);
-      if (!received) return;
-      let tempPath: string = received.tempPath;
-      const zipBytes = received.sizeBytes;
-      res.on('close', () => {
-        if (tempPath) fs.rmSync(tempPath, {force: true});
-      });
-      const headerBytes = readFirstBytes(tempPath, 2);
-      if (headerBytes.length < 2 || headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b) {
-        res.status(400).json({error: 'Invalid ZIP archive header.'});
-        return;
-      }
-
-      const rawFilename = path.basename(
-        String(req.headers['x-filename'] || 'game-pwa.zip').replace(/[^a-zA-Z0-9._-]/g, '-'),
-      );
-      const requestedGameId = String(req.headers['x-game-id'] || '').trim();
-      const publishNow = String(req.headers['x-publish'] || '').toLowerCase() === 'true';
-      const requestedTitle = decodeURIComponent(String(req.headers['x-game-title'] || '')).trim();
-      const requestedExternalPath = sanitizeExternalStoragePath(
-        decodeURIComponent(String(req.headers['x-external-storage-path'] || '')),
-      );
-
-      let zip: AdmZip;
-      try {
-        zip = new AdmZip(tempPath);
-      } catch {
-        res.status(400).json({error: 'Unable to parse ZIP archive.'});
-        return;
-      }
-
-      const rawEntries = zip.getEntries().filter((entry) => {
-        if (entry.isDirectory) return false;
-        const norm = entry.entryName.replace(/\\/g, '/');
-        if (norm.startsWith('__MACOSX/') || norm.endsWith('/.DS_Store') || norm === '.DS_Store') {
-          return false;
-        }
-        return true;
-      });
-
-      if (rawEntries.length === 0) {
-        res.status(400).json({error: 'ZIP archive contains no files.'});
-        return;
-      }
-      if (rawEntries.length > MAX_ZIP_ENTRIES) {
-        res.status(400).json({
-          error: `ZIP archive exceeds the ${MAX_ZIP_ENTRIES.toLocaleString('en-US')} file limit.`,
-        });
-        return;
-      }
-
-      let totalUncompressed = 0;
-      const htmlCandidates: string[] = [];
-      const archiveEntries = new Map<string, (typeof rawEntries)[number]>();
-      let manifestData: {
-        name?: string;
-        short_name?: string;
-        description?: string;
-        icons?: Array<{src?: string; sizes?: string; type?: string}>;
-      } | null = null;
-      let manifestFound = false;
-
-      try {
-        for (const entry of rawEntries) {
-          const rel = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
-          if (!rel || rel.includes('..') || path.isAbsolute(rel)) {
-            throw new Error(`Unsafe path detected in ZIP: ${entry.entryName}`);
-          }
-          totalUncompressed += entry.header.size;
-          if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
-            throw new Error(`ZIP uncompressed contents exceed the ${MAX_ZIP_LABEL} limit.`);
-          }
-          archiveEntries.set(rel, entry);
-          const lowerRel = rel.toLowerCase();
-          if (lowerRel.endsWith('.html') || lowerRel.endsWith('.htm')) {
-            htmlCandidates.push(rel);
-          }
-          if (
-            (lowerRel.endsWith('/manifest.webmanifest') ||
-              lowerRel.endsWith('/manifest.json') ||
-              lowerRel === 'manifest.webmanifest' ||
-              lowerRel === 'manifest.json') &&
-            !manifestFound
-          ) {
-            try {
-              manifestData = JSON.parse(entry.getData().toString('utf8')) as {
-                name?: string;
-                short_name?: string;
-                description?: string;
-              };
-              manifestFound = true;
-            } catch {
-              // Ignore malformed manifest JSON
-            }
-          }
-        }
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'Failed to inspect PWA ZIP archive.',
-        });
-        return;
-      }
-
-      htmlCandidates.sort((a, b) => {
-        const aIsIdx = path.basename(a).toLowerCase() === 'index.html' ? 0 : 1;
-        const bIsIdx = path.basename(b).toLowerCase() === 'index.html' ? 0 : 1;
-        if (aIsIdx !== bIsIdx) return aIsIdx - bIsIdx;
-        return a.split('/').length - b.split('/').length;
-      });
-      const entryFile = htmlCandidates[0] || '';
-
-      // Use the cover art that the package already carries, so a new game never shows a blank icon.
-      const coverEntryName = pickPackageCoverEntry(
-        Array.from(archiveEntries.keys()),
-        manifestData?.icons,
-      );
-      let packageCoverUrl = '';
-      const coverEntry = coverEntryName ? archiveEntries.get(coverEntryName) : undefined;
-      if (coverEntry && !coverEntry.isDirectory) {
-        try {
-          const coverData = coverEntry.getData();
-          if (coverData.length > 0 && coverData.length <= MAX_PACKAGE_COVER_BYTES) {
-            ensureStorageDirs();
-            const coverExt = PACKAGE_COVER_EXTENSIONS.has(
-              path.extname(coverEntryName || '').toLowerCase(),
-            )
-              ? path.extname(coverEntryName || '').toLowerCase()
-              : '.png';
-            const coverFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${coverExt}`;
-            const coverPath = path.resolve(UPLOADS_DIR, coverFileName);
-            if (coverPath.startsWith(UPLOADS_DIR + path.sep)) {
-              fs.writeFileSync(coverPath, coverData);
-              packageCoverUrl = `/uploads/${coverFileName}`;
-              const coverGcsCfg = getGcsConfig();
-              if (coverGcsCfg.configured) {
-                await uploadObjectToGcs({
-                  objectKey: normalizeGcsKey(coverGcsCfg.prefix, 'media', coverFileName),
-                  buffer: coverData,
-                  contentType: packageCoverContentType(coverExt),
-                });
-              }
-            }
-          }
-        } catch {
-          // A damaged image entry keeps the default placeholder art.
-        }
-      }
-
-      ensureStorageDirs();
-      const zipFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`;
-      const zipDest = path.resolve(UPLOADS_DIR, zipFileName);
-      fs.renameSync(tempPath, zipDest);
-      tempPath = '';
-      const zipUrl = `/uploads/${zipFileName}`;
-      const packageSha256 = await computeFileSha256(zipDest);
-
-      const gcsCfg = getGcsConfig();
-      let gcsObjectKey = '';
-      if (gcsCfg.configured) {
-        const gcsRes = await uploadFileToGcs({
-          objectKey: normalizeGcsKey(gcsCfg.prefix, 'releases', zipFileName),
-          filePath: zipDest,
-          contentType: 'application/zip',
-          sha256: packageSha256,
-          sizeBytes: zipBytes,
-        });
-        if (gcsRes.uploaded) {
-          gcsObjectKey = gcsRes.objectKey;
-        }
-      }
-
-      const store = loadStore();
-      const existingIdx = requestedGameId
-        ? store.games.findIndex((g) => g.id === requestedGameId)
-        : -1;
-
-      const baseSlug =
-        (requestedTitle || rawFilename.replace(/\.zip$/i, ''))
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '') || 'game-package';
-      const targetGameId =
-        existingIdx >= 0
-          ? store.games[existingIdx].id
-          : `${baseSlug}-${crypto.randomBytes(3).toString('hex')}`;
-
-      const bundleInfo: PwaBundleInfo = {
-        entryFile,
-        manifestFound,
-        manifestName: typeof manifestData?.name === 'string' ? manifestData.name.trim() : '',
-        manifestShortName:
-          typeof manifestData?.short_name === 'string' ? manifestData.short_name.trim() : '',
-        fileCount: rawEntries.length,
-        totalSizeBytes: totalUncompressed,
-        zipSizeBytes: zipBytes,
-        publishedAt: new Date().toISOString(),
-      };
-
-      const derivedTitle =
-        requestedTitle ||
-        bundleInfo.manifestName ||
-        rawFilename
-          .replace(/\.zip$/i, '')
-          .replace(/[-_]+/g, ' ')
-          .replace(/\b\w/g, (c) => c.toUpperCase());
-
-      let savedGame: StudioGameRecord;
-      if (existingIdx >= 0) {
-        const existing = store.games[existingIdx];
-        savedGame = {
-          ...existing,
-          status: publishNow ? 'published' : existing.status,
-          coverImage: existing.coverImage || packageCoverUrl,
-          externalStoragePath: requestedExternalPath || existing.externalStoragePath || '',
-          downloadPackageUrl: zipUrl,
-          downloadPackageName: rawFilename,
-          gcsObjectKey: gcsObjectKey || existing.gcsObjectKey || '',
-          packageSha256,
-          storageProviderLabel: gcsObjectKey
-            ? `Google Cloud Storage (${gcsCfg.bucketName})`
-            : existing.storageProviderLabel || process.env.OWNER_STORAGE_PROVIDER?.trim() || 'Ephemeral Local (.data/uploads)',
-          downloadPlatforms: Array.isArray(existing.downloadPlatforms) ? existing.downloadPlatforms : [],
-          testedInstallPlatforms: sanitizeTestedInstallPlatforms(existing.testedInstallPlatforms),
-          downloadFormatLabel: existing.downloadFormatLabel || 'PWA / Standalone ZIP (.zip)',
-          pwaBundle: bundleInfo,
-          hasDownloadPackage: true,
-          updatedAt: new Date().toISOString(),
-        };
-        store.games[existingIdx] = savedGame;
-      } else {
-        savedGame = {
-          id: targetGameId,
-          slug: targetGameId,
-          title: derivedTitle || 'Untitled Game Package',
-          tagline:
-            typeof manifestData?.description === 'string' ? manifestData.description.trim() : '',
-          category: 'Simulation',
-          status: publishNow ? 'published' : 'draft',
-          featured: publishNow,
-          vaultExclusive: false,
-          description:
-            typeof manifestData?.description === 'string' ? manifestData.description.trim() : '',
-          coverImage: packageCoverUrl,
-          heroImage: '',
-          screenshots: [],
-          trailerUrl: '',
-          trailerPoster: '',
-          pricePlaceholder: '',
-          availabilityPlaceholder: '',
-          versionPlaceholder: '',
-          releasePlaceholder: '',
-          supportedDevices: [],
-          payhipProductId: '',
-          payhipCheckoutUrl: '',
-          externalStoragePath: requestedExternalPath,
-          storageProviderLabel: gcsObjectKey
-            ? `Google Cloud Storage (${gcsCfg.bucketName})`
-            : process.env.OWNER_STORAGE_PROVIDER?.trim() || 'Ephemeral Local (.data/uploads)',
-          downloadPackageUrl: zipUrl,
-          downloadPackageName: rawFilename,
-          gcsObjectKey: gcsObjectKey || '',
-          packageSha256,
-          downloadPlatforms: [],
-          testedInstallPlatforms: [],
-          downloadFormatLabel: 'PWA / Standalone ZIP (.zip)',
-          hasPayhipConfig: false,
-          hasDownloadPackage: true,
-          pwaBundle: bundleInfo,
-          updatedAt: new Date().toISOString(),
-        };
-        store.games.unshift(savedGame);
-      }
-
-      saveStore(store);
-      res.status(201).json({
-        game: savedGame,
-        pwaBundle: bundleInfo,
-        zipUrl,
-        zipName: rawFilename,
-        packageSha256,
-        gcsObjectKey: gcsObjectKey || undefined,
-      });
-    },
-  );
-
-  // Direct-to-Cloud Storage game package upload.
-  // The browser writes the ZIP straight into the bucket, so this server never buffers it and
-  // package size does not depend on server memory or on the request body limit of the host.
+  // Direct-to-Cloud Storage file upload for game files and storefront media.
+  // The browser writes straight into the bucket, so this server never buffers the file
+  // and file size is not tied to server memory or to the request body limit of the host.
   app.post(DIRECT_UPLOAD_INIT_PATH, requireStudioAuth, async (req, res) => {
     const studioSession = (req as StudioAuthedRequest).studioSession;
     if (!studioSession) {
@@ -4370,21 +3950,16 @@ async function startServer() {
     }
 
     const body = (req.body || {}) as Record<string, unknown>;
-    const filename = sanitizePackageFilename(body.filename);
+    const kind = body.kind === 'media' ? 'media' : 'package';
+    const filename = sanitizeUploadFilename(body.filename);
     if (!filename) {
-      res.status(400).json({code: 'INVALID_FILENAME', error: 'Choose a .zip game package.'});
+      res.status(400).json({
+        code: 'UNSUPPORTED_FILE_TYPE',
+        error: `Unsupported or missing file type. Supported files: ${uploadTypeSummary()}.`,
+      });
       return;
     }
     const sizeBytes = Number(body.sizeBytes);
-    const policy = getPackageUploadPolicy();
-    const sizeError = validatePackageSize(sizeBytes, policy);
-    if (sizeError) {
-      res
-        .status(sizeBytes > policy.maxBytes ? 413 : 400)
-        .json({code: 'PACKAGE_SIZE_REJECTED', error: sizeError});
-      return;
-    }
-
     const gameId = typeof body.gameId === 'string' ? body.gameId.trim() : '';
     if (gameId) {
       const store = loadStore();
@@ -4397,10 +3972,11 @@ async function startServer() {
     const gcsCfg = getGcsConfig();
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
     const origin = /^https?:\/\/[^\s/]+$/i.test(originHeader) ? originHeader : undefined;
-    const created = await createPackageUploadSession({
+    const created = await createUploadSession({
       ownerKey: currentStudioOwnerKey(),
       filename,
       sizeBytes,
+      kind,
       gameId,
       title: typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '',
       publish: body.publish === true,
@@ -4417,7 +3993,7 @@ async function startServer() {
 
     const session = created.session;
     console.log(
-      `[studio-upload] session ${session.uploadId} opened for ${session.objectKey} (${formatZipBytes(sizeBytes)})`,
+      `[studio-upload] session ${session.uploadId} opened for ${session.objectKey} (${session.kind}, ${session.type.label}, ${formatZipBytes(sizeBytes)})`,
     );
     res.status(201).json({
       uploadId: session.uploadId,
@@ -4425,19 +4001,20 @@ async function startServer() {
       bucketName: gcsCfg.bucketName,
       objectKey: session.objectKey,
       expiresAt: new Date(session.expiresAtMs).toISOString(),
-      policy,
+      kind: session.kind,
+      contentType: session.contentType,
     });
   });
 
-  // Verifies the object the browser uploaded, inspects the ZIP with ranged reads, then
-  // registers the game. An incomplete or unverified upload never becomes a game listing.
+  // Verifies the object the browser uploaded, checks its real format, then registers the
+  // game or publishes the media file. An unverified upload never becomes a game or an asset.
   app.post(DIRECT_UPLOAD_COMPLETE_PATH, requireStudioAuth, async (req, res) => {
     const uploadId = String(((req.body || {}) as Record<string, unknown>).uploadId || '').trim();
     if (!/^[a-f0-9]{16,64}$/i.test(uploadId)) {
       res.status(400).json({code: 'INVALID_UPLOAD_ID', error: 'The upload session ID is invalid.'});
       return;
     }
-    const session = findPackageUploadSession(uploadId);
+    const session = findUploadSession(uploadId);
     if (!session) {
       res.status(404).json({
         code: 'UPLOAD_SESSION_UNKNOWN',
@@ -4468,11 +4045,12 @@ async function startServer() {
       return;
     }
 
-    if (session.completedGameId) {
+    if (session.kind === 'package' && session.completedGameId) {
       const store = loadStore();
       const already = store.games.find((game) => game.id === session.completedGameId);
       if (already && already.pwaBundle) {
         res.status(200).json({
+          kind: 'package',
           game: already,
           pwaBundle: already.pwaBundle,
           upload: {
@@ -4487,9 +4065,24 @@ async function startServer() {
         return;
       }
     }
+    if (session.kind === 'media' && session.completedAsset) {
+      res.status(200).json({
+        kind: 'media',
+        asset: session.completedAsset,
+        upload: {
+          bucketName: gcsCfg.bucketName,
+          objectKey: session.completedAsset.gcsObjectKey,
+          sizeBytes: session.completedAsset.sizeBytes,
+          generation: '',
+          crc32c: session.completedAsset.crc32c,
+          md5Hash: session.completedAsset.md5Hash,
+        },
+      });
+      return;
+    }
 
     if (Date.now() > session.expiresAtMs) {
-      await discardPackageUpload(session);
+      await discardUploadSession(session);
       res.status(410).json({
         code: 'UPLOAD_SESSION_EXPIRED',
         error: 'This upload session expired and was removed. Start the upload again.',
@@ -4499,10 +4092,13 @@ async function startServer() {
 
     const object = await getGcsObjectSummary(session.objectKey);
     if (!object.ok) {
+      if (object.notFound) {
+        await discardUploadSession(session);
+      }
       res.status(object.notFound ? 409 : 502).json({
         code: object.notFound ? 'UPLOAD_OBJECT_MISSING' : 'CLOUD_VERIFY_FAILED',
         error: object.notFound
-          ? 'No uploaded file was found for this session. Upload the ZIP again.'
+          ? 'No uploaded file was found for this session. Upload the file again.'
           : `The uploaded file could not be verified: ${object.error}`,
       });
       return;
@@ -4510,6 +4106,7 @@ async function startServer() {
     const summary = object.summary;
 
     if (summary.metadata.uploadId !== session.uploadId) {
+      await discardUploadSession(session);
       res.status(409).json({
         code: 'UPLOAD_IDENTITY_MISMATCH',
         error: 'The uploaded object does not match this upload session.',
@@ -4517,6 +4114,7 @@ async function startServer() {
       return;
     }
     if (summary.metadata.studioOwner !== ownerKey) {
+      await discardUploadSession(session);
       res.status(403).json({
         code: 'UPLOAD_OWNER_MISMATCH',
         error: 'The uploaded object belongs to a different studio account.',
@@ -4524,43 +4122,92 @@ async function startServer() {
       return;
     }
     if (summary.sizeBytes !== session.sizeBytes) {
-      await discardPackageUpload(session);
+      await discardUploadSession(session);
       res.status(409).json({
         code: 'UPLOAD_SIZE_MISMATCH',
-        error: `The uploaded file is ${formatZipBytes(summary.sizeBytes)} but the session expected ${formatZipBytes(session.sizeBytes)}. Upload the ZIP again.`,
+        error: `The uploaded file is ${formatZipBytes(summary.sizeBytes)} but the upload session expected ${formatZipBytes(session.sizeBytes)}. Upload the file again.`,
       });
       return;
     }
 
-    const policy = getPackageUploadPolicy();
-    const sizeError = validatePackageSize(summary.sizeBytes, policy);
-    if (sizeError) {
-      await discardPackageUpload(session);
-      res
-        .status(summary.sizeBytes > policy.maxBytes ? 413 : 400)
-        .json({code: 'PACKAGE_SIZE_REJECTED', error: sizeError});
+    // Read the first bytes and verify the real file format before anything is kept.
+    let sample: Buffer;
+    try {
+      sample = await readGcsObjectRange(
+        session.objectKey,
+        0,
+        Math.min(summary.sizeBytes, FILE_SIGNATURE_SAMPLE_BYTES),
+      );
+    } catch (err) {
+      res.status(502).json({
+        code: 'CLOUD_READ_FAILED',
+        error: `The uploaded file could not be read for verification: ${err instanceof Error ? err.message : 'Unknown cloud error'}`,
+      });
+      return;
+    }
+    const signature = checkFileSignature(session.type, sample, summary.sizeBytes);
+    if (!signature.ok) {
+      await discardUploadSession(session);
+      res.status(400).json({code: 'FILE_CONTENT_REJECTED', error: signature.error});
       return;
     }
 
-    const header = await readGcsObjectRange(session.objectKey, 0, 4);
-    if (header.length < 4 || header[0] !== 0x50 || header[1] !== 0x4b) {
-      await discardPackageUpload(session);
-      res.status(400).json({code: 'PACKAGE_REJECTED', error: 'Invalid ZIP archive header.'});
+    if (session.kind === 'media') {
+      if (!isPublicMediaType(session.ext)) {
+        await discardUploadSession(session);
+        res.status(400).json({
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+          error: 'Only images, audio and video can be published as storefront media.',
+        });
+        return;
+      }
+      const moved = await moveMediaToPublic(session, Date.now());
+      if (!moved.ok) {
+        res.status(502).json({
+          code: 'CLOUD_MOVE_FAILED',
+          error: `The verified media could not be stored: ${moved.error}`,
+        });
+        return;
+      }
+      const asset = {
+        url: `/uploads/${moved.fileName}`,
+        originalName: session.filename,
+        sizeBytes: summary.sizeBytes,
+        contentType: session.contentType,
+        gcsObjectKey: moved.objectKey,
+        crc32c: summary.crc32c,
+        md5Hash: summary.md5Hash,
+      };
+      markUploadSessionCompletedAsset(session.uploadId, asset);
+      res.status(201).json({
+        kind: 'media',
+        asset,
+        upload: {
+          bucketName: gcsCfg.bucketName,
+          objectKey: moved.objectKey,
+          sizeBytes: summary.sizeBytes,
+          generation: summary.generation,
+          crc32c: summary.crc32c,
+          md5Hash: summary.md5Hash,
+        },
+      });
       return;
     }
 
-    const inspection = await inspectUploadedPackage({
-      objectKey: session.objectKey,
-      sizeBytes: summary.sizeBytes,
-    });
-    if (!inspection.ok) {
-      await discardPackageUpload(session);
-      res
-        .status(inspection.status)
-        .json({code: 'PACKAGE_REJECTED', error: inspection.error});
-      return;
+    // Game package: a ZIP archive is inspected entry by entry; any other supported file
+    // is registered as a single-file game.
+    let inspected: Awaited<ReturnType<typeof inspectUploadedPackage>> | null = null;
+    if (session.ext === '.zip') {
+      inspected = await inspectUploadedPackage({
+        objectKey: session.objectKey,
+        sizeBytes: summary.sizeBytes,
+      });
+      if (!inspected.ok) {
+        await discardUploadSession(session);
+        res.status(inspected.status).json({code: 'PACKAGE_REJECTED', error: inspected.error});
+        return;
+      }
     }
-    const inspected = inspection.package;
 
     const moved = await movePackageToRelease(session, Date.now());
     if (!moved.ok) {
@@ -4571,29 +4218,45 @@ async function startServer() {
       return;
     }
 
+    const packageData = inspected && inspected.ok ? inspected.package : null;
     let packageCoverUrl = '';
-    if (inspected.cover) {
-      const written = await writePackageCoverToDisk(UPLOADS_DIR, inspected.cover);
+    if (packageData?.cover) {
+      const written = await writePackageCoverToDisk(UPLOADS_DIR, packageData.cover);
       if (written) {
         packageCoverUrl = `/uploads/${written.fileName}`;
-        await uploadObjectToGcs({
+        const coverUpload = await uploadObjectToGcs({
           objectKey: normalizeGcsKey(gcsCfg.prefix, 'media', written.fileName),
-          buffer: inspected.cover.data,
+          buffer: packageData.cover.data,
           contentType: packageCoverContentType(path.extname(written.fileName).toLowerCase()),
         });
+        if (coverUpload.uploaded) {
+          fs.rmSync(written.fullPath, {force: true});
+        }
       }
     }
 
-    const bundleInfo: PwaBundleInfo = {
-      entryFile: inspected.entryFile,
-      manifestFound: inspected.manifestFound,
-      manifestName: inspected.manifestName,
-      manifestShortName: inspected.manifestShortName,
-      fileCount: inspected.fileCount,
-      totalSizeBytes: inspected.totalUncompressedBytes,
-      zipSizeBytes: summary.sizeBytes,
-      publishedAt: new Date().toISOString(),
-    };
+    const bundleInfo: PwaBundleInfo = packageData
+      ? {
+          entryFile: packageData.entryFile,
+          manifestFound: packageData.manifestFound,
+          manifestName: packageData.manifestName,
+          manifestShortName: packageData.manifestShortName,
+          fileCount: packageData.fileCount,
+          totalSizeBytes: packageData.totalUncompressedBytes,
+          zipSizeBytes: summary.sizeBytes,
+          publishedAt: new Date().toISOString(),
+        }
+      : {
+          entryFile:
+            session.ext === '.html' || session.ext === '.htm' ? session.filename : '',
+          manifestFound: false,
+          manifestName: '',
+          manifestShortName: '',
+          fileCount: 1,
+          totalSizeBytes: summary.sizeBytes,
+          zipSizeBytes: summary.sizeBytes,
+          publishedAt: new Date().toISOString(),
+        };
 
     const saved = upsertGameFromPackage({
       gameId: session.gameId,
@@ -4602,20 +4265,22 @@ async function startServer() {
       externalStoragePath: session.externalStoragePath,
       publishNow: session.publish,
       bundleInfo,
-      manifestDescription: inspected.manifestDescription,
+      manifestDescription: packageData?.manifestDescription || '',
       coverImageUrl: packageCoverUrl,
       gcsObjectKey: moved.objectKey,
       storageProviderLabel: `Google Cloud Storage (${gcsCfg.bucketName})`,
       packageCrc32c: summary.crc32c,
       packageMd5Hash: summary.md5Hash,
+      downloadFormatLabel: session.type.label,
     });
 
-    markPackageUploadCompleted(session.uploadId, saved.game.id, moved.objectKey);
+    markUploadSessionCompletedGame(session.uploadId, saved.game.id, moved.objectKey);
     console.log(
-      `[studio-upload] session ${session.uploadId} registered game ${saved.game.id} (${formatZipBytes(summary.sizeBytes)}, ${inspected.fileCount} files)`,
+      `[studio-upload] session ${session.uploadId} registered game ${saved.game.id} (${session.type.label}, ${formatZipBytes(summary.sizeBytes)}, ${bundleInfo.fileCount} ${bundleInfo.fileCount === 1 ? 'file' : 'files'})`,
     );
 
     res.status(201).json({
+      kind: 'package',
       game: saved.game,
       pwaBundle: bundleInfo,
       upload: {
@@ -5068,7 +4733,7 @@ async function startServer() {
 
   // Cancels resumable sessions that were never finished and removes their partial objects.
   const uploadCleanupTimer = setInterval(() => {
-    void pruneExpiredPackageUploads().then((removed) => {
+    void pruneExpiredUploadSessions().then((removed) => {
       if (removed > 0) {
         console.log(`[studio-upload] removed ${removed} abandoned upload session(s).`);
       }

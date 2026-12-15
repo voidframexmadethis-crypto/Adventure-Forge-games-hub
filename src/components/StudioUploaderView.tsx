@@ -23,8 +23,12 @@ import {
   type StudioGameRecord,
   type TargetPlatformKey,
 } from '../../shared/types.ts';
-import {zipSizeError} from '../../shared/uploadLimits.ts';
-import {uploadGamePackageDirect} from '../lib/directUpload.ts';
+import {
+  IMAGE_ACCEPT_ATTRIBUTE,
+  UPLOAD_ACCEPT_ATTRIBUTE,
+  VIDEO_ACCEPT_ATTRIBUTE,
+} from '../../shared/uploadTypes.ts';
+import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 export interface UploaderFormState {
@@ -127,79 +131,42 @@ export function StudioUploaderView({
     [form.screenshotsText],
   );
 
-  const uploadMediaWithProgress = (
+  // Uploads cover art, banners, screenshots, audio and video straight to Cloud Storage.
+  // The file never passes through this server, so there is no file size limit here.
+  const uploadMediaWithProgress = async (
     file: File,
     label: string,
     onDone: (url: string, originalName: string) => void,
   ) => {
-    const reader = new FileReader();
-    setUploadProgress({label: `Preparing ${label}...`, percent: 10});
-    reader.onload = () => {
-      const base64 = String(reader.result || '');
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/studio/upload');
-      xhr.withCredentials = true;
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      if (studioToken && studioToken !== 'cookie_session') {
-        xhr.setRequestHeader('Authorization', `Bearer ${studioToken}`);
-      }
-
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          const pct = Math.min(95, Math.max(15, Math.round((ev.loaded / ev.total) * 90)));
-          setUploadProgress({label: `Uploading ${label} (${file.name})...`, percent: pct});
-        }
-      };
-
-      xhr.onload = () => {
-        if (xhr.status === 401) {
-          setUploadProgress(null);
-          onUnauthorized();
-          return;
-        }
-        try {
-          const data = JSON.parse(xhr.responseText || '{}') as {
-            url?: string;
-            originalName?: string;
-            error?: string;
-          };
-          if (xhr.status >= 200 && xhr.status < 300 && data.url) {
-            setUploadProgress({label: `${label} uploaded`, percent: 100});
-            onDone(data.url, data.originalName || file.name);
-            onStatusMessage(`Uploaded ${data.originalName || file.name} successfully.`);
-            window.setTimeout(() => setUploadProgress(null), 1600);
-          } else {
-            setUploadProgress(null);
-            onStatusMessage(data.error || `Failed to upload ${label}.`);
-          }
-        } catch {
-          setUploadProgress(null);
-          onStatusMessage(`Upload failed for ${label}. Ensure file is under 10 MB.`);
-        }
-      };
-
-      xhr.onerror = () => {
-        setUploadProgress(null);
-        onStatusMessage(`Network error uploading ${label}.`);
-      };
-
-      xhr.send(JSON.stringify({filename: file.name, dataBase64: base64}));
-    };
-    reader.onerror = () => {
+    setUploadProgress({label: `Preparing ${label}...`, percent: 1});
+    const result = await uploadMediaFileDirect({
+      file,
+      authHeaders:
+        studioToken && studioToken !== 'cookie_session'
+          ? {Authorization: `Bearer ${studioToken}`}
+          : {},
+      onProgress: ({percent, label: progressLabel}) =>
+        setUploadProgress({label: progressLabel, percent}),
+    });
+    if (!result.ok) {
       setUploadProgress(null);
-      onStatusMessage(`Could not read ${file.name}.`);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  // Uploads the ZIP straight to Cloud Storage from the browser, then asks the server to
-  // verify it. The package never passes through this server, so large files are safe.
-  const uploadZipBundleWithProgress = async (file: File) => {
-    const sizeError = zipSizeError(file.size);
-    if (sizeError) {
-      onStatusMessage(sizeError);
+      if (result.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      onStatusMessage(result.error);
       return;
     }
+    setUploadProgress({label: `${label} uploaded`, percent: 100});
+    onDone(result.asset.url, result.asset.originalName);
+    onStatusMessage(`Uploaded ${result.asset.originalName} successfully.`);
+    window.setTimeout(() => setUploadProgress(null), 1600);
+  };
+
+  // Uploads a game file straight to Cloud Storage from the browser, then asks the server
+  // to verify it. ZIP packages get full archive inspection; other files get content checks.
+  // The file never passes through this server, so there is no size stage limit here.
+  const uploadZipBundleWithProgress = async (file: File) => {
     setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
 
     const result = await uploadGamePackageDirect({
@@ -258,15 +225,15 @@ export function StudioUploaderView({
     if (target === 'zip') {
       void uploadZipBundleWithProgress(file);
     } else if (target === 'cover') {
-      uploadMediaWithProgress(file, 'Cover Artwork', (url) =>
+      void uploadMediaWithProgress(file, 'Cover Artwork', (url) =>
         setForm((prev) => ({...prev, coverImage: url, heroImage: prev.heroImage || url})),
       );
     } else if (target === 'hero') {
-      uploadMediaWithProgress(file, 'Banner Artwork', (url) =>
+      void uploadMediaWithProgress(file, 'Banner Artwork', (url) =>
         setForm((prev) => ({...prev, heroImage: url})),
       );
     } else if (target === 'trailer') {
-      uploadMediaWithProgress(file, 'Trailer Video', (url) =>
+      void uploadMediaWithProgress(file, 'Trailer Video', (url) =>
         setForm((prev) => ({...prev, trailerUrl: url})),
       );
     }
@@ -275,7 +242,7 @@ export function StudioUploaderView({
   const handleScreenshotUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    uploadMediaWithProgress(file, 'Screenshot', (url) =>
+    void uploadMediaWithProgress(file, 'Screenshot', (url) =>
       setForm((prev) => ({
         ...prev,
         screenshotsText: prev.screenshotsText.trim()
@@ -413,7 +380,7 @@ export function StudioUploaderView({
                 <div>
                   <h3 className="font-display text-xl font-bold text-white">Game File Upload</h3>
                   <p className="text-sm text-zinc-400">
-                    Upload a game ZIP / PWA package (.zip from 500 MB to 25 TB) or link your external storage file.
+                    Upload a game file (ZIP, HTML, GLB and other supported types) or link your external storage file.
                   </p>
                 </div>
               </div>
@@ -434,17 +401,17 @@ export function StudioUploaderView({
             >
               <FileArchive className="w-8 h-8 text-amber-300 mx-auto" />
               <p className="mt-2.5 text-base font-semibold text-white">
-                Drag &amp; drop your game <span className="font-mono text-amber-300">.zip</span> archive here
+                Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Inspects manifest.json &amp; archive entries for authorized download delivery.
+                ZIP packages are inspected as archives. Other supported game files are verified by their content.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />
-                <span>Choose Game Package (.zip)</span>
+                <span>Choose Game File</span>
                 <input
                   type="file"
-                  accept=".zip,application/zip"
+                  accept={UPLOAD_ACCEPT_ATTRIBUTE}
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -554,12 +521,12 @@ export function StudioUploaderView({
                     Upload
                     <input
                       type="file"
-                      accept=".jpg,.jpeg,.png,.webp"
+                      accept={IMAGE_ACCEPT_ATTRIBUTE}
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         if (f) {
-                          uploadMediaWithProgress(f, 'Cover Artwork', (url) =>
+                          void uploadMediaWithProgress(f, 'Cover Artwork', (url) =>
                             setForm((prev) => ({
                               ...prev,
                               coverImage: url,
@@ -605,12 +572,12 @@ export function StudioUploaderView({
                     Upload
                     <input
                       type="file"
-                      accept=".jpg,.jpeg,.png,.webp"
+                      accept={IMAGE_ACCEPT_ATTRIBUTE}
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         if (f) {
-                          uploadMediaWithProgress(f, 'Hero Banner', (url) =>
+                          void uploadMediaWithProgress(f, 'Hero Banner', (url) =>
                             setForm((prev) => ({...prev, heroImage: url})),
                           );
                         }
@@ -653,12 +620,12 @@ export function StudioUploaderView({
                   Upload Trailer
                   <input
                     type="file"
-                    accept=".mp4,.webm"
+                    accept={VIDEO_ACCEPT_ATTRIBUTE}
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       if (f) {
-                        uploadMediaWithProgress(f, 'Trailer Video', (url) =>
+                        void uploadMediaWithProgress(f, 'Trailer Video', (url) =>
                           setForm((prev) => ({...prev, trailerUrl: url})),
                         );
                       }
@@ -688,7 +655,7 @@ export function StudioUploaderView({
                   <span>Add Screenshot</span>
                   <input
                     type="file"
-                    accept=".jpg,.jpeg,.png,.webp"
+                    accept={IMAGE_ACCEPT_ATTRIBUTE}
                     className="hidden"
                     onChange={handleScreenshotUpload}
                   />
