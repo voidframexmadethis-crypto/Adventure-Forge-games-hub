@@ -7,23 +7,44 @@ game files into the public store.
 
 ## Architecture
 
-The storage server is a Node.js HTTP server built from this repository:
+The repository contains two interchangeable implementations of the same storage
+API:
 
-- `server/storageEngine.ts` owns the persistent filesystem library.
+**Cloudflare production deployment (deployed site):**
+
+- `worker/storageDo.ts` implements `StorageDurableObject`, a SQLite-backed
+  Cloudflare Durable Object that owns file bytes, upload sessions, game and
+  release records, and publication records in its durable object storage.
+- `worker/index.ts` routes `/api/storage/*`, `/catalog.json`, and `/releases.json`
+  to the Durable Object bound as `STORAGE_LIBRARY` in `wrangler.jsonc`.
+- No R2 bucket, external storage provider, extra account, API key, or manual
+  authorization is required. Stored files are split into 4 MiB rows inside the
+  Durable Object's SQLite database.
+
+**Local/self-hosted mode:**
+
+- `server/storageEngine.ts` owns a persistent filesystem library.
 - `server/storageServer.ts` exposes the upload/download/library API and serves
   the built `dist/` site, dynamic `/catalog.json`, and dynamic `/releases.json`.
-- `shared/sha256.ts` provides incremental browser SHA-256 hashing.
+
+Shared pieces:
+
+- `shared/sha256.ts` provides incremental browser and server SHA-256 hashing.
 - `src/lib/storageClient.ts` provides resumable multipart uploads with retries,
   real progress reporting, duplicate detection, and integrity checks.
 - Owner Studio, the game catalog, release management, the public storefront, and
-  customer download links read and write through that same library.
+  customer download links read and write through the same storage API.
 
-No external storage provider, account, API key, token, or manual authorization is
-required.
+## Persistent data
 
-## Persistent data directory
+Cloudflare production state is stored in the `StorageDurableObject` SQLite
+tables `files`, `file_chunks`, `upload_sessions`, `upload_parts`, `games`,
+`releases`, and `publications`. The object lives under the existing
+`adventure-forge-games-hub` Worker deployment and survives request restarts and
+new Worker deployments.
 
-All state is stored under `STORAGE_DIR` (default: `.data/storage`):
+Local Node mode stores the same records under `STORAGE_DIR` (default:
+`.data/storage`):
 
 - `blobs/sha256/ab/<sha256>`: immutable, content-addressed stored files.
 - `files/<sha256>.json`: permanent file records.
@@ -32,9 +53,9 @@ All state is stored under `STORAGE_DIR` (default: `.data/storage`):
 - `uploads/<uploadId>/`: resumable upload sessions and received parts.
 - `publications.json`: verified public publication records.
 
-`STORAGE_DIR` must be a directory that survives restarts and deployments (for
-example, a persistent volume on the hosting machine). The server never stores
-game files or library records in browser storage.
+Neither implementation stores game files or library records in browser storage.
+The default chunk size is 8 MiB for local Node mode and 4 MiB for the Cloudflare
+Durable Object; clients discover the chunk size from the server.
 
 ## Upload protocol
 
@@ -88,10 +109,10 @@ Environment variables:
 - `STORAGE_CHUNK_SIZE_BYTES` (default `8388608`)
 - `STORAGE_UPLOAD_TTL_MS` (default `86400000`)
 
-Deploy the built storage server (`build/storage-server.mjs`) and the built
-frontend (`dist/`) together on a host that provides a persistent disk for
-`STORAGE_DIR`. Visit the site through that server so Owner Studio, the storefront,
-and customer downloads all use the same library.
+On Cloudflare, push to `main`; Cloudflare Workers Builds deploys `worker/index.ts`
+with the SQLite Durable Object binding from `wrangler.jsonc`, and the existing
+Adventure Forge domain serves both the site and storage API. For local Node mode,
+run `build/storage-server.mjs` with a persistent `STORAGE_DIR` and `dist/`.
 
 ## Capacity
 
@@ -112,8 +133,7 @@ and releases.
 
 ## Deployment note
 
-The repository's static Worker host cannot provide the writable persistent disk
-required by this Node.js storage server. Production public storage requires
-deploying `build/storage-server.mjs` with a persistent `STORAGE_DIR` behind the
-public HTTPS URL. Until that deployment exists, the storage engine is verified
-locally, not live on the public site.
+The Cloudflare Worker cannot run the Node.js filesystem server, so production
+uses the equivalent `StorageDurableObject` backend in `worker/storageDo.ts`.
+Both backends preserve the same HTTP API, upload protocol, records, catalog
+views, integrity checks, and Range downloads.
