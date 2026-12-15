@@ -83,6 +83,7 @@ import {
 } from '../../shared/uploadTypes.ts';
 import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
+import {StudioReleasesView} from './StudioReleasesView.tsx';
 import type {UploaderFormState} from './StudioUploaderView.tsx';
 
 interface OwnerStudioPageProps {
@@ -1663,6 +1664,7 @@ export function OwnerStudioPage({
             [
               {id: 'listings', label: 'Manage Listings'},
               {id: 'uploader', label: 'Uploader'},
+              {id: 'releases', label: 'Releases'},
               {id: 'reviews', label: 'Reviews'},
               {id: 'payhip', label: 'Payhip & URLs'},
               {id: 'editor', label: form.id ? 'Edit Details' : 'Quick Editor'},
@@ -1744,6 +1746,9 @@ export function OwnerStudioPage({
           }
         />
       )}
+
+      {/* TAB: Published Game Releases */}
+      {tab === 'releases' && <StudioReleasesView />}
 
       {/* TAB: Customer Reviews & Official Developer Replies */}
       {tab === 'reviews' && (
