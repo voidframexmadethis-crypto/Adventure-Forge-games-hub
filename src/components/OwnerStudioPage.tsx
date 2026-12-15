@@ -64,6 +64,7 @@ import {
   clearOwnerUploadKey,
   hasOwnerUploadKey,
   loadStudioDataFromR2,
+  migrateLocalFilesToR2,
   setOwnerUploadKey,
   syncPersistentStudioData,
   testPersistentStorage,
@@ -338,11 +339,11 @@ export function OwnerStudioPage({
     }
   }, [studioToken]);
 
-  const syncNow = async (): Promise<string> => {
+  const syncNow = async (deletedIds: string[] = []): Promise<string> => {
     if (!hasOwnerUploadKey()) return '';
     setPersistentSyncing(true);
     try {
-      const synced = await syncPersistentStudioData();
+      const synced = await syncPersistentStudioData(undefined, {deletedIds});
       return synced.ok ? '' : ` Persistent save failed: ${synced.error || synced.code}`;
     } catch (err) {
       return ` Persistent save failed: ${err instanceof Error ? err.message : 'network error'}`;
@@ -369,10 +370,27 @@ export function OwnerStudioPage({
         return;
       }
       setOwnerKeyInput('');
+      setPersistentSyncing(true);
+      const migration = await migrateLocalFilesToR2((progress) => {
+        setPublishMessage(progress.label);
+      });
+      setPersistentSyncing(false);
       await fetchStudioData();
       await fetchStorageStatus();
       await onRefreshCatalog();
-      setPublishMessage('Persistent storage connected. New uploads and listings are saved in Cloudflare R2.');
+      if (!migration.ok) {
+        setPublishMessage(
+          `Connected, but some local files could not be uploaded: ${migration.error || 'unknown error'}`,
+        );
+      } else {
+        const uploadedNote =
+          migration.uploaded > 0
+            ? ` Uploaded ${migration.uploaded} local file${migration.uploaded === 1 ? '' : 's'}.`
+            : '';
+        setPublishMessage(
+          `Persistent storage connected.${uploadedNote} New uploads and listings are saved in Cloudflare R2.`,
+        );
+      }
     } catch (err) {
       setPublishMessage(
         err instanceof Error ? err.message : 'Could not connect persistent storage.',
@@ -1008,7 +1026,7 @@ export function OwnerStudioPage({
     setStudioStatus(null);
     try {
       await deleteLocalGame(game.id);
-      const syncWarning = await syncNow();
+      const syncWarning = await syncNow([game.id]);
       setConfirmDeleteGameId(null);
       if (form.id === game.id) {
         setForm(EMPTY_FORM);

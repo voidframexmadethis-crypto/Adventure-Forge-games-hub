@@ -1,7 +1,12 @@
 // Client for persistent Cloudflare R2 storage through the same Cloudflare Worker.
 // The owner upload key is stored only in this browser. No Google service is used.
 import type {StudioGameRecord} from '../../shared/types.ts';
-import {buildPublicCatalog, listLocalGames} from './localStudioStore.ts';
+import {
+  buildPublicCatalog,
+  listLocalFiles,
+  listLocalGames,
+  saveLocalGame,
+} from './localStudioStore.ts';
 
 const OWNER_KEY_STORAGE = 'adventure-forge-owner-upload-key-v1';
 
@@ -178,12 +183,42 @@ export async function loadStudioDataFromR2(): Promise<{
 
 export async function syncPersistentStudioData(
   games?: StudioGameRecord[],
+  options?: {deletedIds?: string[]},
 ): Promise<{ok: boolean; code?: string; error?: string}> {
   if (!hasOwnerUploadKey()) {
     return {ok: false, code: 'NO_KEY', error: 'Persistent storage is not connected.'};
   }
   try {
-    const allGames = games || (await listLocalGames());
+    const localGames = games || (await listLocalGames());
+    // Read the current remote list first. A partial local list must never
+    // replace games that other devices already saved.
+    const remoteRes = await fetch('/api/studio/data', {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    if (!remoteRes.ok) {
+      return {
+        ok: false,
+        code: 'REMOTE_READ_FAILED',
+        error: await errorFrom(
+          remoteRes,
+          `Could not read the current persistent catalog (HTTP ${remoteRes.status}). No changes were saved.`,
+        ),
+      };
+    }
+    const remoteData = (await remoteRes.json().catch(() => null)) as {
+      games?: StudioGameRecord[];
+    } | null;
+    const remoteGames = Array.isArray(remoteData?.games) ? remoteData.games : [];
+    const deleted = new Set(options?.deletedIds || []);
+    const byId = new Map<string, StudioGameRecord>();
+    for (const game of remoteGames) {
+      if (game && !deleted.has(game.id)) byId.set(game.id, game);
+    }
+    for (const game of localGames) {
+      if (game && !deleted.has(game.id)) byId.set(game.id, game);
+    }
+    const allGames = Array.from(byId.values());
     const catalog = buildPublicCatalog(allGames);
     const res = await fetch('/api/studio/data', {
       method: 'PUT',
@@ -197,12 +232,104 @@ export async function syncPersistentStudioData(
         error: await errorFrom(res, `Could not save the catalog to persistent storage (HTTP ${res.status}).`),
       };
     }
+    for (const game of allGames) {
+      await saveLocalGame(game).catch(() => undefined);
+    }
     return {ok: true};
   } catch (err) {
     return {
       ok: false,
       code: 'NETWORK_ERROR',
       error: err instanceof Error ? err.message : 'Could not save the catalog to persistent storage.',
+    };
+  }
+}
+
+export async function migrateLocalFilesToR2(
+  onProgress?: (progress: UploadProgress) => void,
+): Promise<{ok: boolean; uploaded: number; skipped: number; error?: string}> {
+  if (!hasOwnerUploadKey()) {
+    return {ok: false, uploaded: 0, skipped: 0, error: 'Persistent storage is not connected.'};
+  }
+  try {
+    const files = await listLocalFiles();
+    const games = await listLocalGames();
+    const urlMap = new Map<string, string>();
+    let uploaded = 0;
+    let skipped = 0;
+
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      const key = file.path;
+      if (!/^uploads\/(media|package)\//.test(key)) continue;
+      const remoteUrl = `/api/media/${key}`;
+      const remember = () => {
+        urlMap.set(`/${key}`, remoteUrl);
+        urlMap.set(key, remoteUrl);
+      };
+      try {
+        const head = await fetch(remoteUrl, {method: 'HEAD', cache: 'no-store'});
+        if (head.ok) {
+          remember();
+          skipped += 1;
+          continue;
+        }
+      } catch {
+        // Upload below.
+      }
+      onProgress?.({
+        percent: Math.round((index / Math.max(files.length, 1)) * 100),
+        label: `Uploading ${file.name} (${index + 1}/${files.length}) to persistent storage...`,
+      });
+      const uploadFile = new File([file.blob], file.name, {
+        type: file.type || 'application/octet-stream',
+      });
+      await uploadFileToR2(uploadFile, key, (progress) => onProgress?.(progress));
+      remember();
+      uploaded += 1;
+    }
+
+    const rewrite = (url: string): string => {
+      if (!url) return url;
+      const clean = url.split('?')[0].split('#')[0];
+      const key = clean.replace(/^\/+/, '');
+      return urlMap.get(clean) || urlMap.get(key) || url;
+    };
+
+    for (const game of games) {
+      const externalStoragePath = rewrite(game.externalStoragePath);
+      const downloadPackageUrl =
+        rewrite(game.downloadPackageUrl) ||
+        (externalStoragePath.startsWith('/api/media/uploads/package/')
+          ? externalStoragePath
+          : game.downloadPackageUrl);
+      await saveLocalGame({
+        ...game,
+        coverImage: rewrite(game.coverImage),
+        heroImage: rewrite(game.heroImage),
+        screenshots: game.screenshots.map(rewrite),
+        trailerUrl: rewrite(game.trailerUrl),
+        trailerPoster: rewrite(game.trailerPoster),
+        downloadPackageUrl,
+        externalStoragePath,
+        storageProviderLabel:
+          !game.storageProviderLabel || /browser/i.test(game.storageProviderLabel)
+            ? 'Cloudflare R2 persistent storage'
+            : game.storageProviderLabel,
+      });
+    }
+
+    const synced = await syncPersistentStudioData();
+    if (!synced.ok) {
+      return {ok: false, uploaded, skipped, error: synced.error || synced.code};
+    }
+    return {ok: true, uploaded, skipped};
+  } catch (err) {
+    return {
+      ok: false,
+      uploaded: 0,
+      skipped: 0,
+      error: err instanceof Error ? err.message : 'Could not upload local files to persistent storage.',
     };
   }
 }

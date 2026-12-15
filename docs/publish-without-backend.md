@@ -35,9 +35,12 @@ Worker. Do not put the owner upload key in the repository or in browser code.
    sign-in.
 3. In **Persistent storage**, enter the same `OWNER_UPLOAD_KEY` value and press
    **Connect persistent storage**. The key stays in this browser only.
-4. Use **Game Uploader** or **Manage Listings**. Files go to R2 in 40 MB chunks.
-5. Save or publish the listing. The public catalog is saved in R2 at the same
-   time.
+4. On connect, Owner Studio uploads existing local files to R2 and rewrites
+   their links. Old local drafts become visible to visitors too.
+5. Use **Game Uploader** or **Manage Listings**. Files go to R2 in 40 MB chunks.
+6. Save or publish the listing. The public catalog is saved in R2 at the same
+   time. A save merges with the remote list, so it never removes games saved by
+   another device.
 
 The storefront reads `/api/catalog` from R2, plus the existing public Firestore
 catalog. Existing games stay visible.
