@@ -742,6 +742,7 @@ export async function migrateLocalDataToDurableStorage(params: {
       objectKey: planned.targetGcsKey,
       buffer: buf,
       contentType,
+      bucketOverride: gcs.bucketName,
     });
     if (!res.uploaded) {
       blockers.push(`Upload failed for ${planned.filename}: ${res.error || 'Unknown error'}`);
