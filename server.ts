@@ -983,7 +983,7 @@ function resolveExternalStorageDownloadTarget(record: StudioGameRecord): {
   objectKey?: string;
   targetUrl?: string;
 } {
-  const gcsCfg = getGcsConfig();
+  const gcsCfg = getGcsConfig(FIREBASE_PROJECT);
   if (record.gcsObjectKey && record.gcsObjectKey.trim() && gcsCfg.configured) {
     return {mode: 'gcs', objectKey: record.gcsObjectKey.trim()};
   }
@@ -1671,7 +1671,7 @@ async function startServer() {
   app.get('/api/integrations/status', (_req, res) => {
     const store = loadStore();
     const validExternalBase = validateExternalStorageBaseUrl(process.env.OWNER_STORAGE_BASE_URL);
-    const gcsCfg = getGcsConfig();
+    const gcsCfg = getGcsConfig(FIREBASE_PROJECT);
     const firestoreConfigured = Boolean(
       FIREBASE_PROJECT.projectId && FIREBASE_PROJECT.firestoreDatabaseId,
     );
@@ -1862,6 +1862,7 @@ async function startServer() {
       const gcsDelivery = await getGcsDownloadDelivery({
         objectKey: target.objectKey,
         downloadName,
+        firebaseConfig: FIREBASE_PROJECT,
       });
       if (gcsDelivery.mode === 'signed_url') {
         recordServerAnalyticsEvent(req, {
@@ -3574,7 +3575,7 @@ async function startServer() {
             ...store.games[gIdx],
             gcsObjectKey: upd.gcsObjectKey,
             packageSha256: upd.packageSha256,
-            storageProviderLabel: `Google Cloud Storage (${getGcsConfig().bucketName})`,
+            storageProviderLabel: `Google Cloud Storage (${getGcsConfig(FIREBASE_PROJECT).bucketName})`,
             updatedAt: new Date().toISOString(),
           };
         }
@@ -3775,7 +3776,7 @@ async function startServer() {
     fs.writeFileSync(target, buffer);
 
     const sha256 = computeSha256Hex(buffer);
-    const gcsCfg = getGcsConfig();
+    const gcsCfg = getGcsConfig(FIREBASE_PROJECT);
     let gcsObjectKey = '';
     if (gcsCfg.configured) {
       const folder = ext === '.zip' ? 'releases' : 'media';
@@ -3796,6 +3797,7 @@ async function startServer() {
         objectKey: candidateKey,
         buffer,
         contentType,
+        bucketOverride: gcsCfg.bucketName,
       });
       if (gcsRes.uploaded) {
         gcsObjectKey = gcsRes.objectKey;
@@ -3924,13 +3926,14 @@ async function startServer() {
       const zipUrl = `/uploads/${zipFileName}`;
       const packageSha256 = computeSha256Hex(buffer);
 
-      const gcsCfg = getGcsConfig();
+      const gcsCfg = getGcsConfig(FIREBASE_PROJECT);
       let gcsObjectKey = '';
       if (gcsCfg.configured) {
         const gcsRes = await uploadObjectToGcs({
           objectKey: normalizeGcsKey(gcsCfg.prefix, 'releases', zipFileName),
           buffer,
           contentType: 'application/zip',
+          bucketOverride: gcsCfg.bucketName,
         });
         if (gcsRes.uploaded) {
           gcsObjectKey = gcsRes.objectKey;
