@@ -1,58 +1,49 @@
-# Persistent storage without Google Cloud
+# Persistent storage with no setup
 
-Adventure Forge runs on the existing Cloudflare Worker. It does not use Google
-Cloud Run, Google sign-in, or a separate server.
+Adventure Forge runs on Freebuff Site hosting. It does not use Google Cloud Run,
+Google sign-in, or a separate server. It does not need a Cloudflare account,
+an R2 bucket, or API keys.
 
-Files and listings are stored in **Cloudflare R2**. The browser uploads files
-in chunks through the same Worker. There is no app-level file size or game
-count cap. Cloudflare R2 has a free tier, then paid usage with no hard storage
-cap.
+Uploaded files and game listings are stored in the site's built-in object
+storage (binding `FILES`), for both the preview and production environments.
+Every visitor reads the public catalog from `/api/catalog` and files from
+`/api/media/...`.
 
-## One-time Cloudflare setup
+## How the owner saves games
 
-1. In the Cloudflare dashboard, open **R2** and create a bucket named
-   `adventure-forge-content`.
-2. Set a long random Worker secret named `OWNER_UPLOAD_KEY`:
+1. Open `/#/owner-studio` on the site (for example
+   `https://adventure-forge-games-hub-ahbmti.freebuff.site/#/owner-studio`).
+2. Enter a name to open Owner Studio on this device.
+3. In **Persistent storage**, press **Sign in with Freebuff**. There are no keys
+   or settings to fill in.
+4. The first Freebuff account that signs in becomes the storage owner. Later
+   saves and uploads from that account go online for all visitors.
+5. Existing local drafts on this device upload automatically and their links
+   are rewritten to `/api/media/...`, so old drafts become visible to visitors.
+6. Use **Game Uploader** or **Manage Listings**. Files go online in 40 MB
+   chunks.
 
-   ```bash
-   npx wrangler secret put OWNER_UPLOAD_KEY
-   ```
+Visitors never sign in. Only writing listings or files needs the owner sign-in.
+A save merges with the saved game list, so a save never removes games saved by
+another device. Deleting a game removes only that game.
 
-3. Deploy the Worker from this repository:
+## What is already set up
 
-   ```bash
-   npm run build
-   npx wrangler deploy
-   ```
-
-`wrangler.jsonc` binds the bucket as `FORGE_BUCKET` and sends `/api/*` to the
-Worker. Do not put the owner upload key in the repository or in browser code.
-
-## Upload in Owner Studio
-
-1. Open `/#/owner-studio`.
-2. Enter a name. Owner Studio opens on this device. There is no Google
-   sign-in.
-3. In **Persistent storage**, enter the same `OWNER_UPLOAD_KEY` value and press
-   **Connect persistent storage**. The key stays in this browser only.
-4. On connect, Owner Studio uploads existing local files to R2 and rewrites
-   their links. Old local drafts become visible to visitors too.
-5. Use **Game Uploader** or **Manage Listings**. Files go to R2 in 40 MB chunks.
-6. Save or publish the listing. The public catalog is saved in R2 at the same
-   time. A save merges with the remote list, so it never removes games saved by
-   another device.
-
-The storefront reads `/api/catalog` from R2, plus the existing public Firestore
-catalog. Existing games stay visible.
+- Site ID: `8c1f2a4e-5b6d-4c7a-9e8f-1a2b3c4d5e6f` (also in `site.config.json`).
+- Preview: `https://adventure-forge-games-hub-ahbmti-preview.freebuff.site`
+- Production: `https://adventure-forge-games-hub-ahbmti.freebuff.site`
+- Storage: built-in object storage, binding `FILES`, in preview and production.
+- Auth: Sign in with Freebuff, enabled in preview and production. The hosting
+  adds `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER`, and `APP_ORIGIN`.
 
 ## Limits
 
 - No app-level limit on the number of games or on file size.
-- Cloudflare Workers accept each 40 MB chunk.
-- R2 supports objects up to 5 TB. Storage and operations above the free tier
-  are billed by Cloudflare.
-- GitHub's 25 MB web upload limit does not apply to R2 uploads. The zip export
-  and `content/site-update.zip` workflow remain as a backup path.
+- Each chunk sent to the Worker can be up to 40 MB. Files upload in as many
+  chunks as needed.
+- Hosting free-plan quotas apply: 2 GB object storage, 200,000 requests per
+  month, 20,000 per day, and related read/write limits. Usage beyond the plan
+  requires an upgrade; storage itself has no hard object-count cap.
 
 ## Backup path
 
@@ -61,8 +52,9 @@ Owner Studio can still export a site update zip with `public/catalog.json` and
 `Publish site content` workflow unpacks it. This does not delete existing
 games, storefront data, or uploads.
 
-## Not active until deployment
+## Local development
 
-The live Worker must be redeployed and the R2 bucket and secret must exist.
-Without that access, the site falls back to browser-only storage and shows
-**Persistent storage not connected**.
+`wrangler.jsonc` binds a local `FILES` bucket and sends `/api/*` and `/auth/*`
+to the Worker. Sign in needs the site's Freebuff auth variables; they are
+injected on deploy. Without them, public pages and `/api/catalog` still load
+and owner writes return `AUTH_NOT_CONFIGURED`.

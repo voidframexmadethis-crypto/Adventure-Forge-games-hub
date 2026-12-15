@@ -16,10 +16,10 @@ import {
   saveLocalGamePatch,
 } from './localStudioStore.ts';
 import {
-  hasOwnerUploadKey,
+  isPersistentStorageConnected,
   syncPersistentStudioData,
-  uploadFileToR2,
-} from './r2Upload.ts';
+  uploadFileToPersistentStorage,
+} from './persistentStore.ts';
 
 export interface DirectUploadProgress {
   percent: number;
@@ -104,14 +104,14 @@ async function runLocalUpload(
 
     let remoteUrl = '';
     let storageLabel = 'Browser only (not persistent yet)';
-    if (hasOwnerUploadKey()) {
+    if (isPersistentStorageConnected()) {
       emit(params, 10, 'Starting persistent upload...');
       try {
-        const remote = await uploadFileToR2(file, stored.path, (progress) => {
+        const remote = await uploadFileToPersistentStorage(file, stored.path, (progress) => {
           emit(params, progress.percent, progress.label);
         });
         remoteUrl = remote.url;
-        storageLabel = 'Cloudflare R2 persistent storage';
+        storageLabel = 'Persistent storage';
       } catch (err) {
         return {
           ok: false,
@@ -146,7 +146,7 @@ async function runLocalUpload(
         downloadPlatforms: existing?.downloadPlatforms || [],
         testedInstallPlatforms: existing?.testedInstallPlatforms || [],
       });
-      if (hasOwnerUploadKey()) {
+      if (isPersistentStorageConnected()) {
         const synced = await syncPersistentStudioData();
         if (!synced.ok) {
           return {
@@ -160,9 +160,9 @@ async function runLocalUpload(
       emit(
         params,
         100,
-        hasOwnerUploadKey()
-          ? 'Saved in persistent Cloudflare R2 storage.'
-          : 'Saved in this browser. Connect persistent storage to publish it.',
+        isPersistentStorageConnected()
+          ? 'Saved in persistent storage.'
+          : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
       );
       return {
         ok: true,
@@ -187,9 +187,9 @@ async function runLocalUpload(
     emit(
       params,
       100,
-      hasOwnerUploadKey()
-        ? 'Saved in persistent Cloudflare R2 storage.'
-        : 'Saved in this browser only.',
+      isPersistentStorageConnected()
+        ? 'Saved in persistent storage.'
+        : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
     );
     return {
       ok: true,

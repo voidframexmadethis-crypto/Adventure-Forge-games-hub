@@ -1,5 +1,6 @@
-// Client for persistent Cloudflare R2 storage through the same Cloudflare Worker.
-// The owner upload key is stored only in this browser. No Google service is used.
+// Client for the site's persistent storage.
+// Storage is built into the site hosting. The owner signs in with Freebuff once,
+// with no keys or settings to fill in. Files upload in chunks through the Worker.
 import type {StudioGameRecord} from '../../shared/types.ts';
 import {
   buildPublicCatalog,
@@ -8,11 +9,17 @@ import {
   saveLocalGame,
 } from './localStudioStore.ts';
 
-const OWNER_KEY_STORAGE = 'adventure-forge-owner-upload-key-v1';
+export interface PersistentStorageUser {
+  sub?: string;
+  name?: string;
+  email?: string;
+}
 
 export interface PersistentStorageTest {
   apiReachable: boolean;
   authorized: boolean;
+  signedIn?: boolean;
+  user?: PersistentStorageUser;
   code: string;
   message: string;
 }
@@ -22,159 +29,148 @@ export interface UploadProgress {
   label: string;
 }
 
-export function getOwnerUploadKey(): string {
-  try {
-    return (localStorage.getItem(OWNER_KEY_STORAGE) || '').trim();
-  } catch {
-    return '';
-  }
+let persistentAuthorized = false;
+
+export function isPersistentStorageConnected(): boolean {
+  return persistentAuthorized;
 }
 
-export function setOwnerUploadKey(key: string): void {
-  try {
-    localStorage.setItem(OWNER_KEY_STORAGE, key.trim());
-  } catch {
-    // Private browsing may block storage.
-  }
+export function getPersistentSignInUrl(): string {
+  return `/auth/freebuff/signin?returnTo=${encodeURIComponent('/#/owner-studio')}`;
 }
 
-export function clearOwnerUploadKey(): void {
-  try {
-    localStorage.removeItem(OWNER_KEY_STORAGE);
-  } catch {
-    // Nothing to clear.
-  }
-}
-
-export function hasOwnerUploadKey(): boolean {
-  return Boolean(getOwnerUploadKey());
-}
-
-function authHeaders(json = false): Record<string, string> {
-  const key = getOwnerUploadKey();
-  return {
-    ...(json ? {'Content-Type': 'application/json'} : {}),
-    ...(key ? {Authorization: `Bearer ${key}`} : {}),
-  };
-}
-
-async function errorFrom(res: Response, fallback: string): Promise<string> {
+async function errorInfo(
+  res: Response,
+  fallback: string,
+): Promise<{error: string; code: string}> {
   try {
     const data = (await res.json()) as {error?: string; code?: string};
-    if (data?.error) return data.error;
+    return {
+      error: data?.error || fallback,
+      code: data?.code || '',
+    };
   } catch {
-    // Keep fallback.
+    return {error: fallback, code: ''};
   }
-  return fallback;
 }
 
 export async function testPersistentStorage(): Promise<PersistentStorageTest> {
   let apiReachable = false;
-  let apiCode = '';
   try {
     const res = await fetch('/api/catalog', {cache: 'no-store'});
     const type = (res.headers.get('content-type') || '').toLowerCase();
     if (type.includes('application/json')) {
       apiReachable = true;
-      if (!res.ok) {
-        const data = (await res.json().catch(() => null)) as {code?: string} | null;
-        apiCode = data?.code || '';
-      }
     }
   } catch {
     apiReachable = false;
   }
 
   if (!apiReachable) {
+    persistentAuthorized = false;
     return {
       apiReachable: false,
       authorized: false,
-      code: 'WORKER_NOT_DEPLOYED',
-      message:
-        'Persistent storage API is not live on this site. Deploy the Worker from this repository with the R2 binding.',
-    };
-  }
-  if (apiCode === 'STORAGE_NOT_CONFIGURED') {
-    return {
-      apiReachable: true,
-      authorized: false,
-      code: apiCode,
-      message: 'The Worker is live, but the R2 bucket binding is missing.',
+      code: 'API_NOT_DEPLOYED',
+      message: 'Persistent storage is not live on this site yet.',
     };
   }
 
-  const key = getOwnerUploadKey();
-  if (!key) {
+  let signedIn = false;
+  try {
+    const res = await fetch('/auth/freebuff/session', {cache: 'no-store'});
+    const type = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && type.includes('application/json')) {
+      const data = (await res.json()) as {user?: PersistentStorageUser | null};
+      signedIn = Boolean(data?.user);
+    } else if (res.status === 404 || res.status === 503) {
+      persistentAuthorized = false;
+      return {
+        apiReachable: true,
+        authorized: false,
+        signedIn: false,
+        code: 'AUTH_NOT_CONFIGURED',
+        message: 'Sign in with Freebuff is not turned on for this site yet.',
+      };
+    }
+  } catch {
+    signedIn = false;
+  }
+
+  if (!signedIn) {
+    persistentAuthorized = false;
     return {
       apiReachable: true,
       authorized: false,
-      code: 'NO_KEY',
-      message:
-        'Persistent storage API is live. Enter the owner upload key to store files in Cloudflare R2.',
+      signedIn: false,
+      code: 'SIGN_IN_REQUIRED',
+      message: 'Sign in with Freebuff to save uploads and listings for all visitors.',
     };
   }
 
   try {
-    const res = await fetch('/api/studio/data', {
-      headers: authHeaders(),
-      cache: 'no-store',
-    });
+    const res = await fetch('/api/studio/data', {cache: 'no-store'});
     if (res.ok) {
+      const data = (await res.json().catch(() => null)) as {
+        user?: PersistentStorageUser;
+      } | null;
+      persistentAuthorized = true;
       return {
         apiReachable: true,
         authorized: true,
+        signedIn: true,
+        user: data?.user,
         code: 'CONNECTED',
-        message: 'Connected to persistent Cloudflare R2 storage.',
+        message: 'Connected to persistent storage.',
       };
     }
-    const data = (await res.json().catch(() => null)) as {code?: string; error?: string} | null;
+    persistentAuthorized = false;
+    const info = await errorInfo(res, `Persistent storage returned HTTP ${res.status}.`);
     if (res.status === 401) {
       return {
         apiReachable: true,
         authorized: false,
-        code: data?.code || 'OWNER_KEY_INVALID',
-        message: data?.error || 'The owner upload key is wrong.',
-      };
-    }
-    if (res.status === 503) {
-      return {
-        apiReachable: true,
-        authorized: false,
-        code: data?.code || 'STORAGE_NOT_CONFIGURED',
-        message: data?.error || 'The Worker upload key secret or R2 binding is not set.',
+        signedIn: false,
+        code: info.code || 'SIGN_IN_REQUIRED',
+        message: info.error || 'Sign in with Freebuff to save uploads for all visitors.',
       };
     }
     return {
       apiReachable: true,
       authorized: false,
-      code: data?.code || 'PERSISTENT_ERROR',
-      message: data?.error || `Persistent storage returned HTTP ${res.status}.`,
+      signedIn: true,
+      code: info.code || 'PERSISTENT_ERROR',
+      message: info.error,
     };
   } catch (err) {
+    persistentAuthorized = false;
     return {
       apiReachable: true,
       authorized: false,
+      signedIn: true,
       code: 'NETWORK_ERROR',
       message: err instanceof Error ? err.message : 'Could not reach persistent storage.',
     };
   }
 }
 
-export async function loadStudioDataFromR2(): Promise<{
+export async function loadStudioDataFromPersistentStorage(): Promise<{
   games: StudioGameRecord[];
   catalog: unknown;
+  user?: PersistentStorageUser;
 } | null> {
-  if (!hasOwnerUploadKey()) return null;
   try {
-    const res = await fetch('/api/studio/data', {
-      headers: authHeaders(),
-      cache: 'no-store',
-    });
+    const res = await fetch('/api/studio/data', {cache: 'no-store'});
     if (!res.ok) return null;
-    const data = (await res.json()) as {games?: StudioGameRecord[]; catalog?: unknown};
+    const data = (await res.json()) as {
+      games?: StudioGameRecord[];
+      catalog?: unknown;
+      user?: PersistentStorageUser;
+    };
     return {
       games: Array.isArray(data.games) ? data.games : [],
       catalog: data.catalog,
+      user: data.user,
     };
   } catch {
     return null;
@@ -185,26 +181,17 @@ export async function syncPersistentStudioData(
   games?: StudioGameRecord[],
   options?: {deletedIds?: string[]},
 ): Promise<{ok: boolean; code?: string; error?: string}> {
-  if (!hasOwnerUploadKey()) {
-    return {ok: false, code: 'NO_KEY', error: 'Persistent storage is not connected.'};
-  }
   try {
     const localGames = games || (await listLocalGames());
     // Read the current remote list first. A partial local list must never
     // replace games that other devices already saved.
-    const remoteRes = await fetch('/api/studio/data', {
-      headers: authHeaders(),
-      cache: 'no-store',
-    });
+    const remoteRes = await fetch('/api/studio/data', {cache: 'no-store'});
     if (!remoteRes.ok) {
-      return {
-        ok: false,
-        code: 'REMOTE_READ_FAILED',
-        error: await errorFrom(
-          remoteRes,
-          `Could not read the current persistent catalog (HTTP ${remoteRes.status}). No changes were saved.`,
-        ),
-      };
+      const info = await errorInfo(
+        remoteRes,
+        `Could not read the current persistent catalog (HTTP ${remoteRes.status}). No changes were saved.`,
+      );
+      return {ok: false, code: info.code || 'REMOTE_READ_FAILED', error: info.error};
     }
     const remoteData = (await remoteRes.json().catch(() => null)) as {
       games?: StudioGameRecord[];
@@ -222,15 +209,15 @@ export async function syncPersistentStudioData(
     const catalog = buildPublicCatalog(allGames);
     const res = await fetch('/api/studio/data', {
       method: 'PUT',
-      headers: authHeaders(true),
+      headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({games: allGames, catalog}),
     });
     if (!res.ok) {
-      return {
-        ok: false,
-        code: 'SYNC_FAILED',
-        error: await errorFrom(res, `Could not save the catalog to persistent storage (HTTP ${res.status}).`),
-      };
+      const info = await errorInfo(
+        res,
+        `Could not save the catalog to persistent storage (HTTP ${res.status}).`,
+      );
+      return {ok: false, code: info.code || 'SYNC_FAILED', error: info.error};
     }
     for (const game of allGames) {
       await saveLocalGame(game).catch(() => undefined);
@@ -245,12 +232,9 @@ export async function syncPersistentStudioData(
   }
 }
 
-export async function migrateLocalFilesToR2(
+export async function migrateLocalFilesToPersistentStorage(
   onProgress?: (progress: UploadProgress) => void,
 ): Promise<{ok: boolean; uploaded: number; skipped: number; error?: string}> {
-  if (!hasOwnerUploadKey()) {
-    return {ok: false, uploaded: 0, skipped: 0, error: 'Persistent storage is not connected.'};
-  }
   try {
     const files = await listLocalFiles();
     const games = await listLocalGames();
@@ -284,7 +268,7 @@ export async function migrateLocalFilesToR2(
       const uploadFile = new File([file.blob], file.name, {
         type: file.type || 'application/octet-stream',
       });
-      await uploadFileToR2(uploadFile, key, (progress) => onProgress?.(progress));
+      await uploadFileToPersistentStorage(uploadFile, key, (progress) => onProgress?.(progress));
       remember();
       uploaded += 1;
     }
@@ -314,7 +298,7 @@ export async function migrateLocalFilesToR2(
         externalStoragePath,
         storageProviderLabel:
           !game.storageProviderLabel || /browser/i.test(game.storageProviderLabel)
-            ? 'Cloudflare R2 persistent storage'
+            ? 'Persistent storage'
             : game.storageProviderLabel,
       });
     }
@@ -334,20 +318,15 @@ export async function migrateLocalFilesToR2(
   }
 }
 
-export async function uploadFileToR2(
+export async function uploadFileToPersistentStorage(
   file: File,
   key: string,
   onProgress?: (progress: UploadProgress) => void,
 ): Promise<{url: string; key: string}> {
-  if (!hasOwnerUploadKey()) {
-    throw new Error(
-      'Persistent storage is not connected. Enter the owner upload key in Owner Studio.',
-    );
-  }
   onProgress?.({percent: 2, label: 'Starting persistent upload...'});
   const startRes = await fetch('/api/studio/upload/start', {
     method: 'POST',
-    headers: authHeaders(true),
+    headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
       key,
       name: file.name,
@@ -378,7 +357,7 @@ export async function uploadFileToR2(
         `&partNumber=${partNumber}`;
       const res = await fetch(partUrl, {
         method: 'PUT',
-        headers: {...authHeaders(), 'Content-Type': 'application/octet-stream'},
+        headers: {'Content-Type': 'application/octet-stream'},
         body: chunk,
       });
       const data = (await res.json().catch(() => null)) as {
@@ -403,7 +382,7 @@ export async function uploadFileToR2(
 
     const completeRes = await fetch('/api/studio/upload/complete', {
       method: 'POST',
-      headers: authHeaders(true),
+      headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({key, uploadId: startData.uploadId, parts}),
     });
     const completeData = (await completeRes.json().catch(() => null)) as {
@@ -416,12 +395,12 @@ export async function uploadFileToR2(
           `Could not finish the persistent upload (HTTP ${completeRes.status}).`,
       );
     }
-    onProgress?.({percent: 100, label: 'Saved in persistent Cloudflare R2 storage.'});
+    onProgress?.({percent: 100, label: 'Saved in persistent storage.'});
     return {url: completeData.url, key};
   } catch (err) {
     void fetch('/api/studio/upload/abort', {
       method: 'POST',
-      headers: authHeaders(true),
+      headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({key, uploadId: startData.uploadId}),
     }).catch(() => undefined);
     throw err;

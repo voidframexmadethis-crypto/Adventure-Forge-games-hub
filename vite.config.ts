@@ -52,7 +52,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['uploads/**', 'catalog.json'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/auth\//],
         },
         devOptions: {
           enabled: false,
@@ -95,7 +95,7 @@ export default defineConfig(() => {
     },
     server: {
       // Local persistent storage API runs in `wrangler dev` on port 8787.
-      // Production uses the same Worker and R2 binding.
+      // Production uses the same Worker with the site's built-in storage binding.
       proxy: {
         '/api': 'http://127.0.0.1:8787',
       },

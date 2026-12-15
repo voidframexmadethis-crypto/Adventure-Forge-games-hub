@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import type {ChangeEvent, FormEvent} from 'react';
 import {
   AlertCircle,
@@ -61,15 +61,14 @@ import {
   saveLocalGamePatch,
 } from '../lib/localStudioStore.ts';
 import {
-  clearOwnerUploadKey,
-  hasOwnerUploadKey,
-  loadStudioDataFromR2,
-  migrateLocalFilesToR2,
-  setOwnerUploadKey,
+  getPersistentSignInUrl,
+  isPersistentStorageConnected,
+  loadStudioDataFromPersistentStorage,
+  migrateLocalFilesToPersistentStorage,
   syncPersistentStudioData,
   testPersistentStorage,
   type PersistentStorageTest,
-} from '../lib/r2Upload.ts';
+} from '../lib/persistentStore.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
@@ -275,10 +274,9 @@ export function OwnerStudioPage({
   const [localStats, setLocalStats] = useState({count: 0, bytes: 0});
   const [downloadingSite, setDownloadingSite] = useState(false);
   const [publishMessage, setPublishMessage] = useState<string | null>(null);
-  const [ownerKeyInput, setOwnerKeyInput] = useState('');
   const [persistentTest, setPersistentTest] = useState<PersistentStorageTest | null>(null);
-  const [connectingStorage, setConnectingStorage] = useState(false);
   const [persistentSyncing, setPersistentSyncing] = useState(false);
+  const didAutoSyncRef = useRef(false);
   const localMode = isLocalOwnerSession(studioToken);
 
   useEffect(() => {
@@ -295,8 +293,8 @@ export function OwnerStudioPage({
       await primeLocalMediaUrls();
       const local = await listLocalGames();
       let data = local;
-      if (hasOwnerUploadKey()) {
-        const remote = await loadStudioDataFromR2();
+      if (isPersistentStorageConnected()) {
+        const remote = await loadStudioDataFromPersistentStorage();
         if (remote && remote.games.length > 0) {
           const byId = new Map(local.map((game) => [game.id, game]));
           for (const game of remote.games) byId.set(game.id, game);
@@ -330,6 +328,30 @@ export function OwnerStudioPage({
       setStorageProbeError(null);
       const test = await testPersistentStorage();
       setPersistentTest(test);
+      if (test.authorized && !didAutoSyncRef.current) {
+        didAutoSyncRef.current = true;
+        setPersistentSyncing(true);
+        try {
+          const migration = await migrateLocalFilesToPersistentStorage((progress) => {
+            setPublishMessage(progress.label);
+          });
+          if (!migration.ok) {
+            setPublishMessage(
+              `Connected, but some local files could not be uploaded: ${migration.error || 'unknown error'}`,
+            );
+          } else if (migration.uploaded > 0) {
+            setPublishMessage(
+              `Uploaded ${migration.uploaded} local file${migration.uploaded === 1 ? '' : 's'} to persistent storage.`,
+            );
+          } else {
+            setPublishMessage(null);
+          }
+        } finally {
+          setPersistentSyncing(false);
+        }
+        await fetchStudioData();
+        await onRefreshCatalog();
+      }
     } catch (err) {
       setStorageProbeError(
         err instanceof Error ? err.message : 'Could not read local browser storage.',
@@ -337,10 +359,12 @@ export function OwnerStudioPage({
     } finally {
       setStorageLoading(false);
     }
-  }, [studioToken]);
+  }, [studioToken, fetchStudioData, onRefreshCatalog]);
 
   const syncNow = async (deletedIds: string[] = []): Promise<string> => {
-    if (!hasOwnerUploadKey()) return '';
+    if (!isPersistentStorageConnected()) {
+      return ' Sign in with Freebuff (Persistent storage panel) to publish for all visitors.';
+    }
     setPersistentSyncing(true);
     try {
       const synced = await syncPersistentStudioData(undefined, {deletedIds});
@@ -350,65 +374,6 @@ export function OwnerStudioPage({
     } finally {
       setPersistentSyncing(false);
     }
-  };
-
-  const handleConnectPersistentStorage = async () => {
-    const key = ownerKeyInput.trim();
-    if (!key) {
-      setPublishMessage('Enter the owner upload key.');
-      return;
-    }
-    setConnectingStorage(true);
-    setPublishMessage(null);
-    try {
-      setOwnerUploadKey(key);
-      const result = await testPersistentStorage();
-      setPersistentTest(result);
-      if (!result.authorized) {
-        if (result.code === 'OWNER_KEY_INVALID') clearOwnerUploadKey();
-        setPublishMessage(result.message);
-        return;
-      }
-      setOwnerKeyInput('');
-      setPersistentSyncing(true);
-      const migration = await migrateLocalFilesToR2((progress) => {
-        setPublishMessage(progress.label);
-      });
-      setPersistentSyncing(false);
-      await fetchStudioData();
-      await fetchStorageStatus();
-      await onRefreshCatalog();
-      if (!migration.ok) {
-        setPublishMessage(
-          `Connected, but some local files could not be uploaded: ${migration.error || 'unknown error'}`,
-        );
-      } else {
-        const uploadedNote =
-          migration.uploaded > 0
-            ? ` Uploaded ${migration.uploaded} local file${migration.uploaded === 1 ? '' : 's'}.`
-            : '';
-        setPublishMessage(
-          `Persistent storage connected.${uploadedNote} New uploads and listings are saved in Cloudflare R2.`,
-        );
-      }
-    } catch (err) {
-      setPublishMessage(
-        err instanceof Error ? err.message : 'Could not connect persistent storage.',
-      );
-    } finally {
-      setConnectingStorage(false);
-    }
-  };
-
-  const handleDisconnectPersistentStorage = () => {
-    clearOwnerUploadKey();
-    setPersistentTest({
-      apiReachable: true,
-      authorized: false,
-      code: 'NO_KEY',
-      message: 'Disconnected. Files now stay in this browser only.',
-    });
-    setPublishMessage('Disconnected from persistent storage. Existing remote files are not deleted.');
   };
 
   const handleDownloadSiteUpdate = async () => {
@@ -991,9 +956,9 @@ export function OwnerStudioPage({
             ? '— Published to storefront.'
             : '— Saved as Draft.'
         } ${
-          hasOwnerUploadKey()
-            ? 'Saved in persistent Cloudflare R2 storage.'
-            : 'Saved in this browser. Download the site update to publish it.'
+          isPersistentStorageConnected()
+            ? 'Saved in persistent storage.'
+            : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.'
         }`,
       );
     } catch {
@@ -1323,7 +1288,7 @@ export function OwnerStudioPage({
         </div>
       )}
 
-      {/* Persistent Cloudflare R2 storage */}
+      {/* Persistent storage */}
       <section
         aria-label="Persistent storage"
         className={`obsidian-surface rounded-2xl border px-5 py-4 space-y-3 ${
@@ -1344,12 +1309,20 @@ export function OwnerStudioPage({
             <div className="min-w-0">
               <p className="text-sm font-semibold text-white">
                 {persistentTest?.authorized
-                  ? 'Persistent storage connected (Cloudflare R2)'
+                  ? 'Persistent storage connected'
                   : 'Persistent storage not connected'}
               </p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
                 {persistentTest?.message || 'Checking persistent storage...'}
-                {' '}No app-level file size or game count cap. Cloudflare R2 billing applies after the free tier.
+                {persistentTest?.authorized ? (
+                  <>
+                    {' '}Signed in as{' '}
+                    {persistentTest.user?.name || persistentTest.user?.email || 'Freebuff owner'}. Files
+                    and listings are saved online and visible to every visitor.
+                  </>
+                ) : (
+                  ' No keys or settings are needed. No app-level file size or game count cap.'
+                )}
               </p>
             </div>
           </div>
@@ -1366,50 +1339,38 @@ export function OwnerStudioPage({
           )}
         </div>
 
-        {!persistentTest?.authorized && (
-          <div className="pt-3 border-t border-white/[0.07] space-y-2">
-            <label htmlFor="owner-upload-key" className="block text-xs font-medium text-zinc-300">
-              Owner upload key (Worker secret OWNER_UPLOAD_KEY)
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                id="owner-upload-key"
-                type="password"
-                autoComplete="off"
-                value={ownerKeyInput}
-                onChange={(e) => setOwnerKeyInput(e.target.value)}
-                placeholder="Enter the same key you set in Cloudflare"
-                className="flex-1 min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
-              />
-              <button
-                type="button"
-                disabled={connectingStorage || !ownerKeyInput.trim()}
-                onClick={() => void handleConnectPersistentStorage()}
-                className="gold-pill-button min-h-[44px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
-              >
-                <HardDrive className="w-3.5 h-3.5" />
-                <span>{connectingStorage ? 'Connecting...' : 'Connect persistent storage'}</span>
-              </button>
-            </div>
+        {persistentTest && !persistentTest.authorized && persistentTest.code === 'SIGN_IN_REQUIRED' && (
+          <div className="pt-3 border-t border-white/[0.07] flex flex-col sm:flex-row sm:items-center gap-3">
+            <a
+              href={getPersistentSignInUrl()}
+              className="gold-pill-button min-h-[44px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>Sign in with Freebuff</span>
+            </a>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              The key stays in this browser and is never saved in the repository. Persistent storage
-              needs the Worker deployed with the FORGE_BUCKET R2 binding.
+              Sign in once with your Freebuff account. The first account that signs in becomes the
+              storage owner. No setup, no keys, and no Cloudflare account needed.
             </p>
           </div>
         )}
 
-        {persistentTest?.authorized && (
+        {(persistentTest?.authorized || persistentTest?.code === 'NOT_OWNER') && (
           <div className="pt-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-emerald-300">
-              Files and listings are saved across devices in Cloudflare R2.
+            <span className={persistentTest?.authorized ? 'text-emerald-300' : 'text-amber-300'}>
+              {persistentTest?.authorized
+                ? 'Files and listings are saved online for every visitor.'
+                : 'Sign out, then sign in with the owner account.'}
             </span>
-            <button
-              type="button"
-              onClick={handleDisconnectPersistentStorage}
-              className="min-h-[34px] px-3 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
-            >
-              Disconnect
-            </button>
+            <form method="post" action="/auth/freebuff/signout">
+              <input type="hidden" name="returnTo" value="/#/owner-studio" />
+              <button
+                type="submit"
+                className="min-h-[34px] px-3 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
+              >
+                Sign out
+              </button>
+            </form>
           </div>
         )}
 
@@ -1436,7 +1397,7 @@ export function OwnerStudioPage({
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
                 {localStats.count} file{localStats.count === 1 ? '' : 's'} cached on this device
                 {' '}({(localStats.bytes / 1024 / 1024).toFixed(2)} MB). Use the zip to move a copy
-                through GitHub. The live store uses persistent storage when connected.
+                through GitHub. The live store uses persistent storage when you sign in with Freebuff.
               </p>
             </div>
           </div>

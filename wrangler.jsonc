@@ -1,6 +1,7 @@
 {
-  // Cloudflare Worker for the static Adventure Forge site and persistent content.
-  // No Google Cloud Run and no separate backend server.
+  // Local development config for the Worker (wrangler dev).
+  // The deployed site uses the built-in site storage binding FILES and
+  // Sign in with Freebuff. No Cloudflare account setup or keys are needed.
   "name": "adventure-forge-games-hub",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
@@ -8,11 +9,11 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/auth/*"]
   },
   "r2_buckets": [
     {
-      "binding": "FORGE_BUCKET",
+      "binding": "FILES",
       "bucket_name": "adventure-forge-content"
     }
   ]

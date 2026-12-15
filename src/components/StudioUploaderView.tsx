@@ -29,7 +29,7 @@ import {
   VIDEO_ACCEPT_ATTRIBUTE,
 } from '../../shared/uploadTypes.ts';
 import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
-import {hasOwnerUploadKey} from '../lib/r2Upload.ts';
+import {isPersistentStorageConnected} from '../lib/persistentStore.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 export interface UploaderFormState {
@@ -132,8 +132,8 @@ export function StudioUploaderView({
     [form.screenshotsText],
   );
 
-  // Saves cover art, banners, screenshots, audio and video to persistent Cloudflare R2
-  // when connected, with a browser copy for preview. No app-level size cap.
+  // Saves cover art, banners, screenshots, audio and video to persistent storage
+  // when signed in, with a browser copy for preview. No app-level size cap.
   const uploadMediaWithProgress = async (
     file: File,
     label: string,
@@ -158,7 +158,7 @@ export function StudioUploaderView({
       onStatusMessage(result.error);
       return;
     }
-    const persistent = hasOwnerUploadKey();
+    const persistent = isPersistentStorageConnected();
     setUploadProgress({
       label: `${label} saved ${persistent ? 'to persistent storage' : 'in this browser'}`,
       percent: 100,
@@ -166,14 +166,14 @@ export function StudioUploaderView({
     onDone(result.asset.url, result.asset.originalName);
     onStatusMessage(
       persistent
-        ? `Saved ${result.asset.originalName} to persistent Cloudflare R2 storage.`
-        : `Saved ${result.asset.originalName} in this browser.`,
+        ? `Saved ${result.asset.originalName} to persistent storage.`
+        : `Saved ${result.asset.originalName} in this browser. Sign in with Freebuff to publish it for all visitors.`,
     );
     void onUploadCompleted();
     window.setTimeout(() => setUploadProgress(null), 1600);
   };
 
-  // Saves a game file to persistent Cloudflare R2 in chunks when connected.
+  // Saves a game file to persistent storage in chunks when signed in.
   // The browser keeps a local copy for preview. No app-level size cap.
   const uploadZipBundleWithProgress = async (file: File) => {
     setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
@@ -218,9 +218,9 @@ export function StudioUploaderView({
     setFormPwaBundle(result.pwaBundle);
     await onUploadCompleted(result.game);
     onStatusMessage(
-      hasOwnerUploadKey()
-        ? `Package saved for "${result.game.title}" in persistent Cloudflare R2 storage.`
-        : `Package saved for "${result.game.title}". Download the site update to publish it.`,
+      isPersistentStorageConnected()
+        ? `Package saved for "${result.game.title}" in persistent storage.`
+        : `Package saved for "${result.game.title}". Sign in with Freebuff to publish it for all visitors.`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
   };
@@ -416,7 +416,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Files go to persistent storage when connected. No app-level size cap.
+                Files go to persistent storage when you sign in. No app-level size cap.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />

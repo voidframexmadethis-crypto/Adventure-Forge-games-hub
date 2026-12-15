@@ -9,10 +9,15 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "splain:test": "tsx scripts/test-splain.ts",
+    "build:worker": "esbuild worker/index.ts --bundle --format=esm --platform=neutral --target=es2022 --outfile=build/worker.js --log-level=warning",
+    "build:site": "npm run build && npm run build:worker",
+    "test:storage": "bun scripts/test-persistent-worker.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@freebuff/auth": "^0.1.0",
     "@google-cloud/storage": "^9.0.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
