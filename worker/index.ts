@@ -4,14 +4,13 @@
 // public media requests go to the Express backend through the shared bridge.
 // Without this route the Worker answers /api/* with the SPA HTML (GET) or 405
 // (POST), which is what "cloud upload session could not be created" reported.
-import {proxyApiRequest} from './apiBridge';
+import {backendStatusResponse, proxyApiRequest, type ApiBridgeEnv} from './apiBridge';
 
 interface StaticAssetsBinding {
   fetch(request: Request): Promise<Response>;
 }
 
-interface WorkerEnv {
-  BACKEND_ORIGIN?: string;
+interface WorkerEnv extends ApiBridgeEnv {
   ASSETS: StaticAssetsBinding;
 }
 
@@ -28,6 +27,9 @@ export default {
       );
     }
     const url = new URL(request.url);
+    if (url.pathname === '/api/backend-status') {
+      return backendStatusResponse(env);
+    }
     if (url.pathname.startsWith('/api/') || url.pathname === '/api') {
       return proxyApiRequest(request, env);
     }

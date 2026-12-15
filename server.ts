@@ -1849,6 +1849,20 @@ async function startServer() {
     res.status(404).json({error: 'File not found'});
   });
 
+  // Public health check used by the Cloudflare bridge and uptime probes.
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      service: 'adventure-forge-games-hub',
+      time: new Date().toISOString(),
+      storage: {
+        provider: 'Google Cloud Storage',
+        bucketConfigured: getGcsConfig().configured,
+      },
+    });
+  });
+
   // Public integration readiness summary (booleans only, never secrets)
   app.get('/api/integrations/status', (_req, res) => {
     const store = loadStore();

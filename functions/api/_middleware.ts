@@ -9,11 +9,11 @@
  * Keep this route limited to /api so static storefront assets are served
  * directly by Cloudflare Pages. Uploads are forwarded by functions/uploads.
  */
-import {proxyApiRequest} from '../../worker/apiBridge';
+import {proxyApiRequest, type ApiBridgeEnv} from '../../worker/apiBridge';
 
 interface PagesApiContext {
   request: Request;
-  env?: {BACKEND_ORIGIN?: string};
+  env?: ApiBridgeEnv;
 }
 
 export async function onRequest({request, env}: PagesApiContext): Promise<Response> {

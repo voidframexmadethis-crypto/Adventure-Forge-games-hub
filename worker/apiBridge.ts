@@ -9,6 +9,33 @@
 
 export interface ApiBridgeEnv {
   BACKEND_ORIGIN?: string;
+  [key: string]: unknown;
+}
+
+// The deployment may already hold the backend URL under an older name. Read every
+// supported name so the site connects without a new manual setting when one exists.
+export const BACKEND_ENV_KEYS = [
+  'BACKEND_ORIGIN',
+  'BACKEND_URL',
+  'API_ORIGIN',
+  'API_URL',
+  'EXPRESS_ORIGIN',
+  'SERVER_URL',
+  'APP_URL',
+  'CLOUD_RUN_URL',
+] as const;
+
+function envString(env: ApiBridgeEnv | undefined, key: string): string {
+  const value = env?.[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function describeBackendConfig(env: ApiBridgeEnv | undefined): {
+  configured: boolean;
+  variablesSet: string[];
+} {
+  const variablesSet = BACKEND_ENV_KEYS.filter((key) => Boolean(envString(env, key)));
+  return {configured: variablesSet.length > 0, variablesSet};
 }
 
 export interface ProxyOptions {
@@ -17,15 +44,18 @@ export interface ProxyOptions {
 }
 
 export function resolveBackendOrigin(env: ApiBridgeEnv | undefined): string | null {
-  const raw = (env?.BACKEND_ORIGIN || '').trim();
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    return parsed.origin;
-  } catch {
-    return null;
+  for (const key of BACKEND_ENV_KEYS) {
+    const raw = envString(env, key);
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+      return parsed.origin;
+    } catch {
+      // Ignore a malformed value and try the next supported name.
+    }
   }
+  return null;
 }
 
 function jsonError(status: number, code: string, error: string, hint: string): Response {
@@ -45,11 +75,12 @@ export async function proxyApiRequest(
 ): Promise<Response> {
   const origin = resolveBackendOrigin(env);
   if (!origin) {
+    const config = describeBackendConfig(env);
     return jsonError(
       502,
       'API_BACKEND_NOT_CONFIGURED',
-      'The Adventure Forge API backend is not connected to this site: BACKEND_ORIGIN is not set on the Cloudflare deployment.',
-      'Set BACKEND_ORIGIN to the Express backend base URL (for example https://<cloud-run-service>.<region>.run.app) in the Cloudflare Worker settings, then redeploy.',
+      `The Adventure Forge API backend is not connected to this site: no backend URL is set on the Cloudflare deployment (checked ${BACKEND_ENV_KEYS.join(', ')}; set: ${config.variablesSet.length > 0 ? config.variablesSet.join(', ') : 'none'}).`,
+      'Set BACKEND_ORIGIN to the public base URL of the existing Express backend in the Cloudflare Worker settings, then redeploy. Open /api/backend-status for a full diagnostic.',
     );
   }
 
@@ -109,4 +140,92 @@ export async function proxyApiRequest(
   }
 
   return upstream;
+}
+
+// Public diagnostic: says which backend URL is configured and what it answers.
+// It never returns a secret, only the public host and the probe result.
+export async function backendStatusResponse(
+  env: ApiBridgeEnv | undefined,
+): Promise<Response> {
+  const config = describeBackendConfig(env);
+  const origin = resolveBackendOrigin(env);
+  if (!origin) {
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        code: 'API_BACKEND_NOT_CONFIGURED',
+        configured: false,
+        variablesSet: config.variablesSet,
+        checkedVariables: BACKEND_ENV_KEYS,
+        error:
+          'No backend URL is set on this Cloudflare deployment. The storefront is static only, so /api/* cannot reach the Express backend.',
+        hint:
+          'Set BACKEND_ORIGIN (or BACKEND_URL / API_URL) to the public base URL of the existing Express backend, then redeploy.',
+      }),
+      {status: 502, headers: {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'}},
+    );
+  }
+
+  let probeStatus = 0;
+  let probeType = '';
+  let redirectHost = '';
+  let healthy = false;
+  let probeError = '';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const probe = await fetch(`${origin}/api/health`, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {Accept: 'application/json'},
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    probeStatus = probe.status;
+    probeType = (probe.headers.get('content-type') || '').toLowerCase();
+    if (probe.status >= 300 && probe.status < 400) {
+      const location = probe.headers.get('location') || '';
+      try {
+        redirectHost = new URL(location, `${origin}/api/health`).host;
+      } catch {
+        redirectHost = '';
+      }
+    }
+    healthy = probe.status === 200 && probeType.includes('application/json');
+  } catch (err) {
+    probeError = err instanceof Error ? err.message : 'network error';
+  }
+
+  const loginWall = Boolean(redirectHost && redirectHost !== new URL(origin).host);
+  return new Response(
+    JSON.stringify({
+      ok: healthy,
+      configured: true,
+      variablesSet: config.variablesSet,
+      backendHost: new URL(origin).host,
+      probe: {
+        path: '/api/health',
+        status: probeStatus,
+        contentType: probeType,
+        redirectHost,
+        error: probeError,
+      },
+      error: healthy
+        ? null
+        : loginWall
+          ? `The configured backend redirects to ${redirectHost}, which is a sign-in page, not the Express API.`
+          : probeError
+            ? `The configured backend could not be reached: ${probeError}`
+            : `The configured backend answered HTTP ${probeStatus}${probeType ? ` (${probeType})` : ''} instead of the Express health JSON.`,
+      hint: healthy
+        ? null
+        : loginWall
+          ? 'Use a publicly reachable Express backend URL. An AI Studio preview URL needs a Google sign-in and cannot serve the storefront.'
+          : 'Check that the Express backend is running, public, and serves /api/health.',
+    }),
+    {
+      status: healthy ? 200 : 502,
+      headers: {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'},
+    },
+  );
 }

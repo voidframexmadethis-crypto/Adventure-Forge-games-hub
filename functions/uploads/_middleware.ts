@@ -2,11 +2,11 @@
  * Forwards public storefront media (/uploads/*) to the Express backend, which
  * serves local media or redirects to a short-lived Google Cloud Storage URL.
  */
-import {proxyApiRequest} from '../../worker/apiBridge';
+import {proxyApiRequest, type ApiBridgeEnv} from '../../worker/apiBridge';
 
 interface PagesUploadsContext {
   request: Request;
-  env?: {BACKEND_ORIGIN?: string};
+  env?: ApiBridgeEnv;
 }
 
 export async function onRequest({request, env}: PagesUploadsContext): Promise<Response> {

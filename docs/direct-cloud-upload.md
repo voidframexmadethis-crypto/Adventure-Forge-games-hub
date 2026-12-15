@@ -80,10 +80,24 @@ bridge in `worker/apiBridge.ts`. Pages deployments use `functions/api/_middlewar
 | --- | --- | --- |
 | `BACKEND_ORIGIN` | Cloudflare Worker / Pages environment variables | Base URL of the Express backend, for example `https://adventure-forge-api-xxxx.us-west1.run.app` |
 
-If `BACKEND_ORIGIN` is missing, unreachable, or points to a login page, the bridge answers
+The bridge also reads the older names `BACKEND_URL`, `API_ORIGIN`, `API_URL`,
+`EXPRESS_ORIGIN`, `SERVER_URL`, `APP_URL` and `CLOUD_RUN_URL`, so an existing deployment
+variable is used without a new setting.
+
+If no backend URL is set, or it is unreachable or points to a login page, the bridge answers
 JSON with code `API_BACKEND_NOT_CONFIGURED`, `API_BACKEND_UNREACHABLE`,
 `API_BACKEND_REDIRECTED` or `API_BACKEND_HTML` and a hint. It never passes an HTML page to
 the storefront.
+
+Open `https://<storefront>/api/backend-status` for a public diagnostic. It lists the
+backend variable names that are set (names only, never values), the backend host, and the
+result of a real `GET /api/health` probe: status, content type and redirect host. If the
+probe redirects to `aistudio.google.com`, the configured URL is an AI Studio preview app
+behind Google sign-in and cannot serve the storefront. Use a public Express URL instead.
+
+The Express backend answers `GET /api/health` with
+`{"ok":true,"service":"adventure-forge-games-hub","storage":{"provider":"Google Cloud Storage","bucketConfigured":true}}`.
+That endpoint is public and contains no secrets.
 
 Steps for an administrator:
 

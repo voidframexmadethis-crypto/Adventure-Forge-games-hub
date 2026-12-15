@@ -876,7 +876,20 @@ async function main() {
     pass('HTML game file stays private, not served as public media');
   }
 
-  // 17. Storage status reports the real provider, bucket, identity and session readiness.
+  // 17. Public health check for the Cloudflare bridge.
+  {
+    const res = await fetch(`${APP_BASE}/api/health`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /application\/json/);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.service, 'adventure-forge-games-hub');
+    assert.equal(body.storage.provider, 'Google Cloud Storage');
+    assert.equal(body.storage.bucketConfigured, true);
+    pass('backend health check returns JSON with storage configuration');
+  }
+
+  // 18. Storage status reports the real provider, bucket, identity and session readiness.
   {
     const res = await fetch(`${APP_BASE}/api/studio/storage/status`, {headers: {cookie}});
     assert.equal(res.status, 200);
@@ -896,7 +909,7 @@ async function main() {
   await waitForClose(APP_PORT);
   await sleep(300);
 
-  // 18. Missing bucket name: clear error, no local fallback.
+  // 19. Missing bucket name: clear error, no local fallback.
   {
     const noCloudApp = startApp({GCS_BUCKET_NAME: ''});
     await waitForPort(APP_PORT);
@@ -925,7 +938,7 @@ async function main() {
   await waitForClose(APP_PORT);
   await sleep(300);
 
-  // 19. Bucket that does not exist: the real reason, with the bucket name.
+  // 20. Bucket that does not exist: the real reason, with the bucket name.
   {
     const wrongApp = startApp({GCS_BUCKET_NAME: 'adventure-forge-missing-bucket'});
     await waitForPort(APP_PORT);
