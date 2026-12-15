@@ -126,5 +126,3 @@ export default {
     }
   },
 };
-
-// Worker build verification marker.
