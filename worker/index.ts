@@ -10,14 +10,8 @@ interface StaticAssetsBinding {
   fetch(request: Request): Promise<Response>;
 }
 
-export interface StorageNamespaceLike {
-  idFromName(name: string): unknown;
-  get(id: unknown): {fetch(input: Request | string, init?: RequestInit): Promise<Response>};
-}
-
 interface WorkerEnv {
   ASSETS: StaticAssetsBinding;
-  STORAGE_LIBRARY?: StorageNamespaceLike;
   APP_ORIGIN?: string;
   SPLAIN_API_KEY?: string;
 }
@@ -110,21 +104,6 @@ export async function handleRequest(
     }
   }
 
-  if (path === '/api/storage' || path.startsWith('/api/storage/')) {
-    const id = env.STORAGE_LIBRARY?.idFromName('library');
-    if (!env.STORAGE_LIBRARY || !id) {
-      return json(503, {
-        code: 'STORAGE_BINDING_MISSING',
-        error:
-          'Adventure Forge Storage is not bound to this Cloudflare Worker. Add the SQLite-backed Durable Object binding STORAGE_LIBRARY and redeploy.',
-      });
-    }
-    const stub = env.STORAGE_LIBRARY.get(id);
-    const forwarded = new URL(request.url);
-    forwarded.pathname = path.slice('/api/storage'.length) || '/health';
-    return stub.fetch(new Request(forwarded.toString(), request));
-  }
-
   if (path.startsWith('/api/')) {
     return json(404, {code: 'API_NOT_FOUND', error: 'API route not found.'});
   }
@@ -147,3 +126,5 @@ export default {
     }
   },
 };
+
+// Worker build verification marker.
