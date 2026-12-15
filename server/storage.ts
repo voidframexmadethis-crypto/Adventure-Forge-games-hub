@@ -406,12 +406,13 @@ export async function uploadObjectToGcs(params: {
 export async function getGcsDownloadDelivery(params: {
   objectKey: string;
   downloadName: string;
+  firebaseConfig?: FirebaseConfigSummary;
 }): Promise<
   | {mode: 'signed_url'; url: string}
   | {mode: 'stream'; stream: Readable; sizeBytes?: number; contentType?: string}
   | {mode: 'error'; error: string}
 > {
-  const gcs = getGcsConfig();
+  const gcs = getGcsConfig(params.firebaseConfig);
   if (!gcs.bucketName) {
     return {mode: 'error', error: 'GCS_BUCKET_NAME is not configured.'};
   }
@@ -570,7 +571,7 @@ export async function exportIndependentBackup(params: {
   const buffer = Buffer.from(serialized, 'utf8');
   const sha256 = computeSha256Hex(buffer);
 
-  const gcs = getGcsConfig();
+  const gcs = getGcsConfig(params.firebaseConfig);
   const backupBucket = gcs.backupBucketName || gcs.bucketName;
   if (!backupBucket) {
     return {
@@ -648,7 +649,7 @@ export async function migrateLocalDataToDurableStorage(params: {
     firebaseConfig: params.firebaseConfig,
   });
 
-  const gcs = getGcsConfig();
+  const gcs = getGcsConfig(params.firebaseConfig);
   const localUploads = scanLocalUploads(params.uploadsDir);
   const plannedFiles = localUploads.map((file) => {
     const matchedGame = params.mirror.games.find(
