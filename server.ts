@@ -1862,6 +1862,7 @@ async function startServer() {
       const gcsDelivery = await getGcsDownloadDelivery({
         objectKey: target.objectKey,
         downloadName,
+        firebaseConfig: FIREBASE_PROJECT,
       });
       if (gcsDelivery.mode === 'signed_url') {
         recordServerAnalyticsEvent(req, {
