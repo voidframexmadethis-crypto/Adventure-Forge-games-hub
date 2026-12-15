@@ -10,10 +10,12 @@ import type {UploadKind} from '../../shared/uploadTypes.ts';
 import type {PwaBundleInfo, StudioGameRecord} from '../../shared/types.ts';
 import {
   buildPwaBundle,
+  createLocalFilePath,
   getLocalGame,
   resolveMediaUrl,
   saveLocalFile,
   saveLocalGamePatch,
+  setLocalPreviewUrl,
 } from './localStudioStore.ts';
 import {
   isPersistentStorageConnected,
@@ -99,18 +101,30 @@ async function runLocalUpload(
   }
 
   try {
-    emit(params, 5, `Saving ${file.name} in this browser...`);
-    const stored = await saveLocalFile(file, params.kind === 'package' ? 'package' : 'media');
+    const kind = params.kind === 'package' ? 'package' : 'media';
+    const persistent = isPersistentStorageConnected();
+    emit(
+      params,
+      5,
+      persistent
+        ? `Uploading ${file.name} to persistent storage...`
+        : `Saving ${file.name} in this browser...`,
+    );
 
-    let remoteUrl = '';
+    let fileUrl = '';
+    let storagePath = '';
+    let storageType = file.type || 'application/octet-stream';
     let storageLabel = 'Browser only (not persistent yet)';
-    if (isPersistentStorageConnected()) {
-      emit(params, 10, 'Starting persistent upload...');
+
+    if (persistent) {
+      // The file goes straight to persistent storage. It is not copied into
+      // browser storage, so the browser's own quota is not a limit.
+      storagePath = createLocalFilePath(file, kind);
       try {
-        const remote = await uploadFileToPersistentStorage(file, stored.path, (progress) => {
+        const remote = await uploadFileToPersistentStorage(file, storagePath, (progress) => {
           emit(params, progress.percent, progress.label);
         });
-        remoteUrl = remote.url;
+        fileUrl = remote.url;
         storageLabel = 'Persistent storage';
       } catch (err) {
         return {
@@ -119,12 +133,17 @@ async function runLocalUpload(
           code: 'PERSISTENT_UPLOAD_FAILED',
           error: `Persistent upload failed: ${
             err instanceof Error ? err.message : 'unknown error'
-          } The file was kept in this browser only.`,
+          } The file was not saved.`,
         };
       }
+      setLocalPreviewUrl(storagePath, file);
+    } else {
+      const stored = await saveLocalFile(file, kind);
+      storagePath = stored.path;
+      storageType = stored.type;
+      fileUrl = stored.url;
+      emit(params, 92, 'Finishing upload...');
     }
-    emit(params, 92, 'Finishing upload...');
-    const fileUrl = remoteUrl || stored.url;
 
     if (params.kind === 'package') {
       const existing = params.gameId ? await getLocalGame(params.gameId) : null;
@@ -139,14 +158,14 @@ async function runLocalUpload(
         downloadPackageUrl: fileUrl,
         externalStoragePath: params.externalStoragePath?.trim() || existing?.externalStoragePath || fileUrl,
         storageProviderLabel: storageLabel,
-        gcsObjectKey: stored.path,
+        gcsObjectKey: storagePath,
         pwaBundle,
         deliveryType: existing?.deliveryType || 'download',
         downloadFormatLabel: existing?.downloadFormatLabel || 'Static package',
         downloadPlatforms: existing?.downloadPlatforms || [],
         testedInstallPlatforms: existing?.testedInstallPlatforms || [],
       });
-      if (isPersistentStorageConnected()) {
+      if (persistent) {
         const synced = await syncPersistentStudioData();
         if (!synced.ok) {
           return {
@@ -156,21 +175,21 @@ async function runLocalUpload(
             error: `The file reached persistent storage, but the catalog could not be saved: ${synced.error || 'unknown error'}`,
           };
         }
+        emit(params, 100, 'Saved in persistent storage.');
+      } else {
+        emit(
+          params,
+          100,
+          'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
+        );
       }
-      emit(
-        params,
-        100,
-        isPersistentStorageConnected()
-          ? 'Saved in persistent storage.'
-          : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
-      );
       return {
         ok: true,
         response: {
           kind: 'package',
           game,
           pwaBundle,
-          upload: emptyChecksums(stored.path, file.size),
+          upload: emptyChecksums(storagePath, file.size),
         },
       };
     }
@@ -179,15 +198,15 @@ async function runLocalUpload(
       url: fileUrl,
       originalName: file.name,
       sizeBytes: file.size,
-      contentType: stored.type,
-      gcsObjectKey: stored.path,
+      contentType: storageType,
+      gcsObjectKey: storagePath,
       crc32c: '',
       md5Hash: '',
     };
     emit(
       params,
       100,
-      isPersistentStorageConnected()
+      persistent
         ? 'Saved in persistent storage.'
         : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
     );
@@ -196,7 +215,7 @@ async function runLocalUpload(
       response: {
         kind: 'media',
         asset,
-        upload: emptyChecksums(stored.path, file.size),
+        upload: emptyChecksums(storagePath, file.size),
       },
     };
   } catch (err) {

@@ -124,11 +124,37 @@ export async function listLocalFiles(): Promise<LocalFileRecord[]> {
   }
 }
 
+export function createLocalFilePath(file: File, kind: 'media' | 'package'): string {
+  return `uploads/${kind}/${Date.now()}-${randomId()}-${safeFileName(file.name)}`;
+}
+
+export function setLocalPreviewUrl(path: string, blob: Blob): void {
+  if (!objectUrls.has(path)) {
+    objectUrls.set(path, URL.createObjectURL(blob));
+  }
+}
+
+export async function deleteLocalFile(path: string): Promise<void> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(FILES, 'readwrite');
+    tx.objectStore(FILES).delete(path);
+    await transactionDone(tx);
+  } finally {
+    db.close();
+  }
+  const url = objectUrls.get(path);
+  if (url) {
+    URL.revokeObjectURL(url);
+    objectUrls.delete(path);
+  }
+}
+
 export async function saveLocalFile(
   file: File,
   kind: 'media' | 'package',
 ): Promise<{path: string; url: string; name: string; size: number; type: string}> {
-  const path = `uploads/${kind}/${Date.now()}-${randomId()}-${safeFileName(file.name)}`;
+  const path = createLocalFilePath(file, kind);
   const record: LocalFileRecord = {
     path,
     name: file.name,

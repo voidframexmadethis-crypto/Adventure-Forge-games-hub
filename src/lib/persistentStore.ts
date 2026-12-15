@@ -4,6 +4,7 @@
 import type {StudioGameRecord} from '../../shared/types.ts';
 import {
   buildPublicCatalog,
+  deleteLocalFile,
   listLocalFiles,
   listLocalGames,
   saveLocalGame,
@@ -256,6 +257,7 @@ export async function migrateLocalFilesToPersistentStorage(
         if (head.ok) {
           remember();
           skipped += 1;
+          await deleteLocalFile(key).catch(() => undefined);
           continue;
         }
       } catch {
@@ -271,6 +273,9 @@ export async function migrateLocalFilesToPersistentStorage(
       await uploadFileToPersistentStorage(uploadFile, key, (progress) => onProgress?.(progress));
       remember();
       uploaded += 1;
+      // The file is safe online now. Remove the browser copy to keep local
+      // storage small when many games are uploaded.
+      await deleteLocalFile(key).catch(() => undefined);
     }
 
     const rewrite = (url: string): string => {

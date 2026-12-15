@@ -38,12 +38,16 @@ another device. Deleting a game removes only that game.
 
 ## Limits
 
-- No app-level limit on the number of games or on file size.
+- The app has no cap on the number of games, the catalog size, the number of
+  uploads, or file size.
 - Each chunk sent to the Worker can be up to 40 MB. Files upload in as many
   chunks as needed.
-- Hosting free-plan quotas apply: 2 GB object storage, 200,000 requests per
-  month, 20,000 per day, and related read/write limits. Usage beyond the plan
-  requires an upgrade; storage itself has no hard object-count cap.
+- When signed in, files go straight to persistent storage and are not copied
+  into browser storage, so browser storage quota is not a limit.
+- The hosting plan sets the outer limit: the free plan includes 2 GB of object
+  storage, 200,000 requests per month, and related read/write limits. No
+  provider offers unlimited free storage. To raise the limit, upgrade the
+  hosting plan at https://freebuff.com/plans.
 
 ## Backup path
 
