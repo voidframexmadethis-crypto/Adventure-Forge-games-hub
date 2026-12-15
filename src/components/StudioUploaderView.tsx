@@ -177,8 +177,8 @@ export function StudioUploaderView({
     window.setTimeout(() => setUploadProgress(null), 1600);
   };
 
-  // Uploads a game ZIP to GitHub Releases through the Worker.
-  // The browser keeps a local preview only. No app-level size cap.
+  // Saves a game file to persistent storage in chunks when signed in.
+  // The browser keeps a local copy for preview. No app-level size cap.
   const uploadZipBundleWithProgress = async (file: File) => {
     setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
 
@@ -190,8 +190,6 @@ export function StudioUploaderView({
           : {},
       gameId: form.id || undefined,
       title: form.title.trim() || undefined,
-      version: form.versionPlaceholder.trim() || undefined,
-      description: form.description.trim() || undefined,
       publishNow: form.status === 'published',
       externalStoragePath: form.externalStoragePath.trim() || undefined,
       onProgress: ({percent, label}) => setUploadProgress({label, percent}),
@@ -210,7 +208,7 @@ export function StudioUploaderView({
     const persistent = isPersistentStorageConnected();
     setUploadProgress({
       label: persistent
-        ? 'ZIP uploaded to GitHub Releases.'
+        ? 'ZIP saved in persistent storage.'
         : 'ZIP saved in this browser only.',
       percent: 100,
     });
@@ -255,8 +253,8 @@ export function StudioUploaderView({
     onStatusMessage(
       persistent
         ? form.status === 'published'
-          ? `Package uploaded to GitHub Releases for "${result.game.title}". Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab.${releaseNote}`
-          : `Package uploaded to GitHub Releases for "${result.game.title}". A draft release is ready in the Releases tab. Press Publish to Storefront to publish it.${releaseNote}`
+          ? `Package saved for "${result.game.title}" in persistent storage. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab.${releaseNote}`
+          : `Package saved for "${result.game.title}" in persistent storage. A draft release is ready in the Releases tab. Press Publish to Storefront to publish it.${releaseNote}`
         : `Package saved for "${result.game.title}". Sign in with Freebuff to publish it for all visitors.`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
@@ -453,7 +451,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Game ZIPs go to GitHub Releases. No app-level size cap.
+                Files go to persistent storage. No app-level size cap.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />

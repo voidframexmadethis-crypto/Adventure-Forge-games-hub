@@ -11,16 +11,14 @@ import {
 } from 'lucide-react';
 import type {GameRelease, StudioGameRecord} from '../../shared/types.ts';
 import {
+  createLocalFilePath,
+  setLocalPreviewUrl,
+} from '../lib/localStudioStore.ts';
+import {
   isPersistentStorageConnected,
+  uploadFileToPersistentStorage,
   type UploadProgress,
 } from '../lib/persistentStore.ts';
-import {
-  fetchGitHubReleaseStatus,
-  GITHUB_MAX_ASSET_BYTES,
-  uploadZipToGitHubRelease,
-  type GitHubReleaseStatus,
-  type GitHubUploadedRelease,
-} from '../lib/githubReleases.ts';
 import {
   deleteStudioRelease,
   fetchStudioReleases,
@@ -29,7 +27,6 @@ import {
   normalizeReleaseDate,
   publishStudioRelease,
   releaseDownloadHref,
-  releaseHasStoredFile,
   saveStudioRelease,
   todayIsoDate,
 } from '../lib/releasesStore.ts';
@@ -41,8 +38,9 @@ interface StudioReleasesManagerProps {
   onRefreshCatalog: () => Promise<void>;
 }
 
-interface SelectedZip {
-  file: File;
+interface UploadedZip {
+  key: string;
+  url: string;
   fileName: string;
   sizeBytes: number;
 }
@@ -60,8 +58,8 @@ export function StudioReleasesManager({
   const [description, setDescription] = useState('');
   const [releaseDate, setReleaseDate] = useState(todayIsoDate());
   const [gameId, setGameId] = useState('');
-  const [selectedZip, setSelectedZip] = useState<SelectedZip | null>(null);
-  const [githubStatus, setGithubStatus] = useState<GitHubReleaseStatus | null>(null);
+  const [uploaded, setUploaded] = useState<UploadedZip | null>(null);
+  const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
@@ -73,11 +71,6 @@ export function StudioReleasesManager({
   const [lastPublished, setLastPublished] = useState<GameRelease | null>(null);
 
   const loadReleases = useCallback(async () => {
-    void fetchGitHubReleaseStatus()
-      .then((status) => {
-        if (status) setGithubStatus(status);
-      })
-      .catch(() => undefined);
     if (!isPersistentStorageConnected()) {
       setReleases([]);
       setLoading(false);
@@ -101,11 +94,10 @@ export function StudioReleasesManager({
     void loadReleases();
   }, [loadReleases]);
 
-  const chooseReleaseZip = (file: File) => {
+  const chooseReleaseZip = async (file: File) => {
     setUploadError(null);
     setFormMessage(null);
     setLastPublished(null);
-    setUploadProgress(null);
     if (!file.name.toLowerCase().endsWith('.zip')) {
       setUploadError('Choose a game ZIP file (.zip).');
       return;
@@ -114,17 +106,37 @@ export function StudioReleasesManager({
       setUploadError('The selected ZIP is empty (0 bytes).');
       return;
     }
-    if (file.size >= GITHUB_MAX_ASSET_BYTES) {
-      setUploadError('GitHub Releases requires each file to be under 2 GiB. Choose a smaller ZIP.');
-      return;
-    }
     if (!isPersistentStorageConnected()) {
       setUploadError(
-        'Connect to persistent storage in the panel above to upload the ZIP to GitHub Releases.',
+        'Connect to persistent storage in the panel above to upload the ZIP.',
       );
       return;
     }
-    setSelectedZip({file, fileName: file.name, sizeBytes: file.size});
+    setUploaded(null);
+    setUploading(true);
+    setUploadProgress({percent: 2, label: `Preparing ${file.name}...`});
+    try {
+      const key = createLocalFilePath(file, 'package');
+      const remote = await uploadFileToPersistentStorage(file, key, (progress) => {
+        setUploadProgress(progress);
+      });
+      setLocalPreviewUrl(key, file);
+      setUploaded({
+        key,
+        url: remote.url,
+        fileName: file.name,
+        sizeBytes: file.size,
+      });
+      setUploadProgress({percent: 100, label: 'ZIP uploaded to persistent storage.'});
+      onStatusMessage(`Uploaded ${file.name} to persistent storage.`);
+    } catch (err) {
+      setUploadProgress(null);
+      setUploadError(
+        `Upload failed: ${err instanceof Error ? err.message : 'unknown error'}. The ZIP was not saved.`,
+      );
+    } finally {
+      setUploading(false);
+    }
   };
 
   const handlePublish = async (e: FormEvent) => {
@@ -143,51 +155,27 @@ export function StudioReleasesManager({
       setFormMessage('Choose the release date.');
       return;
     }
-    if (!selectedZip) {
-      setFormMessage('Choose a game ZIP first.');
+    if (!uploaded) {
+      setFormMessage('Choose and upload a game ZIP first.');
       return;
     }
     if (!isPersistentStorageConnected()) {
       setFormMessage('Connect to persistent storage to publish releases for all visitors.');
       return;
     }
-    const releaseTitle = title.trim();
-    const releaseVersion = version.trim().replace(/^v/i, '');
-    const releaseDescription = description.trim();
-    const normalizedDate = normalizeReleaseDate(releaseDate) || releaseDate;
     setPublishing(true);
-    setUploadProgress({percent: 2, label: `Preparing ${selectedZip.fileName}...`});
     try {
-      const upload = await uploadZipToGitHubRelease({
-        file: selectedZip.file,
-        title: releaseTitle,
-        version: releaseVersion,
-        description: releaseDescription,
-        gameId: gameId || undefined,
-        onProgress: (progress) => setUploadProgress(progress),
-      });
-      if (!upload.ok) {
-        setUploadProgress(null);
-        setUploadError(upload.error || 'Could not upload the ZIP to GitHub Releases.');
-        return;
-      }
-      const uploaded: GitHubUploadedRelease = upload.release;
       const release: GameRelease = {
         id: makeReleaseId(),
         ...(gameId ? {gameId} : {}),
-        title: releaseTitle,
-        version: releaseVersion,
-        description: releaseDescription,
-        releaseDate: normalizedDate,
+        title: title.trim(),
+        version: version.trim().replace(/^v/i, ''),
+        description: description.trim(),
+        releaseDate: normalizeReleaseDate(releaseDate) || releaseDate,
         fileName: uploaded.fileName,
         sizeBytes: uploaded.sizeBytes,
-        downloadUrl: uploaded.downloadUrl,
-        storageKey: uploaded.storageKey,
-        storageProvider: 'github',
-        githubReleaseId: uploaded.githubReleaseId,
-        githubAssetId: uploaded.githubAssetId,
-        githubTag: uploaded.githubTag,
-        githubHtmlUrl: uploaded.htmlUrl,
+        downloadUrl: uploaded.url,
+        storageKey: uploaded.key,
         contentType: 'application/zip',
         status: 'published',
         createdAt: new Date().toISOString(),
@@ -195,29 +183,23 @@ export function StudioReleasesManager({
       };
       const saved = await saveStudioRelease(release);
       if (!saved.ok) {
-        setUploadProgress(null);
-        setUploadError(
-          `The ZIP reached GitHub Releases, but the release record could not be saved: ${
-            saved.error || 'unknown error'
-          }`,
-        );
+        setFormMessage(saved.error || 'Could not save the release.');
         return;
       }
       setReleases(saved.releases || [release, ...releases]);
       setLastPublished(release);
-      setUploadProgress(null);
-      setFormMessage(`Published ${release.title} v${release.version}. Its download is now live on GitHub Releases.`);
-      onStatusMessage(`Published release ${release.title} v${release.version} on GitHub Releases.`);
+      setFormMessage(`Published ${release.title} v${release.version}. It is now live for all visitors.`);
+      onStatusMessage(`Published release ${release.title} v${release.version}.`);
       setTitle('');
       setVersion('');
       setDescription('');
       setReleaseDate(todayIsoDate());
       setGameId('');
-      setSelectedZip(null);
+      setUploaded(null);
+      setUploadProgress(null);
       await onRefreshCatalog();
     } catch (err) {
-      setUploadProgress(null);
-      setUploadError(
+      setFormMessage(
         err instanceof Error ? err.message : 'Could not publish the release.',
       );
     } finally {
@@ -254,10 +236,9 @@ export function StudioReleasesManager({
   };
 
   const handleDeleteRelease = async (release: GameRelease) => {
-    const hasFile = releaseHasStoredFile(release);
     const confirmed = window.confirm(
       `Delete release "${release.title}" v${release.version}${
-        hasFile ? ' and its ZIP file' : ''
+        release.storageKey ? ' and its ZIP file' : ''
       }? This cannot be undone.`,
     );
     if (!confirmed) return;
@@ -278,21 +259,15 @@ export function StudioReleasesManager({
         result.releases || releases.filter((item) => item.id !== release.id),
       );
       setLastPublished((prev) => (prev?.id === release.id ? null : prev));
-      if (result.fileDeleteError) {
-        const warning = `Deleted ${release.title} v${release.version} from the storefront, but its GitHub Release file could not be removed: ${result.fileDeleteError}`;
-        setListError(warning);
-        onStatusMessage(warning);
-      } else {
-        const message = result.fileKeptByReference
-          ? `Deleted ${release.title} v${release.version}. The ZIP file was kept because another release or game still uses it.`
-          : hasFile && result.fileDeleted === false
-            ? `Deleted ${release.title} v${release.version}. Its ZIP file could not be removed.`
-            : `Deleted ${release.title} v${release.version}${
-                hasFile ? ' and its ZIP file' : ''
-              }.`;
-        setListMessage(message);
-        onStatusMessage(message);
-      }
+      const message = result.fileKeptByReference
+        ? `Deleted ${release.title} v${release.version}. The ZIP file was kept because another release or game still uses it.`
+        : release.storageKey && result.fileDeleted === false
+          ? `Deleted ${release.title} v${release.version}. Its ZIP file could not be removed.`
+          : `Deleted ${release.title} v${release.version}${
+              release.storageKey ? ' and its ZIP file' : ''
+            }.`;
+      setListMessage(message);
+      onStatusMessage(message);
       await onRefreshCatalog();
     } catch (err) {
       setListError(
@@ -330,9 +305,8 @@ export function StudioReleasesManager({
               Publish a Game Release
             </h2>
             <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-              Upload a game ZIP with its title, version, description, and release date. On publish,
-              the ZIP uploads to GitHub Releases. Each published release gets its own public
-              download link, and older releases stay online.
+              Upload a game ZIP with its title, version, description, and release date. Each
+              published release gets its own public download link, and older releases stay online.
             </p>
           </div>
           <button
@@ -353,17 +327,6 @@ export function StudioReleasesManager({
           >
             Persistent storage is not connected. Connect it in the Persistent storage panel
             above. Then come back here to upload and publish releases.
-          </p>
-        )}
-
-        {githubStatus && !githubStatus.configured && (
-          <p
-            role="alert"
-            className="rounded-2xl border border-amber-400/35 bg-amber-400/[0.07] p-4 text-sm text-amber-100 leading-relaxed"
-          >
-            GitHub Releases uploads are not ready.{' '}
-            {githubStatus.error ||
-              `Add a server secret named GITHUB_TOKEN with Contents: Read and write access to ${githubStatus.repo || 'the repository'}.`}
           </p>
         )}
 
@@ -454,25 +417,25 @@ export function StudioReleasesManager({
                 <div>
                   <p className="text-sm font-semibold text-white">Game ZIP file *</p>
                   <p className="text-xs text-zinc-400">
-                    Pick the .zip from this device. On Publish, it uploads to GitHub Releases.
+                    Pick the .zip from this device. It uploads straight to persistent storage.
                   </p>
                 </div>
               </div>
               <label
                 className={`gold-pill-button min-h-[46px] px-5 rounded-full text-sm font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer ${
-                  publishing ? 'opacity-60 pointer-events-none' : ''
+                  uploading ? 'opacity-60 pointer-events-none' : ''
                 }`}
               >
                 <UploadCloud className="w-4 h-4" />
-                <span>{publishing ? 'Uploading...' : selectedZip ? 'Choose Another ZIP' : 'Choose Game ZIP'}</span>
+                <span>{uploading ? 'Uploading...' : uploaded ? 'Choose Another ZIP' : 'Choose Game ZIP'}</span>
                 <input
                   type="file"
                   accept=".zip,application/zip,application/x-zip-compressed"
                   className="hidden"
-                  disabled={publishing}
+                  disabled={uploading}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
-                    if (file) chooseReleaseZip(file);
+                    if (file) void chooseReleaseZip(file);
                     e.target.value = '';
                   }}
                 />
@@ -496,12 +459,12 @@ export function StudioReleasesManager({
               </div>
             )}
 
-            {selectedZip && (
+            {uploaded && (
               <p className="flex items-center gap-2 text-xs text-emerald-300">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>
-                  Selected {selectedZip.fileName} ({formatReleaseBytes(selectedZip.sizeBytes) || 'ready'}).
-                  Press Publish to upload it to GitHub Releases.
+                  Uploaded {uploaded.fileName} ({formatReleaseBytes(uploaded.sizeBytes) || 'saved'})
+                  to persistent storage.
                 </span>
               </p>
             )}
@@ -530,7 +493,7 @@ export function StudioReleasesManager({
           {lastPublished && (
             <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/[0.07] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs text-emerald-200">
-                Published: {lastPublished.title} v{lastPublished.version}. Public GitHub Releases download link is live.
+                Published: {lastPublished.title} v{lastPublished.version}. Public download link is live.
               </p>
               <a
                 href={releaseDownloadHref(lastPublished)}
@@ -544,11 +507,11 @@ export function StudioReleasesManager({
 
           <button
             type="submit"
-            disabled={publishing || !selectedZip}
+            disabled={publishing || uploading || !uploaded}
             className="gold-pill-button w-full sm:w-auto min-h-[52px] px-7 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
           >
             <Rocket className="w-4 h-4" />
-            <span>{publishing ? 'Uploading & Publishing...' : 'Upload ZIP & Publish Release'}</span>
+            <span>{publishing ? 'Publishing...' : 'Publish Release'}</span>
           </button>
         </form>
       </section>
@@ -557,9 +520,8 @@ export function StudioReleasesManager({
         <div>
           <h2 className="font-display text-xl font-bold text-white">Published Releases</h2>
           <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-            These releases are visible on the public storefront with download links. Game ZIPs
-            are hosted on GitHub Releases. Use Delete to remove a release and its ZIP file. Other
-            releases stay online.
+            These releases are visible on the public storefront with download links. Use Delete
+            to remove a release and its ZIP file. Other releases stay online.
           </p>
         </div>
 

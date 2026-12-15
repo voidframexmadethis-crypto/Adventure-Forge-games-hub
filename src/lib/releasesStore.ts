@@ -25,30 +25,12 @@ export function makeReleaseId(): string {
 }
 
 export function releaseDownloadHref(release: Pick<GameRelease, 'downloadUrl' | 'fileName'>): string {
-  const base = release.downloadUrl;
-  if (!base.startsWith('/api/media/')) return base;
+  const base = release.downloadUrl.startsWith('/api/media/')
+    ? release.downloadUrl
+    : release.downloadUrl;
   const separator = base.includes('?') ? '&' : '?';
   const filename = encodeURIComponent(release.fileName || 'release.zip');
   return `${base}${separator}download=1&filename=${filename}`;
-}
-
-export function isGitHubRelease(
-  release: Pick<GameRelease, 'storageProvider' | 'githubReleaseId' | 'downloadUrl'>,
-): boolean {
-  return (
-    release.storageProvider === 'github' ||
-    typeof release.githubReleaseId === 'number' ||
-    /^https:\/\/github\.com\/[^/]+\/[^/]+\/releases\//.test(release.downloadUrl || '')
-  );
-}
-
-export function releaseHasStoredFile(
-  release: Pick<
-    GameRelease,
-    'storageProvider' | 'githubReleaseId' | 'downloadUrl' | 'storageKey'
-  >,
-): boolean {
-  return isGitHubRelease(release) || Boolean(release.storageKey);
 }
 
 export function formatReleaseBytes(bytes: number): string {
@@ -90,25 +72,6 @@ function normalizeRelease(raw: unknown): GameRelease | null {
   if (typeof value.gameId === 'string' && value.gameId) release.gameId = value.gameId;
   if (typeof value.publishedAt === 'string' && value.publishedAt) {
     release.publishedAt = value.publishedAt;
-  }
-  const githubReleaseId =
-    typeof value.githubReleaseId === 'number' && Number.isFinite(value.githubReleaseId)
-      ? value.githubReleaseId
-      : undefined;
-  if (value.storageProvider === 'github' || githubReleaseId !== undefined) {
-    release.storageProvider = 'github';
-  } else if (value.storageProvider === 'freebuff') {
-    release.storageProvider = 'freebuff';
-  }
-  if (githubReleaseId !== undefined) release.githubReleaseId = githubReleaseId;
-  if (typeof value.githubAssetId === 'number' && Number.isFinite(value.githubAssetId)) {
-    release.githubAssetId = value.githubAssetId;
-  }
-  if (typeof value.githubTag === 'string' && value.githubTag) {
-    release.githubTag = value.githubTag;
-  }
-  if (typeof value.githubHtmlUrl === 'string' && value.githubHtmlUrl) {
-    release.githubHtmlUrl = value.githubHtmlUrl;
   }
   return release;
 }
@@ -214,7 +177,6 @@ export async function deleteStudioRelease(
   releases?: GameRelease[];
   fileDeleted?: boolean;
   fileKeptByReference?: boolean;
-  fileDeleteError?: string;
   code?: string;
   error?: string;
 }> {
@@ -229,7 +191,6 @@ export async function deleteStudioRelease(
           releases?: unknown;
           fileDeleted?: boolean;
           fileKeptByReference?: boolean;
-          fileDeleteError?: string;
           code?: string;
           error?: string;
         })
@@ -251,10 +212,6 @@ export async function deleteStudioRelease(
       releases,
       fileDeleted: data?.fileDeleted === true,
       fileKeptByReference: data?.fileKeptByReference === true,
-      fileDeleteError:
-        typeof data?.fileDeleteError === 'string' && data.fileDeleteError
-          ? data.fileDeleteError
-          : undefined,
     };
   } catch (err) {
     return {
@@ -279,18 +236,6 @@ export async function publishStudioRelease(
   return {ok: true, release: saved};
 }
 
-function githubReleaseFieldsFromGame(game: StudioGameRecord): Partial<GameRelease> {
-  const fields: Partial<GameRelease> = {};
-  if (game.storageProvider === 'github' || typeof game.githubReleaseId === 'number') {
-    fields.storageProvider = 'github';
-  }
-  if (typeof game.githubReleaseId === 'number') fields.githubReleaseId = game.githubReleaseId;
-  if (typeof game.githubAssetId === 'number') fields.githubAssetId = game.githubAssetId;
-  if (game.githubTag) fields.githubTag = game.githubTag;
-  if (game.githubHtmlUrl) fields.githubHtmlUrl = game.githubHtmlUrl;
-  return fields;
-}
-
 function releaseFromGame(game: StudioGameRecord): GameRelease {
   return {
     id: makeReleaseId(),
@@ -306,7 +251,6 @@ function releaseFromGame(game: StudioGameRecord): GameRelease {
     contentType: 'application/zip',
     status: 'draft',
     createdAt: new Date().toISOString(),
-    ...githubReleaseFieldsFromGame(game),
   };
 }
 
@@ -342,7 +286,6 @@ export async function recordReleaseForUploadedGame(
     contentType: 'application/zip',
     status: 'draft',
     createdAt: new Date().toISOString(),
-    ...githubReleaseFieldsFromGame(game),
   };
   const saved = await saveStudioRelease(release);
   if (!saved.ok) return {ok: false, error: saved.error};

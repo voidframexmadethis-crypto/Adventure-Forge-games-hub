@@ -914,8 +914,6 @@ export function OwnerStudioPage({
         authHeaders: ownerAuthHeaders(studioToken),
         gameId: options?.gameId,
         title: options?.title?.trim() || undefined,
-        version: form.versionPlaceholder.trim() || undefined,
-        description: form.description.trim() || undefined,
         publishNow: Boolean(options?.publishNow),
         onProgress: ({percent, label}) => {
           setStudioStatus(`${label} ${percent}%`);
@@ -985,8 +983,8 @@ export function OwnerStudioPage({
         } ${
           isPersistentStorageConnected()
             ? options?.publishNow
-              ? 'Uploaded to GitHub Releases and published as a release.'
-              : 'Uploaded to GitHub Releases. A draft release is ready in the Releases tab.'
+              ? 'Saved in persistent storage and published as a release.'
+              : 'Saved in persistent storage. A draft release is ready in the Releases tab.'
             : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.'
         }${releaseWarning}`,
       );

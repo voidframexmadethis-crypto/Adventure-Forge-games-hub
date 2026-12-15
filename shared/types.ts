@@ -141,11 +141,6 @@ export interface GameRelease {
   status: ReleaseStatus;
   createdAt: string;
   publishedAt?: string;
-  storageProvider?: 'freebuff' | 'github';
-  githubReleaseId?: number;
-  githubAssetId?: number;
-  githubTag?: string;
-  githubHtmlUrl?: string;
 }
 
 export interface StudioGameRecord extends PublicGameListing {
@@ -155,11 +150,6 @@ export interface StudioGameRecord extends PublicGameListing {
   externalStoragePath: string;
   downloadPackageUrl: string;
   gcsObjectKey?: string;
-  storageProvider?: 'freebuff' | 'github';
-  githubReleaseId?: number;
-  githubAssetId?: number;
-  githubTag?: string;
-  githubHtmlUrl?: string;
   packageSha256?: string;
   /** Cloud Storage integrity checks for packages uploaded directly to the bucket. */
   packageCrc32c?: string;
