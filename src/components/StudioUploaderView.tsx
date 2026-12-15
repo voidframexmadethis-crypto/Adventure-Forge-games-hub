@@ -249,7 +249,7 @@ export function StudioUploaderView({
         }
       } catch {
         setUploadProgress(null);
-        onStatusMessage('ZIP upload failed. Ensure the .zip is valid and under 50 MB.');
+        onStatusMessage('ZIP upload failed. Use a valid .zip package of at most 12 TB.');
       }
     };
 
@@ -428,7 +428,7 @@ export function StudioUploaderView({
                 <div>
                   <h3 className="font-display text-xl font-bold text-white">Game File Upload</h3>
                   <p className="text-sm text-zinc-400">
-                    Upload a game ZIP / PWA package (.zip up to 50 MB) or link your external storage file.
+                    Upload a game ZIP / PWA package (.zip up to 12 TB) or link your external storage file.
                   </p>
                 </div>
               </div>

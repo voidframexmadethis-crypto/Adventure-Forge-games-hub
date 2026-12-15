@@ -401,6 +401,76 @@ export async function uploadObjectToGcs(params: {
   }
 }
 
+// Streams a local file (for example a 500 MB to 12 TB game package) to GCS without
+// loading it into memory. Sizes are checked against the stored object afterwards.
+export async function uploadFileToGcs(params: {
+  objectKey: string;
+  filePath: string;
+  contentType: string;
+  sha256: string;
+  sizeBytes: number;
+  bucketOverride?: string;
+}): Promise<{
+  uploaded: boolean;
+  bucketName: string;
+  objectKey: string;
+  sha256: string;
+  sizeBytes: number;
+  error?: string;
+}> {
+  const gcs = getGcsConfig();
+  const targetBucket = (params.bucketOverride || gcs.bucketName).trim();
+  const cleanKey = params.objectKey.replace(/^\/+/, '');
+  const base = {
+    bucketName: targetBucket,
+    objectKey: cleanKey,
+    sha256: params.sha256,
+    sizeBytes: params.sizeBytes,
+  };
+
+  if (!targetBucket) {
+    return {...base, bucketName: '', uploaded: false, error: 'GCS_BUCKET_NAME is not configured.'};
+  }
+  const client = getGcsClient();
+  if (!client) {
+    return {...base, uploaded: false, error: 'Google Cloud Storage client unavailable.'};
+  }
+
+  try {
+    const bucket = client.bucket(targetBucket);
+    // Resumable upload from a file stream: memory use stays flat for any file size.
+    await bucket.upload(params.filePath, {
+      destination: cleanKey,
+      resumable: true,
+      validation: 'crc32c',
+      metadata: {
+        contentType: params.contentType,
+        cacheControl: 'private, no-store',
+        metadata: {
+          sha256: params.sha256,
+        },
+      },
+    });
+
+    const [meta] = await withTimeout(
+      bucket.file(cleanKey).getMetadata(),
+      30000,
+      'GCS verify metadata',
+    );
+    const remoteSize = Number(meta.size || 0);
+    if (remoteSize !== params.sizeBytes) {
+      return {
+        ...base,
+        uploaded: false,
+        error: `Checksum/size verification mismatch (expected ${params.sizeBytes} bytes, stored ${remoteSize}).`,
+      };
+    }
+    return {...base, uploaded: true};
+  } catch (err) {
+    return {...base, uploaded: false, error: formatCloudError(err)};
+  }
+}
+
 export async function getGcsDownloadDelivery(params: {
   objectKey: string;
   downloadName: string;

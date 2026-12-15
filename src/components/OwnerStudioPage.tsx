@@ -893,7 +893,7 @@ export function OwnerStudioPage({
         }`,
       );
     } catch {
-      setStudioStatus('ZIP upload failed. Ensure the .zip is valid and under 50 MB.');
+      setStudioStatus('ZIP upload failed. Use a valid .zip package of at most 12 TB.');
     } finally {
       setPwaUploading(false);
       e.target.value = '';

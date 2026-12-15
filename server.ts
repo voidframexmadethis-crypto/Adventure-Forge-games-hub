@@ -38,6 +38,7 @@ import {
   migrateLocalDataToDurableStorage,
   normalizeGcsKey,
   syncStoreToFirestoreAdmin,
+  uploadFileToGcs,
   uploadObjectToGcs,
   verifyAndParseBackupEnvelope,
 } from './server/storage.ts';
@@ -52,6 +53,14 @@ const DATA_DIR = process.env.STORE_DATA_DIR?.trim()
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
+
+// Game package size policy: Owner Studio accepts ZIP releases up to 12 TB.
+// Upload bodies stream to disk, so the limit comes from disk and storage space, not memory.
+const MAX_ZIP_BYTES = 12 * 1024 ** 4; // 12 TiB (about 13.2 TB)
+const MAX_ZIP_UNCOMPRESSED_BYTES = MAX_ZIP_BYTES;
+const MAX_ZIP_ENTRIES = 200000;
+const MAX_ZIP_LABEL = '12 TB';
+const ZIP_TEMP_DIR = path.join(DATA_DIR, 'tmp');
 
 const OWNER_COOKIE_NAME = 'af_owner_session';
 
@@ -629,6 +638,89 @@ function ensureStorageDirs() {
 }
 
 const STORE_BACKUP_FILE = path.join(DATA_DIR, 'store.backup.json');
+
+function readFirstBytes(filePath: string, count: number): Buffer {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(count);
+    const read = fs.readSync(fd, buffer, 0, count, 0);
+    return buffer.subarray(0, read);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+// Streams a ZIP upload to a temp file and stops it as soon as it passes the size limit,
+// so a 500 MB to 12 TB package never has to fit in memory.
+function receiveZipUploadToTempFile(
+  req: Request,
+  res: Response,
+): Promise<{tempPath: string; sizeBytes: number} | null> {
+  return new Promise((resolve) => {
+    const declaredLength = Number(req.headers['content-length'] ?? 0);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_ZIP_BYTES) {
+      res.status(413).json({error: `ZIP package is too large. Maximum size is ${MAX_ZIP_LABEL}.`});
+      resolve(null);
+      return;
+    }
+    if (!fs.existsSync(ZIP_TEMP_DIR)) {
+      fs.mkdirSync(ZIP_TEMP_DIR, {recursive: true});
+    }
+    const tempPath = path.join(
+      ZIP_TEMP_DIR,
+      `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`,
+    );
+    const out = fs.createWriteStream(tempPath);
+    let sizeBytes = 0;
+    let settled = false;
+
+    const fail = (status: number, error: string) => {
+      if (settled) return;
+      settled = true;
+      req.unpipe(out);
+      out.destroy();
+      fs.rmSync(tempPath, {force: true});
+      if (!res.headersSent) {
+        res.status(status).json({error});
+      }
+      resolve(null);
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      sizeBytes += chunk.length;
+      if (sizeBytes > MAX_ZIP_BYTES) {
+        fail(413, `ZIP package is too large. Maximum size is ${MAX_ZIP_LABEL}.`);
+      }
+    });
+    req.on('aborted', () => fail(400, 'ZIP upload was aborted before it finished.'));
+    req.on('error', () => fail(400, 'ZIP upload failed while reading the request body.'));
+    out.on('error', () => fail(500, 'Failed to store the ZIP upload on disk.'));
+    out.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      if (sizeBytes < 22) {
+        fs.rmSync(tempPath, {force: true});
+        res.status(400).json({error: 'PWA ZIP file must be at least 22 bytes.'});
+        resolve(null);
+        return;
+      }
+      resolve({tempPath, sizeBytes});
+    });
+
+    req.pipe(out);
+  });
+}
 
 function writeAtomicJsonFile(targetPath: string, data: unknown) {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
@@ -3816,14 +3908,16 @@ async function startServer() {
   app.post(
     '/api/studio/pwa-zip',
     requireStudioAuth,
-    express.raw({type: '*/*', limit: '50mb'}),
     async (req, res) => {
-      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (buffer.length < 22 || buffer.length > 50 * 1024 * 1024) {
-        res.status(400).json({error: 'PWA ZIP file must be between 22 bytes and 50 MB.'});
-        return;
-      }
-      if (buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+      const received = await receiveZipUploadToTempFile(req, res);
+      if (!received) return;
+      let tempPath: string = received.tempPath;
+      const zipBytes = received.sizeBytes;
+      res.on('close', () => {
+        if (tempPath) fs.rmSync(tempPath, {force: true});
+      });
+      const headerBytes = readFirstBytes(tempPath, 2);
+      if (headerBytes.length < 2 || headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b) {
         res.status(400).json({error: 'Invalid ZIP archive header.'});
         return;
       }
@@ -3840,7 +3934,7 @@ async function startServer() {
 
       let zip: AdmZip;
       try {
-        zip = new AdmZip(buffer);
+        zip = new AdmZip(tempPath);
       } catch {
         res.status(400).json({error: 'Unable to parse ZIP archive.'});
         return;
@@ -3859,8 +3953,10 @@ async function startServer() {
         res.status(400).json({error: 'ZIP archive contains no files.'});
         return;
       }
-      if (rawEntries.length > 1500) {
-        res.status(400).json({error: 'ZIP archive exceeds 1,500 file limit.'});
+      if (rawEntries.length > MAX_ZIP_ENTRIES) {
+        res.status(400).json({
+          error: `ZIP archive exceeds the ${MAX_ZIP_ENTRIES.toLocaleString('en-US')} file limit.`,
+        });
         return;
       }
 
@@ -3876,8 +3972,8 @@ async function startServer() {
             throw new Error(`Unsafe path detected in ZIP: ${entry.entryName}`);
           }
           totalUncompressed += entry.header.size;
-          if (totalUncompressed > 150 * 1024 * 1024) {
-            throw new Error('ZIP uncompressed contents exceed 150 MB safety limit.');
+          if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+            throw new Error(`ZIP uncompressed contents exceed the ${MAX_ZIP_LABEL} limit.`);
           }
           const lowerRel = rel.toLowerCase();
           if (lowerRel.endsWith('.html') || lowerRel.endsWith('.htm')) {
@@ -3920,17 +4016,20 @@ async function startServer() {
       ensureStorageDirs();
       const zipFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`;
       const zipDest = path.resolve(UPLOADS_DIR, zipFileName);
-      fs.writeFileSync(zipDest, buffer);
+      fs.renameSync(tempPath, zipDest);
+      tempPath = '';
       const zipUrl = `/uploads/${zipFileName}`;
-      const packageSha256 = computeSha256Hex(buffer);
+      const packageSha256 = await computeFileSha256(zipDest);
 
       const gcsCfg = getGcsConfig();
       let gcsObjectKey = '';
       if (gcsCfg.configured) {
-        const gcsRes = await uploadObjectToGcs({
+        const gcsRes = await uploadFileToGcs({
           objectKey: normalizeGcsKey(gcsCfg.prefix, 'releases', zipFileName),
-          buffer,
+          filePath: zipDest,
           contentType: 'application/zip',
+          sha256: packageSha256,
+          sizeBytes: zipBytes,
         });
         if (gcsRes.uploaded) {
           gcsObjectKey = gcsRes.objectKey;
@@ -3960,7 +4059,7 @@ async function startServer() {
           typeof manifestData?.short_name === 'string' ? manifestData.short_name.trim() : '',
         fileCount: rawEntries.length,
         totalSizeBytes: totalUncompressed,
-        zipSizeBytes: buffer.length,
+        zipSizeBytes: zipBytes,
         publishedAt: new Date().toISOString(),
       };
 
@@ -4488,6 +4587,8 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  // A 500 MB to 12 TB game package needs an upload window that does not time out.
+  httpServer.requestTimeout = 0;
 
   // Vite middleware in dev, static dist in production
   const isProd = process.env.NODE_ENV === 'production';
