@@ -401,7 +401,7 @@ export async function uploadObjectToGcs(params: {
   }
 }
 
-// Streams a local file (for example a 500 MB to 12 TB game package) to GCS without
+// Streams a local file (for example a 500 MB to 25 TB game package) to GCS without
 // loading it into memory. Sizes are checked against the stored object afterwards.
 export async function uploadFileToGcs(params: {
   objectKey: string;

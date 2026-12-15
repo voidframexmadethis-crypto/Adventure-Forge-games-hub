@@ -29,6 +29,15 @@ import {
   normalizeGameCategory,
 } from './shared/types.ts';
 import {
+  MAX_ZIP_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_ZIP_LABEL,
+  MAX_ZIP_UNCOMPRESSED_BYTES,
+  MIN_ZIP_BYTES,
+  MIN_ZIP_LABEL,
+  zipSizeError,
+} from './shared/uploadLimits.ts';
+import {
   computeSha256Hex,
   exportIndependentBackup,
   getDurableStorageStatus,
@@ -54,12 +63,8 @@ const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 
-// Game package size policy: Owner Studio accepts ZIP releases up to 12 TB.
+// Game package size policy (500 MB to 25 TB) lives in shared/uploadLimits.ts.
 // Upload bodies stream to disk, so the limit comes from disk and storage space, not memory.
-const MAX_ZIP_BYTES = 12 * 1024 ** 4; // 12 TiB (about 13.2 TB)
-const MAX_ZIP_UNCOMPRESSED_BYTES = MAX_ZIP_BYTES;
-const MAX_ZIP_ENTRIES = 200000;
-const MAX_ZIP_LABEL = '12 TB';
 const ZIP_TEMP_DIR = path.join(DATA_DIR, 'tmp');
 
 const OWNER_COOKIE_NAME = 'af_owner_session';
@@ -661,7 +666,7 @@ function computeFileSha256(filePath: string): Promise<string> {
 }
 
 // Streams a ZIP upload to a temp file and stops it as soon as it passes the size limit,
-// so a 500 MB to 12 TB package never has to fit in memory.
+// so a 500 MB to 25 TB package never has to fit in memory.
 function receiveZipUploadToTempFile(
   req: Request,
   res: Response,
@@ -670,6 +675,13 @@ function receiveZipUploadToTempFile(
     const declaredLength = Number(req.headers['content-length'] ?? 0);
     if (Number.isFinite(declaredLength) && declaredLength > MAX_ZIP_BYTES) {
       res.status(413).json({error: `ZIP package is too large. Maximum size is ${MAX_ZIP_LABEL}.`});
+      resolve(null);
+      return;
+    }
+    if (Number.isFinite(declaredLength) && declaredLength > 0 && declaredLength < MIN_ZIP_BYTES) {
+      res
+        .status(400)
+        .json({error: `ZIP package is too small. Minimum size is ${MIN_ZIP_LABEL}.`});
       resolve(null);
       return;
     }
@@ -709,9 +721,10 @@ function receiveZipUploadToTempFile(
     out.on('finish', () => {
       if (settled) return;
       settled = true;
-      if (sizeBytes < 22) {
+      const sizeError = zipSizeError(sizeBytes);
+      if (sizeError) {
         fs.rmSync(tempPath, {force: true});
-        res.status(400).json({error: 'PWA ZIP file must be at least 22 bytes.'});
+        res.status(sizeBytes > MAX_ZIP_BYTES ? 413 : 400).json({error: sizeError});
         resolve(null);
         return;
       }
@@ -4587,7 +4600,7 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
-  // A 500 MB to 12 TB game package needs an upload window that does not time out.
+  // A 500 MB to 25 TB game package needs an upload window that does not time out.
   httpServer.requestTimeout = 0;
 
   // Vite middleware in dev, static dist in production

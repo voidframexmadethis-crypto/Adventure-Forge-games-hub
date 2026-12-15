@@ -58,6 +58,7 @@ import {StudioAnalyticsDashboard} from './StudioAnalyticsDashboard.tsx';
 import {APP_CATEGORIES, type AppDeliveryType} from '../../shared/types.ts';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
 import {StudioReviewsManager} from './StudioReviewsManager.tsx';
+import {zipSizeError} from '../../shared/uploadLimits.ts';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
 import type {UploaderFormState} from './StudioUploaderView.tsx';
 
@@ -822,6 +823,12 @@ export function OwnerStudioPage({
   ) => {
     const file = e.target.files?.[0];
     if (!file || !studioToken) return;
+    const sizeError = zipSizeError(file.size);
+    if (sizeError) {
+      setStudioStatus(sizeError);
+      e.target.value = '';
+      return;
+    }
     setPwaUploading(true);
     setStudioStatus(null);
     try {
@@ -893,7 +900,7 @@ export function OwnerStudioPage({
         }`,
       );
     } catch {
-      setStudioStatus('ZIP upload failed. Use a valid .zip package of at most 12 TB.');
+      setStudioStatus('ZIP upload failed. Use a valid .zip package between 500 MB and 25 TB.');
     } finally {
       setPwaUploading(false);
       e.target.value = '';

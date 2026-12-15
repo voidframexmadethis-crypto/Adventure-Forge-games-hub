@@ -23,6 +23,7 @@ import {
   type StudioGameRecord,
   type TargetPlatformKey,
 } from '../../shared/types.ts';
+import {zipSizeError} from '../../shared/uploadLimits.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 export interface UploaderFormState {
@@ -191,6 +192,11 @@ export function StudioUploaderView({
   };
 
   const uploadZipBundleWithProgress = (file: File) => {
+    const sizeError = zipSizeError(file.size);
+    if (sizeError) {
+      onStatusMessage(sizeError);
+      return;
+    }
     setUploadProgress({label: `Uploading game package (${file.name})...`, percent: 8});
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/studio/pwa-zip');
@@ -249,7 +255,7 @@ export function StudioUploaderView({
         }
       } catch {
         setUploadProgress(null);
-        onStatusMessage('ZIP upload failed. Use a valid .zip package of at most 12 TB.');
+        onStatusMessage('ZIP upload failed. Use a valid .zip package between 500 MB and 25 TB.');
       }
     };
 
@@ -428,7 +434,7 @@ export function StudioUploaderView({
                 <div>
                   <h3 className="font-display text-xl font-bold text-white">Game File Upload</h3>
                   <p className="text-sm text-zinc-400">
-                    Upload a game ZIP / PWA package (.zip up to 12 TB) or link your external storage file.
+                    Upload a game ZIP / PWA package (.zip from 500 MB to 25 TB) or link your external storage file.
                   </p>
                 </div>
               </div>
