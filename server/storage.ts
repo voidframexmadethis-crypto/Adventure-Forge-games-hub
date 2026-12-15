@@ -80,7 +80,9 @@ export function getGcsConfig(firebaseConfig?: FirebaseConfigSummary) {
       if (!candidateBuckets.includes(appspot)) candidateBuckets.push(appspot);
     }
   }
-  const bucketName = explicitBucket;
+  // Use the Firebase-configured bucket when no explicit GCS_BUCKET_NAME override is supplied.
+  // This keeps upload, download, and status checks pointed at the same durable bucket.
+  const bucketName = explicitBucket || candidateBuckets[0] || '';
   const backupBucketName = (process.env.GCS_BACKUP_BUCKET_NAME || bucketName || '').trim();
   const rawPrefix = (process.env.GCS_PREFIX || 'adventure-forge').trim();
   const prefix = rawPrefix.replace(/^\/+|\/+$/g, '') || 'adventure-forge';
