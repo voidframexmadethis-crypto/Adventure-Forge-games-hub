@@ -5,6 +5,8 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import dotenv from 'dotenv';
 import express from 'express';
+import {tasks} from '@trigger.dev/sdk';
+import type {finalizeStudioUploadTask, FinalizeUploadPayload} from './trigger/uploadWorkflow.ts';
 import compression from 'compression';
 import type {Request, Response, NextFunction} from 'express';
 import {createServer as createViteServer} from 'vite';
@@ -66,6 +68,7 @@ import {
   uploadFileToGcs,
   uploadObjectToGcs,
   verifyAndParseBackupEnvelope,
+  type GcsObjectSummary,
 } from './server/storage.ts';
 
 dotenv.config();
@@ -4095,85 +4098,198 @@ async function startServer() {
       return;
     }
 
-    const object = await getGcsObjectSummary(session.objectKey);
-    if (!object.ok) {
-      if (object.notFound) {
-        await discardUploadSession(session);
-      }
-      res.status(object.notFound ? 409 : 502).json({
-        code: object.notFound ? 'UPLOAD_OBJECT_MISSING' : 'CLOUD_VERIFY_FAILED',
-        error: object.notFound
-          ? 'No uploaded file was found for this session. Upload the file again.'
-          : `The uploaded file could not be verified: ${object.error}`,
-      });
-      return;
-    }
-    const summary = object.summary;
+    const useTriggerWorkflow = Boolean(process.env.TRIGGER_SECRET_KEY?.trim());
+    let summary: GcsObjectSummary;
+    let mediaFile: {objectKey: string; fileName: string} | null = null;
+    let releaseObjectKey = '';
+    let packageData: {
+      entryFile: string;
+      manifestFound: boolean;
+      manifestName: string;
+      manifestShortName: string;
+      manifestDescription: string;
+      fileCount: number;
+      totalUncompressedBytes: number;
+      cover?: {name: string; data: Buffer} | null;
+    } | null = null;
+    let packageCoverUrl = '';
 
-    if (summary.metadata.uploadId !== session.uploadId) {
-      await discardUploadSession(session);
-      res.status(409).json({
-        code: 'UPLOAD_IDENTITY_MISMATCH',
-        error: 'The uploaded object does not match this upload session.',
-      });
-      return;
-    }
-    if (summary.metadata.studioOwner !== ownerKey) {
-      await discardUploadSession(session);
-      res.status(403).json({
-        code: 'UPLOAD_OWNER_MISMATCH',
-        error: 'The uploaded object belongs to a different studio account.',
-      });
-      return;
-    }
-    if (summary.sizeBytes !== session.sizeBytes) {
-      await discardUploadSession(session);
-      res.status(409).json({
-        code: 'UPLOAD_SIZE_MISMATCH',
-        error: `The uploaded file is ${formatZipBytes(summary.sizeBytes)} but the upload session expected ${formatZipBytes(session.sizeBytes)}. Upload the file again.`,
-      });
-      return;
-    }
-
-    // Read the first bytes and verify the real file format before anything is kept.
-    let sample: Buffer;
-    try {
-      sample = await readGcsObjectRange(
-        session.objectKey,
-        0,
-        Math.min(summary.sizeBytes, FILE_SIGNATURE_SAMPLE_BYTES),
+    if (useTriggerWorkflow) {
+      const workflowPayload: FinalizeUploadPayload = {
+        uploadId: session.uploadId,
+        kind: session.kind,
+        ownerKey,
+        objectKey: session.objectKey,
+        prefix: session.prefix,
+        filename: session.filename,
+        ext: session.ext,
+        sizeBytes: session.sizeBytes,
+        title: session.title,
+        requireApproval: req.body?.requireApproval === true,
+      };
+      const run = await tasks.triggerAndWait<typeof finalizeStudioUploadTask>(
+        'finalize-studio-upload',
+        workflowPayload,
       );
-    } catch (err) {
-      res.status(502).json({
-        code: 'CLOUD_READ_FAILED',
-        error: `The uploaded file could not be read for verification: ${err instanceof Error ? err.message : 'Unknown cloud error'}`,
-      });
-      return;
-    }
-    const signature = checkFileSignature(session.type, sample, summary.sizeBytes);
-    if (!signature.ok) {
-      await discardUploadSession(session);
-      res.status(400).json({code: 'FILE_CONTENT_REJECTED', error: signature.error});
-      return;
+      if (!run.ok) {
+        res.status(502).json({
+          code: 'UPLOAD_WORKFLOW_FAILED',
+          error: `The durable upload workflow did not complete: ${
+            run.error instanceof Error ? run.error.message : 'Unknown Trigger.dev error'
+          }`,
+        });
+        return;
+      }
+      const result = run.output;
+      if (!result.ok) {
+        if (result.discardSession) {
+          await discardUploadSession(session);
+        }
+        res.status(result.status).json({code: result.code, error: result.error});
+        return;
+      }
+      summary = result.summary;
+      releaseObjectKey = result.moved.objectKey;
+      if (result.moved.fileName) {
+        mediaFile = {objectKey: result.moved.objectKey, fileName: result.moved.fileName};
+      }
+      packageData = result.packageData;
+      packageCoverUrl = result.coverImageUrl;
+    } else {
+      // Inline path used when Trigger.dev is not configured on this server.
+      const object = await getGcsObjectSummary(session.objectKey);
+      if (!object.ok) {
+        if (object.notFound) {
+          await discardUploadSession(session);
+        }
+        res.status(object.notFound ? 409 : 502).json({
+          code: object.notFound ? 'UPLOAD_OBJECT_MISSING' : 'CLOUD_VERIFY_FAILED',
+          error: object.notFound
+            ? 'No uploaded file was found for this session. Upload the file again.'
+            : `The uploaded file could not be verified: ${object.error}`,
+        });
+        return;
+      }
+      summary = object.summary;
+
+      if (summary.metadata.uploadId !== session.uploadId) {
+        await discardUploadSession(session);
+        res.status(409).json({
+          code: 'UPLOAD_IDENTITY_MISMATCH',
+          error: 'The uploaded object does not match this upload session.',
+        });
+        return;
+      }
+      if (summary.metadata.studioOwner !== ownerKey) {
+        await discardUploadSession(session);
+        res.status(403).json({
+          code: 'UPLOAD_OWNER_MISMATCH',
+          error: 'The uploaded object belongs to a different studio account.',
+        });
+        return;
+      }
+      if (summary.sizeBytes !== session.sizeBytes) {
+        await discardUploadSession(session);
+        res.status(409).json({
+          code: 'UPLOAD_SIZE_MISMATCH',
+          error: `The uploaded file is ${formatZipBytes(summary.sizeBytes)} but the upload session expected ${formatZipBytes(session.sizeBytes)}. Upload the file again.`,
+        });
+        return;
+      }
+
+      // Read the first bytes and verify the real file format before anything is kept.
+      let sample: Buffer;
+      try {
+        sample = await readGcsObjectRange(
+          session.objectKey,
+          0,
+          Math.min(summary.sizeBytes, FILE_SIGNATURE_SAMPLE_BYTES),
+        );
+      } catch (err) {
+        res.status(502).json({
+          code: 'CLOUD_READ_FAILED',
+          error: `The uploaded file could not be read for verification: ${err instanceof Error ? err.message : 'Unknown cloud error'}`,
+        });
+        return;
+      }
+      const signature = checkFileSignature(session.type, sample, summary.sizeBytes);
+      if (!signature.ok) {
+        await discardUploadSession(session);
+        res.status(400).json({code: 'FILE_CONTENT_REJECTED', error: signature.error});
+        return;
+      }
+
+      if (session.kind === 'media') {
+        if (!isPublicMediaType(session.ext)) {
+          await discardUploadSession(session);
+          res.status(400).json({
+            code: 'UNSUPPORTED_MEDIA_TYPE',
+            error: 'Only images, audio and video can be published as storefront media.',
+          });
+          return;
+        }
+        const moved = await moveMediaToPublic(session, Date.now());
+        if (!moved.ok) {
+          res.status(502).json({
+            code: 'CLOUD_MOVE_FAILED',
+            error: `The verified media could not be stored: ${moved.error}`,
+          });
+          return;
+        }
+        mediaFile = {objectKey: moved.objectKey, fileName: moved.fileName};
+      } else {
+        // Game package: a ZIP archive is inspected entry by entry; any other supported file
+        // is registered as a single-file game.
+        let inspected: Awaited<ReturnType<typeof inspectUploadedPackage>> | null = null;
+        if (session.ext === '.zip') {
+          inspected = await inspectUploadedPackage({
+            objectKey: session.objectKey,
+            sizeBytes: summary.sizeBytes,
+          });
+          if (!inspected.ok) {
+            await discardUploadSession(session);
+            res.status(inspected.status).json({code: 'PACKAGE_REJECTED', error: inspected.error});
+            return;
+          }
+        }
+
+        const moved = await movePackageToRelease(session, Date.now());
+        if (!moved.ok) {
+          res.status(502).json({
+            code: 'CLOUD_MOVE_FAILED',
+            error: `The verified package could not be stored: ${moved.error}`,
+          });
+          return;
+        }
+        releaseObjectKey = moved.objectKey;
+
+        packageData = inspected && inspected.ok ? inspected.package : null;
+        if (packageData?.cover) {
+          const written = await writePackageCoverToDisk(UPLOADS_DIR, packageData.cover);
+          if (written) {
+            packageCoverUrl = `/uploads/${written.fileName}`;
+            const coverUpload = await uploadObjectToGcs({
+              objectKey: normalizeGcsKey(gcsCfg.prefix, 'media', written.fileName),
+              buffer: packageData.cover.data,
+              contentType: packageCoverContentType(path.extname(written.fileName).toLowerCase()),
+            });
+            if (coverUpload.uploaded) {
+              fs.rmSync(written.fullPath, {force: true});
+            }
+          }
+        }
+      }
     }
 
     if (session.kind === 'media') {
-      if (!isPublicMediaType(session.ext)) {
-        await discardUploadSession(session);
-        res.status(400).json({
-          code: 'UNSUPPORTED_MEDIA_TYPE',
-          error: 'Only images, audio and video can be published as storefront media.',
-        });
-        return;
-      }
-      const moved = await moveMediaToPublic(session, Date.now());
-      if (!moved.ok) {
+      if (!mediaFile) {
         res.status(502).json({
           code: 'CLOUD_MOVE_FAILED',
-          error: `The verified media could not be stored: ${moved.error}`,
+          error: 'The verified media could not be stored.',
         });
         return;
       }
+      const moved = mediaFile;
       const asset = {
         url: `/uploads/${moved.fileName}`,
         originalName: session.filename,
@@ -4197,47 +4313,6 @@ async function startServer() {
         },
       });
       return;
-    }
-
-    // Game package: a ZIP archive is inspected entry by entry; any other supported file
-    // is registered as a single-file game.
-    let inspected: Awaited<ReturnType<typeof inspectUploadedPackage>> | null = null;
-    if (session.ext === '.zip') {
-      inspected = await inspectUploadedPackage({
-        objectKey: session.objectKey,
-        sizeBytes: summary.sizeBytes,
-      });
-      if (!inspected.ok) {
-        await discardUploadSession(session);
-        res.status(inspected.status).json({code: 'PACKAGE_REJECTED', error: inspected.error});
-        return;
-      }
-    }
-
-    const moved = await movePackageToRelease(session, Date.now());
-    if (!moved.ok) {
-      res.status(502).json({
-        code: 'CLOUD_MOVE_FAILED',
-        error: `The verified package could not be stored: ${moved.error}`,
-      });
-      return;
-    }
-
-    const packageData = inspected && inspected.ok ? inspected.package : null;
-    let packageCoverUrl = '';
-    if (packageData?.cover) {
-      const written = await writePackageCoverToDisk(UPLOADS_DIR, packageData.cover);
-      if (written) {
-        packageCoverUrl = `/uploads/${written.fileName}`;
-        const coverUpload = await uploadObjectToGcs({
-          objectKey: normalizeGcsKey(gcsCfg.prefix, 'media', written.fileName),
-          buffer: packageData.cover.data,
-          contentType: packageCoverContentType(path.extname(written.fileName).toLowerCase()),
-        });
-        if (coverUpload.uploaded) {
-          fs.rmSync(written.fullPath, {force: true});
-        }
-      }
     }
 
     const bundleInfo: PwaBundleInfo = packageData
@@ -4272,14 +4347,14 @@ async function startServer() {
       bundleInfo,
       manifestDescription: packageData?.manifestDescription || '',
       coverImageUrl: packageCoverUrl,
-      gcsObjectKey: moved.objectKey,
+      gcsObjectKey: releaseObjectKey,
       storageProviderLabel: `Google Cloud Storage (${gcsCfg.bucketName})`,
       packageCrc32c: summary.crc32c,
       packageMd5Hash: summary.md5Hash,
       downloadFormatLabel: session.type.label,
     });
 
-    markUploadSessionCompletedGame(session.uploadId, saved.game.id, moved.objectKey);
+    markUploadSessionCompletedGame(session.uploadId, saved.game.id, releaseObjectKey);
     console.log(
       `[studio-upload] session ${session.uploadId} registered game ${saved.game.id} (${session.type.label}, ${formatZipBytes(summary.sizeBytes)}, ${bundleInfo.fileCount} ${bundleInfo.fileCount === 1 ? 'file' : 'files'})`,
     );
@@ -4290,7 +4365,7 @@ async function startServer() {
       pwaBundle: bundleInfo,
       upload: {
         bucketName: gcsCfg.bucketName,
-        objectKey: moved.objectKey,
+        objectKey: releaseObjectKey,
         sizeBytes: summary.sizeBytes,
         generation: summary.generation,
         crc32c: summary.crc32c,
