@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type {IntegrationReadiness, StudioGameRecord} from '../../shared/types.ts';
 import {saveLocalGamePatch} from '../lib/localStudioStore.ts';
+import {hasOwnerUploadKey} from '../lib/r2Upload.ts';
 
 interface StudioPayhipConfigSectionProps {
   studioToken: string;
@@ -215,7 +216,9 @@ export function StudioPayhipConfigSection({
       }
       await onRefreshAll();
       onStatusMessage(
-        `Saved Payhip & URL configuration for “${updated.title}”. Download the site update to publish it.`,
+        hasOwnerUploadKey()
+          ? `Saved Payhip & URL configuration for “${updated.title}” to persistent storage.`
+          : `Saved Payhip & URL configuration for “${updated.title}”. Download the site update to publish it.`,
       );
     } catch {
       onStatusMessage('Could not save Payhip game configuration in this browser.');

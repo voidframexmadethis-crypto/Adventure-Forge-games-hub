@@ -972,7 +972,11 @@ export function OwnerStudioPage({
           result.game.status === 'published'
             ? '— Published to storefront.'
             : '— Saved as Draft.'
-        } Saved in this browser. Download the site update to publish it.`,
+        } ${
+          hasOwnerUploadKey()
+            ? 'Saved in persistent Cloudflare R2 storage.'
+            : 'Saved in this browser. Download the site update to publish it.'
+        }`,
       );
     } catch {
       setStudioStatus('The ZIP upload failed. Check your connection and try again.');

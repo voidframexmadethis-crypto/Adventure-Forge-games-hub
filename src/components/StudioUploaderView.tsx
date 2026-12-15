@@ -29,6 +29,7 @@ import {
   VIDEO_ACCEPT_ATTRIBUTE,
 } from '../../shared/uploadTypes.ts';
 import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
+import {hasOwnerUploadKey} from '../lib/r2Upload.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 export interface UploaderFormState {
@@ -157,9 +158,17 @@ export function StudioUploaderView({
       onStatusMessage(result.error);
       return;
     }
-    setUploadProgress({label: `${label} saved in this browser`, percent: 100});
+    const persistent = hasOwnerUploadKey();
+    setUploadProgress({
+      label: `${label} saved ${persistent ? 'to persistent storage' : 'in this browser'}`,
+      percent: 100,
+    });
     onDone(result.asset.url, result.asset.originalName);
-    onStatusMessage(`Saved ${result.asset.originalName} in this browser.`);
+    onStatusMessage(
+      persistent
+        ? `Saved ${result.asset.originalName} to persistent Cloudflare R2 storage.`
+        : `Saved ${result.asset.originalName} in this browser.`,
+    );
     void onUploadCompleted();
     window.setTimeout(() => setUploadProgress(null), 1600);
   };
@@ -209,7 +218,9 @@ export function StudioUploaderView({
     setFormPwaBundle(result.pwaBundle);
     await onUploadCompleted(result.game);
     onStatusMessage(
-      `Package saved for "${result.game.title}". Download the site update to publish it.`,
+      hasOwnerUploadKey()
+        ? `Package saved for "${result.game.title}" in persistent Cloudflare R2 storage.`
+        : `Package saved for "${result.game.title}". Download the site update to publish it.`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
   };
