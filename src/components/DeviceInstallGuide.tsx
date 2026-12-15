@@ -106,21 +106,43 @@ const PLATFORM_SPECS: PlatformInstructionSpec[] = [
     pwaStep:
       'For tested PWA builds in Chrome, Chromium, or Edge on Linux, use the Install App icon in the address bar.',
   },
+  ...(['Xbox One', 'Xbox One S', 'Xbox Series S', 'Xbox Series X', 'Xbox Scorpio'] as const).map(
+    (model): PlatformInstructionSpec => ({
+      key: model,
+      label: model,
+      browserHint: `${model} · Microsoft Edge`,
+      downloadStep:
+        'Open Adventure Forge in Microsoft Edge on your Xbox console, open this game page, and choose the release download link.',
+      installSteps: [
+        `Confirm this title lists ${model} as a tested platform before you buy.`,
+        'Use an Xbox Wireless Controller: D-pad or Left Stick to move, A to select, B to go back, and LB/RB to change section.',
+        'Choose Download ZIP from the Releases & downloads section, then open the saved package or follow the release notes.',
+      ],
+      pwaStep:
+        'Xbox Edge keeps the store as a normal Edge page in Console Mode. Add it to your favorites from the Edge menu for fast launch.',
+    }),
+  ),
   {
-    key: 'Xbox',
-    label: 'Xbox',
-    browserHint: 'Xbox One, One S, One X, Series S, Series X (Microsoft Edge)',
+    key: 'Wii U',
+    label: 'Wii U',
+    browserHint: 'Wii U Internet Browser',
     downloadStep:
-      'Open Adventure Forge in Microsoft Edge on your Xbox console and choose the same release you bought with Payhip.',
+      'Open Adventure Forge in the Wii U Internet Browser on your Wii U console, open this game page, and select the release ZIP download link.',
     installSteps: [
-      'Confirm this title lists your Xbox model as a tested platform before you buy.',
-      'Connect an Xbox Wireless Controller: use D-pad or Left Stick to move, A to select, B to go back, and LB/RB to change section.',
-      'Start the release from its authorized page, or follow the release-specific Xbox steps from Adventure Forge.',
+      'Confirm this title lists Wii U as a tested platform before you buy.',
+      'Use the Wii U GamePad or Wii U Pro Controller to browse the storefront and select Download ZIP.',
+      'If the legacy Wii U browser cannot show the modern page or finish the download, open Adventure Forge on a phone, tablet, or computer and download the same release ZIP there.',
     ],
     pwaStep:
-      'Xbox Edge keeps the store as a normal Edge page in Console Mode. Add it to your favorites from the Edge menu for fast launch.',
+      'Wii U does not support PWA installation. Download the game ZIP and follow the package install notes.',
   },
 ];
+
+function isPlatformTested(key: TargetPlatformKey, tested: TargetPlatformKey[]): boolean {
+  if (tested.includes(key)) return true;
+  // Earlier listings used a generic "Xbox" label for all Xbox consoles.
+  return key.startsWith('Xbox') && tested.includes('Xbox');
+}
 
 function getPlatformIcon(key: TargetPlatformKey) {
   switch (key) {
@@ -135,6 +157,12 @@ function getPlatformIcon(key: TargetPlatformKey) {
       return Laptop;
     case 'Linux':
       return Terminal;
+    case 'Xbox One':
+    case 'Xbox One S':
+    case 'Xbox Series S':
+    case 'Xbox Series X':
+    case 'Xbox Scorpio':
+    case 'Wii U':
     case 'Xbox':
       return Gamepad2;
   }
@@ -145,7 +173,12 @@ function detectInitialTab(
   tested: TargetPlatformKey[],
 ): TargetPlatformKey {
   const lower = platformLabel.toLowerCase();
-  if (lower.includes('xbox')) return 'Xbox';
+  if (lower.includes('wii')) return 'Wii U';
+  if (lower.includes('scorpio') || lower.includes('scorpion')) return 'Xbox Scorpio';
+  if (lower.includes('series x')) return 'Xbox Series X';
+  if (lower.includes('series s')) return 'Xbox Series S';
+  if (lower.includes('one s')) return 'Xbox One S';
+  if (lower.includes('xbox one') || lower.includes('xbox')) return 'Xbox One';
   if (lower.includes('ipad')) return 'iPad';
   if (lower.includes('iphone')) return 'iPhone';
   if (lower.includes('android')) return 'Android';
@@ -168,7 +201,10 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
 
   const activeSpec =
     PLATFORM_SPECS.find((p) => p.key === selectedPlatform) ?? PLATFORM_SPECS[0];
-  const isPlatformTested = testedPlatforms.includes(activeSpec.key);
+  const isSelectedPlatformTested = isPlatformTested(activeSpec.key, testedPlatforms);
+  const testedPlatformCount = PLATFORM_SPECS.filter((spec) =>
+    isPlatformTested(spec.key, testedPlatforms),
+  ).length;
   const isPwaPackage =
     Boolean(game.pwaBundle) ||
     (game.downloadFormatLabel || '').toLowerCase().includes('pwa') ||
@@ -193,16 +229,16 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
           </h3>
         </div>
         <span className="text-xs font-mono text-zinc-400 tabular-nums">
-          Tested on {testedPlatforms.length} of {PLATFORM_SPECS.length} platforms
+          Tested on {testedPlatformCount} of {PLATFORM_SPECS.length} platforms
         </span>
       </div>
 
       {/* Platform Selector Tabs */}
-      <div className="grid grid-cols-3 sm:grid-cols-6 gap-2" role="tablist" aria-label="Target device platforms">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2" role="tablist" aria-label="Target device platforms">
         {PLATFORM_SPECS.map((spec) => {
           const Icon = getPlatformIcon(spec.key);
           const selected = selectedPlatform === spec.key;
-          const tested = testedPlatforms.includes(spec.key);
+          const tested = isPlatformTested(spec.key, testedPlatforms);
           return (
             <button
               key={spec.key}
@@ -228,7 +264,7 @@ export function DeviceInstallGuide({game, compact = false}: DeviceInstallGuidePr
       </div>
 
       {/* Strict Tested-Platform Gate */}
-      {isPlatformTested ? (
+      {isSelectedPlatformTested ? (
         <div className="rounded-2xl border border-emerald-500/25 bg-[#07080A] p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-semibold text-emerald-300 flex items-center gap-2">

@@ -71,6 +71,13 @@ export type TargetPlatformKey =
   | 'Windows'
   | 'Mac'
   | 'Linux'
+  | 'Xbox One'
+  | 'Xbox One S'
+  | 'Xbox Series S'
+  | 'Xbox Series X'
+  | 'Xbox Scorpio'
+  | 'Wii U'
+  // Legacy generic label kept readable so earlier listings never break
   | 'Xbox';
 
 export interface GameDeviceSupport {

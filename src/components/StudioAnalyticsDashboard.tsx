@@ -847,7 +847,7 @@ export function StudioAnalyticsDashboard({
               </div>
               {(analyticsData.byDevice ?? []).length === 0 ? (
                 <p className="text-xs text-zinc-500 py-4">
-                  No device telemetry recorded yet. Platform shares (iPhone, iPad, Android, Windows, Mac, Xbox) populate as visitors browse.
+                  No device telemetry recorded yet. Platform shares (iPhone, iPad, Android, Windows, Mac, Xbox One, Xbox One S, Xbox Series S, Xbox Series X, Xbox Scorpio, Wii U) populate as visitors browse.
                 </p>
               ) : (
                 <div className="space-y-3">

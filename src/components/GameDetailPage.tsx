@@ -293,6 +293,16 @@ export function GameDetailPage({game, releases = [], onBack, onOpenAccess}: Game
               <span className="font-semibold text-white">Desktop</span> — open the launch link
               and use the install icon in the address bar, or Safari’s Add to Dock.
             </li>
+            <li>
+              <span className="font-semibold text-white">Xbox</span> — open the store in
+              Microsoft Edge on Xbox One, Xbox One S, Xbox Series S, Xbox Series X, or Xbox
+              Scorpio, then use Releases &amp; downloads to get the game ZIP.
+            </li>
+            <li>
+              <span className="font-semibold text-white">Wii U</span> — open the store in the
+              Wii U Internet Browser and use Releases &amp; downloads, or open the same game
+              page on a phone, tablet, or computer if the legacy browser cannot load it.
+            </li>
           </ul>
 
           {game.supportedDevices.length > 0 && (

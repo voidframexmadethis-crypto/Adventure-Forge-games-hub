@@ -14,6 +14,7 @@ import {
   saveLocalFile,
   type UploadProgress,
 } from '../lib/localStudioStore.ts';
+import {isReleaseLive, type PublicationMap} from '../lib/sitePublisher.ts';
 import {
   deleteStudioRelease,
   fetchStudioReleases,
@@ -29,6 +30,7 @@ import {ReleasesList} from './ReleasesList.tsx';
 
 interface StudioReleasesManagerProps {
   games: StudioGameRecord[];
+  publications: PublicationMap;
   onStatusMessage: (message: string) => void;
   onRefreshCatalog: () => Promise<void>;
 }
@@ -42,6 +44,7 @@ interface UploadedZip {
 
 export function StudioReleasesManager({
   games,
+  publications,
   onStatusMessage,
   onRefreshCatalog,
 }: StudioReleasesManagerProps) {
@@ -161,8 +164,8 @@ export function StudioReleasesManager({
       }
       setReleases(saved.releases || [release, ...releases]);
       setLastPublished(release);
-      setFormMessage(`Published ${release.title} v${release.version} in this browser. Download the site update ZIP to make it live for visitors.`);
-      onStatusMessage(`Published release ${release.title} v${release.version}.`);
+      setFormMessage(`Saved ${release.title} v${release.version} as a local published release in this browser. It is not live yet. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store.`);
+      onStatusMessage(`Saved release ${release.title} v${release.version} locally. Not live yet.`);
       setTitle('');
       setVersion('');
       setDescription('');
@@ -197,7 +200,7 @@ export function StudioReleasesManager({
         );
       });
       setLastPublished(result.release);
-      onStatusMessage(`Published release ${result.release.title} v${result.release.version}.`);
+      onStatusMessage(`Saved release ${result.release.title} v${result.release.version} locally. Not live yet.`);
       await onRefreshCatalog();
     } finally {
       setBusyReleaseId(null);
@@ -271,7 +274,8 @@ export function StudioReleasesManager({
             </h2>
             <p className="mt-1 text-xs sm:text-sm text-zinc-400">
               Upload a game ZIP with its title, version, description, and release date. Releases
-              stay in this browser and go into the site update ZIP with their download links.
+              stay in this browser and go into the site update ZIP when you press Publish to
+              Store. They are not public until Verify Live Store succeeds.
             </p>
           </div>
           <button
@@ -372,7 +376,7 @@ export function StudioReleasesManager({
                 <div>
                   <p className="text-sm font-semibold text-white">Game ZIP file *</p>
                   <p className="text-xs text-zinc-400">
-                    Pick the .zip from this device. It stays in this browser and goes into the site update ZIP.
+                    Pick the .zip from this device. It stays in this browser and goes into the Publish to Store site update ZIP.
                   </p>
                 </div>
               </div>
@@ -446,17 +450,18 @@ export function StudioReleasesManager({
           )}
 
           {lastPublished && (
-            <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/[0.07] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <p className="text-xs text-emerald-200">
-                Published: {lastPublished.title} v{lastPublished.version}. The download link is ready;
-                download the site update ZIP to make it live.
+            <div className="rounded-2xl border border-amber-400/35 bg-amber-400/[0.07] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-amber-100">
+                Saved locally: {lastPublished.title} v{lastPublished.version}. It is not live
+                yet. Press Publish to Store, upload content/site-update.zip, then press Verify
+                Live Store.
               </p>
               <a
                 href={releaseDownloadHref(lastPublished)}
                 download={lastPublished.fileName || 'release.zip'}
                 className="inline-flex min-h-[38px] items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-4 text-xs font-semibold text-emerald-100"
               >
-                Open public download
+                Open local download
               </a>
             </div>
           )}
@@ -476,8 +481,10 @@ export function StudioReleasesManager({
         <div>
           <h2 className="font-display text-xl font-bold text-white">Published Releases</h2>
           <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-            These releases are visible on the public storefront with download links. Use Delete
-            to remove a release and its ZIP file. Other releases stay online.
+            Releases marked <span className="text-emerald-300">Live in store</span> are served
+            by the public site. Releases marked <span className="text-amber-300">Published
+            locally — not live yet</span> exist only in this browser. Use Delete to remove a
+            local release and its ZIP file. Other releases stay online.
           </p>
         </div>
 
@@ -515,6 +522,11 @@ export function StudioReleasesManager({
               emptyMessage="No published releases yet."
               onDeleteRelease={(release) => void handleDeleteRelease(release)}
               deletingReleaseId={deletingReleaseId}
+              publicationStatus={(release) =>
+                isReleaseLive(release, publications)
+                  ? {label: 'Live in store', tone: 'live'}
+                  : {label: 'Published locally — not live yet', tone: 'local'}
+              }
             />
             {draftReleases.length > 0 && (
               <div className="space-y-3 pt-3 border-t border-white/[0.07]">

@@ -9,6 +9,8 @@ export interface DeviceCompatibilityProfile {
   hasTouch: boolean;
   hasFinePointer: boolean;
   isXbox: boolean;
+  xboxModel: string;
+  isWiiU: boolean;
   isIOS: boolean;
   isAndroid: boolean;
   supportsGamepad: boolean;
@@ -28,6 +30,8 @@ function readProfile(): DeviceCompatibilityProfile {
       hasTouch: false,
       hasFinePointer: true,
       isXbox: false,
+      xboxModel: '',
+      isWiiU: false,
       isIOS: false,
       isAndroid: false,
       supportsGamepad: false,
@@ -39,17 +43,36 @@ function readProfile(): DeviceCompatibilityProfile {
 
   const ua = navigator.userAgent || '';
   const lowerUa = ua.toLowerCase();
-  const isXbox = /\bxbox\b/i.test(ua);
+  const isWiiU = /nintendo\s*wiiu|nintendo\s*wii\s*u|\bwiiu\b|\bwii\s*u\b/i.test(ua);
+  const xboxMatch = /\bxbox\b/i.test(ua);
+  const xboxModel = !xboxMatch
+    ? ''
+    : /series\s*x|scarlett/i.test(ua)
+      ? 'Xbox Series X'
+      : /series\s*s/i.test(ua)
+        ? 'Xbox Series S'
+        : /one\s*s\b/i.test(ua)
+          ? 'Xbox One S'
+          : /one\s*x|scorpio|scorpion/i.test(ua)
+            ? 'Xbox Scorpio'
+            : /one\b/i.test(ua)
+              ? 'Xbox One'
+              : 'Xbox';
+  const isXbox = Boolean(xboxModel);
   const isIPadOS =
     navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1;
   const isIOS = /iphone|ipad|ipod/i.test(ua) || isIPadOS;
   const isAndroid = /android/i.test(ua);
   const isWindows = /windows/i.test(ua) && !isXbox;
-  const isMac = /macintosh|mac os x/i.test(ua) && !isIOS;
-  const isLinux = /linux|x11|cros/i.test(ua) && !isAndroid && !isXbox && !isMac;
+  const isMac = /macintosh|mac os x/i.test(ua) && !isIOS && !isWiiU;
+  const isLinux =
+    /linux|x11|cros/i.test(ua) && !isAndroid && !isXbox && !isMac && !isWiiU;
 
   let platformLabel = 'Web Browser';
-  if (isXbox) platformLabel = 'Xbox Console Browser';
+  if (isXbox) {
+    platformLabel =
+      xboxModel === 'Xbox' ? 'Xbox Console Browser' : `${xboxModel} Console Browser`;
+  } else if (isWiiU) platformLabel = 'Wii U Browser';
   else if (isIOS) platformLabel = /iphone|ipod/i.test(ua) ? 'iPhone Safari' : 'iPad Safari';
   else if (isAndroid) platformLabel = 'Android Mobile / Tablet';
   else if (isMac) platformLabel = 'Mac Desktop';
@@ -57,7 +80,8 @@ function readProfile(): DeviceCompatibilityProfile {
   else if (isLinux) platformLabel = 'Linux PC';
 
   let browserFamily = 'Standard Browser';
-  if (lowerUa.includes('edg')) browserFamily = 'Microsoft Edge';
+  if (isWiiU) browserFamily = 'Wii U Internet Browser';
+  else if (lowerUa.includes('edg')) browserFamily = 'Microsoft Edge';
   else if (lowerUa.includes('chrome') || lowerUa.includes('crios')) browserFamily = 'Chrome / Chromium';
   else if (lowerUa.includes('firefox') || lowerUa.includes('fxios')) browserFamily = 'Firefox';
   else if (lowerUa.includes('safari')) browserFamily = 'Safari / WebKit';
@@ -87,6 +111,8 @@ function readProfile(): DeviceCompatibilityProfile {
     hasTouch,
     hasFinePointer,
     isXbox,
+    xboxModel,
+    isWiiU,
     isIOS,
     isAndroid,
     supportsGamepad: typeof navigator.getGamepads === 'function',

@@ -23,7 +23,7 @@ import {
   fetchOwnerSession,
   logoutOwnerSession,
 } from './lib/localAuth.ts';
-import {listLocalGames, primeLocalMediaUrls, toPublicListing} from './lib/localStudioStore.ts';
+import {primeLocalMediaUrls} from './lib/localStudioStore.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -96,10 +96,9 @@ export default function App() {
   const loadStorefront = useCallback(async () => {
     try {
       await primeLocalMediaUrls().catch(() => undefined);
-      const [catRes, cloudGames, localGames, publicReleases] = await Promise.all([
+      const [catRes, cloudGames, publicReleases] = await Promise.all([
         fetch('/catalog.json', {cache: 'no-store'}).catch(() => null),
         fetchPublicGamesFromCloud().catch(() => []),
-        listLocalGames().catch(() => []),
         fetchPublicReleases().catch(() => []),
       ]);
       const readJson = async <T,>(res: Response | null): Promise<T | null> => {
@@ -124,9 +123,8 @@ export default function App() {
           if (cg && cg.status !== 'draft') mergedById.set(cg.id, cg);
         }
       }
-      for (const lg of localGames) {
-        if (lg && lg.status !== 'draft') mergedById.set(lg.id, toPublicListing(lg));
-      }
+      // Local IndexedDB listings are private drafts until the public site
+      // actually serves them from catalog.json and releases.json.
       setGames(Array.from(mergedById.values()));
       setReleases(Array.isArray(publicReleases) ? publicReleases : []);
       setIntegrations(null);

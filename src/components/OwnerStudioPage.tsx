@@ -52,14 +52,23 @@ import {
   updateOwnerRecoveryCode,
 } from '../lib/localAuth.ts';
 import {
-  buildSiteUpdateZip,
   deleteLocalGame,
   listLocalFiles,
   listLocalGames,
+  listLocalPublications,
   primeLocalMediaUrls,
   saveLocalGame,
   saveLocalGamePatch,
 } from '../lib/localStudioStore.ts';
+import {
+  isGameLive,
+  prepareSiteUpdate,
+  recordVerifiedPublication,
+  toPublicationMap,
+  verifyPublishedSite,
+  type PublicationMap,
+  type PublicationVerificationResult,
+} from '../lib/sitePublisher.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
@@ -113,6 +122,23 @@ function ownerAuthHeaders(studioToken: string, includeJson = false): Record<stri
   return headers;
 }
 
+function gameStoreStatus(
+  game: StudioGameRecord,
+  publications: PublicationMap,
+): {label: string; tone: 'live' | 'local' | 'draft'} {
+  if (game.status === 'draft') return {label: 'Local draft — not public', tone: 'draft'};
+  if (isGameLive(game, publications)) {
+    return {
+      label: `${game.status === 'upcoming' ? 'Upcoming' : 'Published'} — live in store`,
+      tone: 'live',
+    };
+  }
+  return {
+    label: `${game.status === 'upcoming' ? 'Upcoming' : 'Public-ready'} — local only, not live yet`,
+    tone: 'local',
+  };
+}
+
 function formatRemainingTime(expiresAt: number): string {
   const diffSec = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
   const days = Math.floor(diffSec / 86400);
@@ -163,6 +189,12 @@ const PLATFORM_PACKAGE_OPTIONS = [
   'Windows',
   'macOS',
   'Linux',
+  'Xbox One Edge Browser',
+  'Xbox One S Edge Browser',
+  'Xbox Series S Edge Browser',
+  'Xbox Series X Edge Browser',
+  'Xbox Scorpio Edge Browser',
+  'Wii U Internet Browser',
   'Xbox Edge Browser',
 ];
 
@@ -176,7 +208,13 @@ const TESTED_INSTALL_TARGET_OPTIONS: ReadonlyArray<{
   {key: 'Windows', label: 'Windows'},
   {key: 'Mac', label: 'Mac'},
   {key: 'Linux', label: 'Linux'},
-  {key: 'Xbox', label: 'Xbox'},
+  {key: 'Xbox One', label: 'Xbox One'},
+  {key: 'Xbox One S', label: 'Xbox One S'},
+  {key: 'Xbox Series S', label: 'Xbox Series S'},
+  {key: 'Xbox Series X', label: 'Xbox Series X'},
+  {key: 'Xbox Scorpio', label: 'Xbox Scorpio'},
+  {key: 'Wii U', label: 'Wii U'},
+  {key: 'Xbox', label: 'Xbox (legacy)'},
 ];
 
 export function OwnerStudioPage({
@@ -268,8 +306,11 @@ export function OwnerStudioPage({
   const [confirmDeleteGameId, setConfirmDeleteGameId] = useState<string | null>(null);
   const [deletingGameId, setDeletingGameId] = useState<string | null>(null);
   const [localStats, setLocalStats] = useState({count: 0, bytes: 0});
-  const [downloadingSite, setDownloadingSite] = useState(false);
+  const [publishingStore, setPublishingStore] = useState(false);
+  const [verifyingStore, setVerifyingStore] = useState(false);
   const [publishMessage, setPublishMessage] = useState<string | null>(null);
+  const [verifyReport, setVerifyReport] = useState<PublicationVerificationResult | null>(null);
+  const [publications, setPublications] = useState<PublicationMap>({});
   const localMode = isLocalOwnerSession(studioToken);
 
   useEffect(() => {
@@ -284,8 +325,12 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     try {
       await primeLocalMediaUrls();
-      const data = await listLocalGames();
+      const [data, publicationRecords] = await Promise.all([
+        listLocalGames(),
+        listLocalPublications().catch(() => []),
+      ]);
       setGames(data);
+      setPublications(toPublicationMap(publicationRecords));
       setPurchases([]);
       setPasskeys([]);
       if (!purchaseGameId && data.length > 0) {
@@ -318,15 +363,20 @@ export function OwnerStudioPage({
     }
   }, [studioToken]);
 
-  const handleDownloadSiteUpdate = async () => {
+  const handlePublishToStore = async () => {
     if (!studioToken) return;
-    setDownloadingSite(true);
+    setPublishingStore(true);
     setPublishMessage(null);
+    setVerifyReport(null);
     try {
-      const allGames = await listLocalGames();
-      const files = await listLocalFiles();
-      const blob = await buildSiteUpdateZip(allGames);
-      const url = URL.createObjectURL(blob);
+      const snapshot = await prepareSiteUpdate();
+      if (snapshot.includedGames.length === 0 && snapshot.includedReleases.length === 0) {
+        setPublishMessage(
+          'No public-ready games or published releases exist in this browser. Local drafts are never included in the public store. Save a game as Published or Upcoming, or publish a release first.',
+        );
+        return;
+      }
+      const url = URL.createObjectURL(snapshot.blob);
       const a = document.createElement('a');
       const stamp = new Date().toISOString().slice(0, 10);
       a.href = url;
@@ -336,14 +386,44 @@ export function OwnerStudioPage({
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       setPublishMessage(
-        `Site update downloaded (${allGames.length} listings, ${files.length} files). Upload it to the repository as content/site-update.zip.`,
+        `Publish package downloaded: ${snapshot.includedGames.length} public-ready game(s), ${snapshot.includedReleases.length} release(s), and ${snapshot.localFileCount} uploaded file(s). It is NOT live yet. Upload it to the repository as content/site-update.zip, wait for the publish workflow, deploy or rebuild the public site if your host requires it, then press Verify Live Store.`,
       );
     } catch (err) {
       setPublishMessage(
         err instanceof Error ? err.message : 'Could not build the site update zip.',
       );
     } finally {
-      setDownloadingSite(false);
+      setPublishingStore(false);
+    }
+  };
+
+  const handleVerifyLiveStore = async () => {
+    if (!studioToken) return;
+    setVerifyingStore(true);
+    setPublishMessage(null);
+    setVerifyReport(null);
+    try {
+      const snapshot = await prepareSiteUpdate();
+      const result = await verifyPublishedSite(snapshot);
+      setVerifyReport(result);
+      if (result.ok) {
+        await recordVerifiedPublication(snapshot, result.checkedAt);
+        await fetchStudioData();
+        await onRefreshCatalog();
+        setPublishMessage(
+          `Verified live on ${result.origin}: ${snapshot.includedGames.length} game(s), ${snapshot.includedReleases.length} release(s), and ${result.fileChecks.length} uploaded file(s) are served by the public website.`,
+        );
+      } else {
+        setPublishMessage(
+          `Not live yet on ${result.origin}. Nothing was marked published. ${result.errors[0] || 'The public site does not serve the uploaded files yet.'}`,
+        );
+      }
+    } catch (err) {
+      setPublishMessage(
+        `Could not verify the public store: ${err instanceof Error ? err.message : 'unknown error'}`,
+      );
+    } finally {
+      setVerifyingStore(false);
     }
   };
 
@@ -908,16 +988,16 @@ export function OwnerStudioPage({
       }
 
       setStudioStatus(
-        `Download package ready for “${result.game.title}” (${result.pwaBundle.fileCount} archived files${
+        `Download package saved for “${result.game.title}” (${result.pwaBundle.fileCount} archived files${
           result.pwaBundle.manifestFound ? ', PWA manifest detected' : ''
         }) ${
           result.game.status === 'published'
-            ? '— Published to storefront.'
-            : '— Saved as Draft.'
-        } Saved in this browser. Download the site update ZIP to make it live.${
+            ? '— Public-ready locally, not live yet.'
+            : '— Saved as a local draft.'
+        } It stays private in this browser until you press Publish to Store, upload the ZIP to the repository, and press Verify Live Store.${
           options?.publishNow
-            ? ' It is also published as a release.'
-            : ' A draft release is ready in the Releases tab.'
+            ? ' A local published release is also ready.'
+            : ' A local draft release is ready in the Releases tab.'
         }${releaseWarning}`,
       );
     } catch {
@@ -932,11 +1012,20 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     const nextStatus: GameListingStatus = game.status === 'published' ? 'draft' : 'published';
     try {
-      await saveLocalGamePatch(game.id, {status: nextStatus});
+      const updated = await saveLocalGamePatch(game.id, {status: nextStatus});
+      let releaseNote = '';
+      if (nextStatus === 'published') {
+        const releaseResult = await publishReleaseForGame(updated);
+        if (!releaseResult.ok && releaseResult.error) {
+          releaseNote = ` Release could not be marked published locally: ${releaseResult.error}`;
+        }
+      }
       await fetchStudioData();
       await onRefreshCatalog();
       setStudioStatus(
-        `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'} in this browser. Download the site update ZIP to make it live.`,
+        nextStatus === 'published'
+          ? `${game.title} is marked public-ready locally and is not live yet. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store.${releaseNote}`
+          : `${game.title} moved to local draft in this browser. It is hidden from the public catalog. Older public releases are preserved until the next publish or repository update.`,
       );
     } catch {
       setStudioStatus('Unable to update game status.');
@@ -957,7 +1046,7 @@ export function OwnerStudioPage({
       await fetchStudioData();
       await onRefreshCatalog();
       setStudioStatus(
-        `Deleted “${game.title}” from the listing catalog in this browser. Existing upload files are not removed. Download the site update ZIP to publish the change.`,
+        `Deleted “${game.title}” from the local listing catalog in this browser. Existing local upload files are not removed. The public site keeps existing games until a verified publish update. Use Publish to Store to publish any changes.`,
       );
     } catch {
       setStudioStatus('Unable to remove game listing right now.');
@@ -990,7 +1079,7 @@ export function OwnerStudioPage({
         return;
       }
       setForm((prev) => ({...prev, [field]: result.asset.url}));
-      setStudioStatus(`Uploaded ${result.asset.originalName} successfully.`);
+      setStudioStatus(`Saved ${result.asset.originalName} in this browser. Press Publish to Store to include it in the public store update.`);
     } catch {
       setStudioStatus('Upload failed. Check your connection and try again.');
     } finally {
@@ -1073,7 +1162,11 @@ export function OwnerStudioPage({
       await onRefreshCatalog();
       setForm((prev) => ({...prev, id: game.id, status: game.status}));
       setStudioStatus(
-        `${game.status === 'published' ? 'Published' : 'Saved as draft'} “${game.title}” in this browser. Download the site update ZIP to make it live.${releaseNote}`,
+        `${
+          game.status === 'published'
+            ? `Saved “${game.title}” as public-ready locally (not live yet)`
+            : `Saved “${game.title}” as a local draft`
+        } in this browser. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store.${releaseNote}`,
       );
     } catch {
       setStudioStatus('Could not save the game in this browser.');
@@ -1148,6 +1241,17 @@ export function OwnerStudioPage({
       setStudioStatus('Unable to update purchase record.');
     }
   };
+
+  const publicReadyGameCount = games.filter((game) => game.status !== 'draft').length;
+  const localDraftCount = games.length - publicReadyGameCount;
+  const liveGameCount = games.filter((game) => isGameLive(game, publications)).length;
+  const localOnlyGameCount = publicReadyGameCount - liveGameCount;
+  const verifiedTimestamps = Object.values(publications)
+    .map((record) => record.verifiedAt)
+    .filter(Boolean)
+    .sort();
+  const lastVerifiedAt =
+    verifiedTimestamps.length > 0 ? verifiedTimestamps[verifiedTimestamps.length - 1] : null;
 
   // Fail-closed guard: never render workspace UI without an active token
   if (!studioToken) {
@@ -1251,24 +1355,24 @@ export function OwnerStudioPage({
         </div>
       )}
 
-      {/* Local draft and backup */}
+      {/* Publish to Store */}
       <section
-        aria-label="Publish site update"
-        className="obsidian-surface rounded-2xl border border-emerald-500/35 px-5 py-4 space-y-3"
+        aria-label="Publish to Store"
+        className="obsidian-surface rounded-2xl border border-emerald-500/35 px-5 py-5 space-y-4"
       >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
           <div className="flex items-start sm:items-center gap-3.5 min-w-0">
             <div className="w-10 h-10 rounded-xl border border-emerald-400/40 bg-emerald-500/15 text-emerald-300 flex items-center justify-center shrink-0">
               <UploadCloud className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <p className="text-sm font-semibold text-white">
-                Local draft and backup
-              </p>
+              <p className="text-sm font-semibold text-white">Publish to Store</p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                {localStats.count} file{localStats.count === 1 ? '' : 's'} saved on this device
-                {' '}({(localStats.bytes / 1024 / 1024).toFixed(2)} MB). The site update ZIP
-                carries games, releases, and files encoded in Base64 and Base85.
+                Owner Studio keeps its local IndexedDB storage. Local drafts stay private in
+                this browser. Publish to Store builds the site update ZIP with public-ready
+                games, release records, catalog entries, and every uploaded file in Base64 and
+                Base85. Existing public games and older releases are merged and kept. Nothing
+                is marked live until Verify Live Store succeeds.
               </p>
             </div>
           </div>
@@ -1276,7 +1380,10 @@ export function OwnerStudioPage({
             <button
               type="button"
               disabled={storageLoading}
-              onClick={() => void fetchStorageStatus()}
+              onClick={() => {
+                void fetchStudioData();
+                void fetchStorageStatus();
+              }}
               className="min-h-[40px] px-3.5 rounded-full border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
@@ -1284,32 +1391,125 @@ export function OwnerStudioPage({
             </button>
             <button
               type="button"
-              disabled={downloadingSite}
-              onClick={() => void handleDownloadSiteUpdate()}
+              disabled={publishingStore || verifyingStore}
+              onClick={() => void handlePublishToStore()}
               className="gold-pill-button min-h-[40px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>{downloadingSite ? 'Building zip...' : 'Download site update (.zip)'}</span>
+              <span>{publishingStore ? 'Building ZIP...' : 'Publish to Store'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={publishingStore || verifyingStore}
+              onClick={() => void handleVerifyLiveStore()}
+              className="min-h-[40px] px-4 rounded-full border border-emerald-400/45 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{verifyingStore ? 'Verifying public site...' : 'Verify Live Store'}</span>
             </button>
           </div>
         </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="rounded-xl border border-white/10 bg-[#07080A] px-3.5 py-3">
+            <p className="text-[11px] text-zinc-500">Local drafts (not public)</p>
+            <p className="mt-1 font-mono text-lg font-bold text-zinc-300 tabular-nums">{localDraftCount}</p>
+          </div>
+          <div className="rounded-xl border border-amber-400/25 bg-[#07080A] px-3.5 py-3">
+            <p className="text-[11px] text-amber-300/80">Public-ready locally (not live yet)</p>
+            <p className="mt-1 font-mono text-lg font-bold text-amber-200 tabular-nums">{localOnlyGameCount}</p>
+          </div>
+          <div className="rounded-xl border border-emerald-400/25 bg-[#07080A] px-3.5 py-3">
+            <p className="text-[11px] text-emerald-300/80">Live in store (verified)</p>
+            <p className="mt-1 font-mono text-lg font-bold text-emerald-300 tabular-nums">{liveGameCount}</p>
+          </div>
+          <div className="rounded-xl border border-white/10 bg-[#07080A] px-3.5 py-3">
+            <p className="text-[11px] text-zinc-500">Local files in browser</p>
+            <p className="mt-1 font-mono text-lg font-bold text-zinc-300 tabular-nums">
+              {localStats.count}
+              <span className="ml-1.5 text-[11px] font-normal text-zinc-500">
+                ({(localStats.bytes / 1024 / 1024).toFixed(2)} MB)
+              </span>
+            </p>
+          </div>
+        </div>
+
         {publishMessage && (
-          <p className="text-xs text-emerald-300">{publishMessage}</p>
+          <p
+            role="status"
+            className={`rounded-xl border px-3.5 py-3 text-xs leading-relaxed ${
+              verifyReport
+                ? verifyReport.ok
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                  : 'border-amber-400/35 bg-amber-400/[0.07] text-amber-100'
+                : 'border-white/10 bg-[#07080A] text-zinc-200'
+            }`}
+          >
+            {publishMessage}
+          </p>
         )}
-        <div className="pt-3 border-t border-white/[0.07] text-xs text-zinc-400 leading-relaxed space-y-1">
+
+        {verifyReport && (
+          <div
+            role={verifyReport.ok ? 'status' : 'alert'}
+            className={`rounded-xl border px-3.5 py-3 text-xs space-y-1.5 ${
+              verifyReport.ok
+                ? 'border-emerald-500/35 bg-emerald-500/[0.07] text-emerald-200'
+                : 'border-amber-400/35 bg-amber-400/[0.07] text-amber-100'
+            }`}
+          >
+            <p className="font-semibold">
+              {verifyReport.ok ? 'Public site verification passed' : 'Public site verification did not pass'} —{' '}
+              {new Date(verifyReport.checkedAt).toLocaleString()}
+            </p>
+            <p>
+              Checked {verifyReport.checkedGames} game(s), {verifyReport.checkedReleases} release(s), and{' '}
+              {verifyReport.fileChecks.length} uploaded file(s) on {verifyReport.origin}. Public site currently lists{' '}
+              {verifyReport.liveGameCount} game(s) and {verifyReport.liveReleaseCount} release(s).
+            </p>
+            {!verifyReport.ok && (
+              <ul className="list-disc list-inside space-y-1">
+                {verifyReport.errors.slice(0, 8).map((error, idx) => (
+                  <li key={idx}>{error}</li>
+                ))}
+                {verifyReport.errors.length > 8 && (
+                  <li>...and {verifyReport.errors.length - 8} more verification problem(s).</li>
+                )}
+              </ul>
+            )}
+          </div>
+        )}
+
+        <div className="pt-3 border-t border-white/[0.07] text-xs text-zinc-400 leading-relaxed space-y-2">
           <p>
-            To make it live: download the zip, then upload it to the repository as
-            <span className="font-mono text-amber-300"> content/site-update.zip</span>
-            {' '}(GitHub → Add file → Upload files). The publish workflow decodes the
-            Base64 and Base85 files into
-            <span className="font-mono text-zinc-200"> public/uploads/</span> and copies
-            <span className="font-mono text-zinc-200"> public/catalog.json</span> and
-            <span className="font-mono text-zinc-200"> public/releases.json</span>. Existing
-            games, storefront data, and uploads are kept.
+            <span className="font-semibold text-zinc-200">Publish to Store downloads the ZIP; it cannot update GitHub by itself.</span>{' '}
+            Without a GitHub token, account, or storage provider, this browser page cannot write
+            to the repository. The connected workflow in
+            <span className="font-mono text-zinc-200"> .github/workflows/publish-content.yml</span>{' '}
+            runs only after you upload
+            <span className="font-mono text-amber-300"> content/site-update.zip</span>{' '}
+            to the repository (GitHub → Add file → Upload files). It merges your new
+            catalog and releases with the existing repository copies, keeps existing games and
+            older releases, decodes Base64 and Base85 files into
+            <span className="font-mono text-zinc-200"> public/uploads/</span>, and commits the
+            result. Nothing is deleted.
           </p>
           <p>
-            GitHub&apos;s web upload accepts files up to 25 MB. For a larger package, use
-            the external storage link field.
+            The workflow updates repository files only. It cannot deploy the live site without
+            the site host&apos;s own connection or credentials. If your host does not rebuild the
+            public site from the repository automatically, deploy or rebuild it from the site
+            host, then press <span className="font-semibold text-emerald-300">Verify Live Store</span>.
+            Verification checks public
+            <span className="font-mono text-zinc-200"> catalog.json</span>,
+            <span className="font-mono text-zinc-200"> releases.json</span>, and every referenced
+            uploaded file (exact size and not an HTML fallback) before marking a game live.
+          </p>
+          <p>
+            GitHub&apos;s web upload accepts files up to 25 MB. For a larger package, use the
+            external storage link field.{' '}
+            {lastVerifiedAt
+              ? `Last successful verification: ${new Date(lastVerifiedAt).toLocaleString()}.`
+              : 'No live publication has been verified from this browser yet.'}
           </p>
         </div>
       </section>
@@ -1626,6 +1826,7 @@ export function OwnerStudioPage({
       {tab === 'releases' && (
         <StudioReleasesManager
           games={games}
+          publications={publications}
           onStatusMessage={setStudioStatus}
           onRefreshCatalog={onRefreshCatalog}
         />
@@ -2016,18 +2217,14 @@ export function OwnerStudioPage({
                       <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
                         <span
                           className={
-                            game.status === 'published'
-                              ? 'text-emerald-400 font-medium'
-                              : game.status === 'upcoming'
-                                ? 'text-amber-300 font-medium'
-                                : 'text-zinc-400'
+                            gameStoreStatus(game, publications).tone === 'live'
+                              ? 'rounded-full border border-emerald-400/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 font-semibold'
+                              : gameStoreStatus(game, publications).tone === 'local'
+                                ? 'rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-amber-200 font-semibold'
+                                : 'rounded-full border border-white/15 bg-white/[0.04] px-2 py-0.5 text-zinc-400 font-semibold'
                           }
                         >
-                          {game.status === 'published'
-                            ? 'Published'
-                            : game.status === 'upcoming'
-                              ? 'Upcoming'
-                              : 'Draft (Unpublished)'}
+                          {gameStoreStatus(game, publications).label}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{game.category}</span>
@@ -2084,12 +2281,12 @@ export function OwnerStudioPage({
                       {game.status === 'published' ? (
                         <>
                           <EyeOff className="w-3.5 h-3.5 text-zinc-400" />
-                          <span>Unpublish</span>
+                          <span>Move to Local Draft</span>
                         </>
                       ) : (
                         <>
                           <Eye className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>Publish</span>
+                          <span>Mark Public-Ready</span>
                         </>
                       )}
                     </button>
@@ -2223,9 +2420,9 @@ export function OwnerStudioPage({
                 onChange={(e) => setForm({...form, status: e.target.value as GameListingStatus})}
                 className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
               >
-                <option value="published">Published (Visible in Storefront)</option>
-                <option value="upcoming">Upcoming Release</option>
-                <option value="draft">Draft (Hidden from Public)</option>
+                <option value="published">Public-ready locally (not live until verified)</option>
+                <option value="upcoming">Upcoming Release (public-ready locally)</option>
+                <option value="draft">Local Draft (never in public catalog)</option>
               </select>
             </div>
           </div>

@@ -149,8 +149,10 @@ export function StorefrontHome({
               Games, PWAs and tools. Built to install and play.
             </h1>
             <p className="mt-4 max-w-xl text-sm leading-relaxed text-zinc-400 sm:text-base">
-              Discover hand-picked browser games and installable apps. Buy once, get your
-              launch link or download straight away. No account needed.
+              Discover hand-picked browser games and installable apps on phones, tablets,
+              computers, Xbox One, Xbox One S, Xbox Series S, Xbox Series X, Xbox Scorpio,
+              and Wii U. Buy once, get your launch link or download straight away. No account
+              needed.
             </p>
 
             <div className="mt-7 flex flex-wrap items-center gap-3">
@@ -185,7 +187,7 @@ export function StorefrontHome({
                   <MonitorSmartphone className="h-3.5 w-3.5 text-[#ff8a5c]" />
                   Installable
                 </dt>
-                <dd className="mt-0.5 text-zinc-500">Phone, tablet, desktop</dd>
+                <dd className="mt-0.5 text-zinc-500">Phone, tablet, desktop, Xbox, Wii U</dd>
               </div>
               <div>
                 <dt className="flex items-center gap-1.5 font-semibold text-white">

@@ -127,7 +127,7 @@ async function runLocalUpload(
       emit(
         params,
         100,
-        'Saved in this browser. Download the site update ZIP to publish it for visitors.',
+        'Saved in this browser. Press Publish to Store to include it in the public store update.',
       );
       return {
         ok: true,
@@ -152,7 +152,7 @@ async function runLocalUpload(
     emit(
       params,
       100,
-      'Saved in this browser. Download the site update ZIP to publish it for visitors.',
+      'Saved in this browser. Press Publish to Store to include it in the public store update.',
     );
     return {
       ok: true,

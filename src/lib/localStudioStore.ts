@@ -9,14 +9,18 @@ import {
   type PublicGameListing,
   type StudioGameRecord,
 } from '../../shared/types.ts';
-import {encodeBase64, encodeBase85} from './fileEncoding.ts';
-import {createStoredZip, type ZipEntry} from './zipStore.ts';
-
 const DB_NAME = 'adventure-forge-studio';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const GAMES = 'games';
 const FILES = 'files';
 const RELEASES = 'releases';
+const PUBLICATION = 'publication';
+
+export interface LocalPublicationRecord {
+  key: string;
+  verifiedAt: string;
+  fingerprint: string;
+}
 
 export interface UploadProgress {
   percent: number;
@@ -51,6 +55,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(RELEASES)) {
         db.createObjectStore(RELEASES, {keyPath: 'id'});
+      }
+      if (!db.objectStoreNames.contains(PUBLICATION)) {
+        db.createObjectStore(PUBLICATION, {keyPath: 'key'});
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -223,8 +230,36 @@ export async function saveLocalRelease(release: GameRelease): Promise<void> {
 export async function deleteLocalRelease(id: string): Promise<void> {
   const db = await openDb();
   try {
-    const tx = db.transaction(RELEASES, 'readwrite');
+    const tx = db.transaction([RELEASES, PUBLICATION], 'readwrite');
     tx.objectStore(RELEASES).delete(id);
+    tx.objectStore(PUBLICATION).delete(`release:${id}`);
+    await transactionDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function listLocalPublications(): Promise<LocalPublicationRecord[]> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(PUBLICATION, 'readonly');
+    return await requestResult(
+      tx.objectStore(PUBLICATION).getAll() as IDBRequest<LocalPublicationRecord[]>,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveLocalPublicationRecords(
+  records: LocalPublicationRecord[],
+): Promise<void> {
+  if (records.length === 0) return;
+  const db = await openDb();
+  try {
+    const tx = db.transaction(PUBLICATION, 'readwrite');
+    const store = tx.objectStore(PUBLICATION);
+    for (const record of records) store.put(record);
     await transactionDone(tx);
   } finally {
     db.close();
@@ -269,8 +304,9 @@ export async function saveLocalGame(game: StudioGameRecord): Promise<void> {
 export async function deleteLocalGame(id: string): Promise<void> {
   const db = await openDb();
   try {
-    const tx = db.transaction(GAMES, 'readwrite');
+    const tx = db.transaction([GAMES, PUBLICATION], 'readwrite');
     tx.objectStore(GAMES).delete(id);
+    tx.objectStore(PUBLICATION).delete(`game:${id}`);
     await transactionDone(tx);
   } finally {
     db.close();
@@ -406,99 +442,4 @@ export function buildPublicCatalog(games: StudioGameRecord[]): {
       .map(toPublicListing)
       .sort((a, b) => a.title.localeCompare(b.title)),
   };
-}
-
-export async function buildSiteUpdateZip(games?: StudioGameRecord[]): Promise<Blob> {
-  const allGames = games || (await listLocalGames());
-  const files = await listLocalFiles();
-  const releases = await listLocalReleases();
-  const publishedReleases = releases.filter((release) => release.status === 'published');
-  const encoder = new TextEncoder();
-  const entries: ZipEntry[] = [];
-  const encodedFiles: Array<{
-    path: string;
-    sizeBytes: number;
-    base64: string;
-    base85: string;
-  }> = [];
-
-  entries.push({
-    path: 'public/catalog.json',
-    data: encoder.encode(JSON.stringify(buildPublicCatalog(allGames), null, 2)),
-  });
-
-  entries.push({
-    path: 'public/releases.json',
-    data: encoder.encode(
-      JSON.stringify(
-        {version: 1, generatedAt: new Date().toISOString(), releases: publishedReleases},
-        null,
-        2,
-      ),
-    ),
-  });
-
-  for (const file of files) {
-    const bytes = new Uint8Array(await file.blob.arrayBuffer());
-    const base64Path = `encoded/base64/public/${file.path}.b64`;
-    const base85Path = `encoded/base85/public/${file.path}.b85`;
-    entries.push({path: base64Path, data: encoder.encode(encodeBase64(bytes))});
-    entries.push({path: base85Path, data: encoder.encode(encodeBase85(bytes))});
-    encodedFiles.push({
-      path: `public/${file.path}`,
-      sizeBytes: bytes.length,
-      base64: base64Path,
-      base85: base85Path,
-    });
-  }
-
-  entries.push({
-    path: 'encoded-manifest.json',
-    data: encoder.encode(
-      JSON.stringify(
-        {
-          version: 1,
-          exportedAt: new Date().toISOString(),
-          encodings: ['base64', 'base85'],
-          files: encodedFiles,
-        },
-        null,
-        2,
-      ),
-    ),
-  });
-
-  entries.push({
-    path: 'adventure-forge-studio-backup.json',
-    data: encoder.encode(
-      JSON.stringify(
-        {version: 1, exportedAt: new Date().toISOString(), games: allGames, releases},
-        null,
-        2,
-      ),
-    ),
-  });
-
-  entries.push({
-    path: 'README-publish.txt',
-    data: encoder.encode(
-      [
-        'Adventure Forge static site update',
-        '',
-        '1. Download this zip from Owner Studio.',
-        '2. Upload it to the GitHub repository as content/site-update.zip.',
-        '3. The publish workflow decodes the Base64 and Base85 files into public/uploads/*.',
-        '   It also copies public/catalog.json and public/releases.json into the site.',
-        '',
-        'Uploaded files are carried in both formats: encoded/base64/*.b64 and encoded/base85/*.b85.',
-        'The publish workflow checks that both formats decode to the same bytes.',
-        '',
-        'The repository keeps existing games, storefront data, and uploads. Nothing is deleted.',
-        '',
-      ].join('\n'),
-    ),
-  });
-
-  const zip = createStoredZip(entries);
-  return new Blob([zip as unknown as BlobPart], {type: 'application/zip'});
 }

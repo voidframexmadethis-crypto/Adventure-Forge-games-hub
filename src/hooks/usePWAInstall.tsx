@@ -51,6 +51,7 @@ export function usePWAInstall() {
     isInstalled,
     isIOS: device.isIOS,
     isXbox: device.isXbox,
+    isWiiU: device.isWiiU,
     platformLabel: device.platformLabel,
     install,
   };
@@ -76,7 +77,8 @@ export function useOnlineStatus() {
 }
 
 export function PWAInstallButton({compact = false}: {compact?: boolean}) {
-  const {isInstallable, isInstalled, isIOS, isXbox, platformLabel, install} = usePWAInstall();
+  const {isInstallable, isInstalled, isIOS, isXbox, isWiiU, platformLabel, install} =
+    usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
   if (isInstalled) return null;
@@ -98,9 +100,11 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
 
   const label = isXbox
     ? 'Console Mode'
-    : isIOS
-      ? 'Add to Home Screen'
-      : 'Install App';
+    : isWiiU
+      ? 'Console Browser'
+      : isIOS
+        ? 'Add to Home Screen'
+        : 'Install App';
 
   return (
     <>
@@ -111,7 +115,7 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
           compact ? 'px-3 py-2 text-xs font-medium min-h-[44px]' : 'px-4 py-2 text-sm font-medium min-h-[44px]'
         }`}
       >
-        {isXbox ? (
+        {isXbox || isWiiU ? (
           <Gamepad2 className="w-4 h-4 shrink-0 text-emerald-400" />
         ) : (
           <Smartphone className="w-4 h-4 shrink-0 text-sky-400" />
@@ -178,10 +182,20 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
               <div className="rounded-xl border border-white/8 bg-white/[0.03] p-3.5">
                 <p className="font-medium text-white flex items-center gap-2">
                   <Gamepad2 className="w-4 h-4 text-amber-300 shrink-0" />
-                  Xbox Console Browser
+                  Xbox Consoles
                 </p>
                 <p className="mt-1.5 text-xs sm:text-sm text-zinc-400 leading-relaxed">
-                  Open Adventure Forge in Microsoft Edge on Xbox and navigate with D-pad, Left Stick, A/B, and LB/RB bumpers.
+                  Open Adventure Forge in Microsoft Edge on Xbox One, Xbox One S, Xbox Series S, Xbox Series X, or Xbox Scorpio and navigate with D-pad, Left Stick, A/B, and LB/RB bumpers.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-white/8 bg-white/[0.03] p-3.5">
+                <p className="font-medium text-white flex items-center gap-2">
+                  <Gamepad2 className="w-4 h-4 text-emerald-300 shrink-0" />
+                  Wii U Browser
+                </p>
+                <p className="mt-1.5 text-xs sm:text-sm text-zinc-400 leading-relaxed">
+                  Open Adventure Forge in the Wii U Internet Browser and download game ZIPs from the game page. If the legacy browser cannot load the page, use a phone, tablet, or computer for the same release.
                 </p>
               </div>
             </div>

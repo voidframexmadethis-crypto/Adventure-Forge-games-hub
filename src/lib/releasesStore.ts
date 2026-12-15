@@ -91,6 +91,8 @@ export function sortReleasesNewestFirst(releases: GameRelease[]): GameRelease[] 
   });
 }
 
+// Public storefront releases come only from the published static file. Local
+// IndexedDB releases stay private until the site update is verified live.
 export async function fetchPublicReleases(): Promise<GameRelease[]> {
   const byId = new Map<string, GameRelease>();
   try {
@@ -108,19 +110,7 @@ export async function fetchPublicReleases(): Promise<GameRelease[]> {
   } catch {
     // A missing static releases file is normal before the first publish.
   }
-  try {
-    for (const release of await listLocalReleases()) {
-      const normalized = normalizeRelease(release);
-      if (normalized && normalized.status === 'published') {
-        byId.set(normalized.id, normalized);
-      }
-    }
-  } catch {
-    // Browser storage may be blocked; static releases still work.
-  }
-  return sortReleasesNewestFirst(
-    Array.from(byId.values()).filter((item) => item.status === 'published'),
-  );
+  return sortReleasesNewestFirst(Array.from(byId.values()));
 }
 
 export async function fetchStudioReleases(): Promise<{

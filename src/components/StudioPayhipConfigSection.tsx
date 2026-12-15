@@ -215,7 +215,7 @@ export function StudioPayhipConfigSection({
       }
       await onRefreshAll();
       onStatusMessage(
-        `Saved Payhip & URL configuration for “${updated.title}” in this browser. Download the site update ZIP to publish it for visitors.`,
+        `Saved Payhip & URL configuration for “${updated.title}” in this browser. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store to make it live.`,
       );
     } catch {
       onStatusMessage('Could not save Payhip game configuration in this browser.');

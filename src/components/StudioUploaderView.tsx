@@ -92,7 +92,12 @@ const TESTED_TARGETS: TargetPlatformKey[] = [
   'Windows',
   'Mac',
   'Linux',
-  'Xbox',
+  'Xbox One',
+  'Xbox One S',
+  'Xbox Series S',
+  'Xbox Series X',
+  'Xbox Scorpio',
+  'Wii U',
 ];
 
 const PACKAGE_PLATFORMS = [
@@ -101,6 +106,12 @@ const PACKAGE_PLATFORMS = [
   'Windows',
   'macOS',
   'Linux',
+  'Xbox One Edge Browser',
+  'Xbox One S Edge Browser',
+  'Xbox Series S Edge Browser',
+  'Xbox Series X Edge Browser',
+  'Xbox Scorpio Edge Browser',
+  'Wii U Internet Browser',
   'Xbox Edge Browser',
 ];
 
@@ -167,7 +178,7 @@ export function StudioUploaderView({
     });
     onDone(result.asset.url, result.asset.originalName);
     onStatusMessage(
-      `Saved ${result.asset.originalName} in this browser. Download the site update ZIP to publish it for visitors.`,
+      `Saved ${result.asset.originalName} in this browser. Press Publish to Store to include it in the public store update.`,
     );
     void onUploadCompleted();
     window.setTimeout(() => setUploadProgress(null), 1600);
@@ -242,8 +253,8 @@ export function StudioUploaderView({
     await onUploadCompleted(result.game);
     onStatusMessage(
       form.status === 'published'
-        ? `Package saved for "${result.game.title}" in this browser. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab. Download the site update ZIP to make it live.${releaseNote}`
-        : `Package saved for "${result.game.title}" in this browser. A draft release is ready in the Releases tab. Press Publish to Storefront to publish it. Download the site update ZIP to make it live.${releaseNote}`,
+        ? `Package saved for "${result.game.title}" locally. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published locally in the Releases tab, not live yet. Press Publish to Store, upload the ZIP, then press Verify Live Store.${releaseNote}`
+        : `Package saved for "${result.game.title}" as a local draft. A draft release is ready in the Releases tab. Mark it public-ready, then press Publish to Store, upload the ZIP, and press Verify Live Store.${releaseNote}`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
   };
@@ -439,7 +450,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Files stay in this browser and go into the site update ZIP.
+                Files stay in this browser and go into the Publish to Store site update ZIP.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />
@@ -1040,7 +1051,7 @@ export function StudioUploaderView({
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-amber-300 inline-flex items-center gap-1.5">
                 <Eye className="w-3.5 h-3.5" />
-                <span>Live Listing Preview</span>
+                <span>Listing Preview (local, not live)</span>
               </span>
 
               <div className="inline-flex items-center gap-1 p-0.5 rounded-full border border-white/10 bg-[#07080A]">
@@ -1144,7 +1155,7 @@ export function StudioUploaderView({
               >
                 <UploadCloud className="w-4 h-4" />
                 <span>
-                  {savingGame ? 'Publishing...' : form.id ? 'Update & Publish Live' : 'Publish to Storefront'}
+                  {savingGame ? 'Saving...' : form.id ? 'Update Public-Ready Locally' : 'Save Public-Ready Locally'}
                 </span>
               </button>
 

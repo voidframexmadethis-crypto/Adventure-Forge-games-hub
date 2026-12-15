@@ -12,6 +12,10 @@ interface ReleasesListProps {
   emptyMessage?: string;
   onDeleteRelease?: (release: GameRelease) => void;
   deletingReleaseId?: string | null;
+  publicationStatus?: (release: GameRelease) => {
+    label: string;
+    tone: 'live' | 'local' | 'draft';
+  } | null;
 }
 
 function formatDate(value: string): string {
@@ -32,6 +36,7 @@ export function ReleasesList({
   emptyMessage,
   onDeleteRelease,
   deletingReleaseId,
+  publicationStatus,
 }: ReleasesListProps) {
   if (releases.length === 0) {
     return emptyMessage ? (
@@ -45,6 +50,7 @@ export function ReleasesList({
     <ul className="space-y-3">
       {releases.map((release) => {
         const size = formatReleaseBytes(release.sizeBytes);
+        const publication = publicationStatus?.(release) || null;
         return (
           <li
             key={release.id}
@@ -71,6 +77,19 @@ export function ReleasesList({
                   <span className="rounded-full border border-[#ff5f28]/35 bg-[#ff5f28]/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#ffa47c]">
                     v{release.version.replace(/^v/i, '')}
                   </span>
+                  {publication && (
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                        publication.tone === 'live'
+                          ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-300'
+                          : publication.tone === 'draft'
+                            ? 'border-white/15 bg-white/[0.04] text-zinc-400'
+                            : 'border-amber-400/40 bg-amber-400/10 text-amber-200'
+                      }`}
+                    >
+                      {publication.label}
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
                   {release.releaseDate && (

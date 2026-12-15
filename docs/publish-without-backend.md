@@ -1,4 +1,4 @@
-# Local Owner Studio and site update ZIP
+# Local Owner Studio and Publish to Store
 
 Adventure Forge runs as a static site. It does not use Google Cloud Run,
 Google sign-in, hosted persistent storage, a Cloudflare R2 bucket, or API keys.
@@ -12,33 +12,53 @@ IndexedDB. No file is sent to a hosted storage provider.
 2. Enter a name to open Owner Studio on this device.
 3. Use **Upload Game** or the **Releases** tab to choose a ZIP or image. It is
    saved in this browser.
-4. Use **Download site update (.zip)** in the Local draft and backup section.
+4. Games marked **Local draft — not public** stay private in this browser.
+5. Press **Publish to Store** in the Publish to Store section to download the
+   site update ZIP. This does not make anything live by itself.
 
-Games and releases stay on the device that made them until you publish the
-site update ZIP.
+## What the Publish to Store ZIP contains
 
-## What the site update ZIP contains
-
-- `public/catalog.json`: the public game listings.
-- `public/releases.json`: the published releases.
+- `public/catalog.json`: public-ready game listings merged with the existing
+  public catalog that this browser can read.
+- `public/releases.json`: local published releases merged with existing public
+  releases.
 - `encoded/base64/public/uploads/...b64`: each uploaded file encoded in Base64.
 - `encoded/base85/public/uploads/...b85`: each uploaded file encoded in Base85.
 - `encoded-manifest.json`: the list of encoded files and their sizes.
 - `adventure-forge-studio-backup.json`: games and releases backup.
 
-Base82 is not a standard encoding. Base85 is used as the text encoding that
-uses a smaller alphabet than Base64. The publish workflow decodes both copies
-and checks that they match before writing the files to `public/uploads/*`.
+Base85 is used as the text encoding that uses a smaller alphabet than Base64.
+The publish workflow decodes both copies and checks that they match before
+writing the files to `public/uploads/*`.
 
 ## Publishing a site update
 
-1. Download `adventure-forge-site-update-YYYY-MM-DD.zip` from Owner Studio.
-2. Upload it to the repository as `content/site-update.zip`.
+1. Press **Publish to Store** in Owner Studio. It downloads
+   `adventure-forge-site-update-YYYY-MM-DD.zip`.
+2. Upload it to the repository as `content/site-update.zip` (GitHub → Add file
+   → Upload files).
 3. The `Publish site content` workflow runs `scripts/decode-site-update.py`.
    It checks both encoded copies, writes the decoded files to `public/uploads/*`,
-   copies `public/catalog.json` and `public/releases.json`, and commits the
-   changes.
-4. Existing games, storefront data, and uploads are kept. Nothing is deleted.
+   and merges the uploaded `public/catalog.json` and `public/releases.json`
+   with the existing repository copies.
+4. Existing games, older releases, and existing uploads are kept. Nothing is
+   deleted.
+5. Deploy or rebuild the public site from the repository if the site host does
+   not do that automatically.
+6. Return to Owner Studio and press **Verify Live Store**. Verification checks
+   the public `catalog.json`, `releases.json`, and every referenced uploaded
+   file (including exact file size and that an HTML fallback is not returned).
+   A game is marked **Live in store** only after verification succeeds.
+
+## Why the repository update is not automatic
+
+The connected workflow can decode, merge, and commit a ZIP after
+`content/site-update.zip` exists in the repository. A browser page without a
+GitHub token, external storage provider, or another account cannot write files
+into the repository. Uploading the ZIP to GitHub is therefore still a manual
+step. The workflow also cannot deploy the public website by itself unless the
+site host is connected to the repository; use the site host's deploy action if
+needed, then run verification.
 
 GitHub's web upload accepts files up to 25 MB. Files larger than that need
 another delivery method, such as the external storage link field in Owner
