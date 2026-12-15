@@ -21,8 +21,8 @@ import {
   clearLocalOwnerSession,
   fetchOwnerSession,
   logoutOwnerSession,
-  openOwnerStudioWithName,
 } from './lib/localAuth.ts';
+import {listLocalGames, primeLocalMediaUrls, toPublicListing} from './lib/localStudioStore.ts';
 
 const PRIMARY_ROUTE_ORDER: AppRoute[] = [
   'home',
@@ -93,10 +93,11 @@ export default function App() {
 
   const loadStorefront = useCallback(async () => {
     try {
-      const [catRes, intRes, cloudGames] = await Promise.all([
-        fetch('/api/catalog').catch(() => null),
-        fetch('/api/integrations/status').catch(() => null),
+      await primeLocalMediaUrls().catch(() => undefined);
+      const [catRes, cloudGames, localGames] = await Promise.all([
+        fetch('/catalog.json', {cache: 'no-store'}).catch(() => null),
         fetchPublicGamesFromCloud().catch(() => []),
+        listLocalGames().catch(() => []),
       ]);
       const readJson = async <T,>(res: Response | null): Promise<T | null> => {
         if (!res || !res.ok) return null;
@@ -110,21 +111,21 @@ export default function App() {
         }
       };
       const catalogBody = await readJson<{games?: PublicGameListing[]}>(catRes);
-      const serverGames = catalogBody?.games ?? [];
+      const staticGames = catalogBody?.games ?? [];
       const mergedById = new Map<string, PublicGameListing>();
+      for (const sg of staticGames) {
+        if (sg) mergedById.set(sg.id, sg);
+      }
       if (Array.isArray(cloudGames)) {
         for (const cg of cloudGames) {
           if (cg && cg.status !== 'draft') mergedById.set(cg.id, cg);
         }
       }
-      for (const sg of serverGames) {
-        if (sg) mergedById.set(sg.id, sg);
+      for (const lg of localGames) {
+        if (lg && lg.status !== 'draft') mergedById.set(lg.id, toPublicListing(lg));
       }
       setGames(Array.from(mergedById.values()));
-      const integrationsBody = await readJson<IntegrationReadiness>(intRes);
-      if (integrationsBody) {
-        setIntegrations(integrationsBody);
-      }
+      setIntegrations(null);
     } catch {
       // Keep existing games or fallback gracefully without blocking the storefront
     } finally {
@@ -284,31 +285,6 @@ export default function App() {
 
   const isOwnerRoute = route === 'owner-login' || route === 'studio';
   const lastTrackedVisitRef = useRef<string | null>(null);
-
-  // Keep asking the server while the studio runs on this device alone. When the
-  // server answers, the studio switches back to a normal server session.
-  useEffect(() => {
-    if (!studioSession?.offline) return;
-    const savedName = studioSession.ownerName?.trim();
-    if (!savedName) return;
-    let cancelled = false;
-    const reconnect = () => {
-      void openOwnerStudioWithName(savedName)
-        .then((next) => {
-          if (cancelled || next.offline) return;
-          lastActivityRef.current = Date.now();
-          setStudioSession(next);
-          void loadStorefront();
-        })
-        .catch(() => undefined);
-    };
-    reconnect();
-    const timer = window.setInterval(reconnect, 15000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [studioSession, loadStorefront]);
 
   useEffect(() => {
     if (loading) return;

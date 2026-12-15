@@ -15,6 +15,7 @@ import {
   ShoppingBag,
 } from 'lucide-react';
 import type {IntegrationReadiness, StudioGameRecord} from '../../shared/types.ts';
+import {saveLocalGamePatch} from '../lib/localStudioStore.ts';
 
 interface StudioPayhipConfigSectionProps {
   studioToken: string;
@@ -160,34 +161,8 @@ export function StudioPayhipConfigSection({
   };
 
   const handleTestWebhook = async () => {
-    setTestingWebhook(true);
-    try {
-      const res = await fetch('/api/studio/payhip/test-webhook', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken),
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const data = (await res.json()) as {
-        webhookTestStatus?: IntegrationReadiness['webhookTestStatus'];
-        error?: string;
-      };
-      await onRefreshAll();
-      if (!res.ok) {
-        onStatusMessage(data.error || 'Webhook self-check could not complete.');
-        return;
-      }
-      onStatusMessage(
-        data.webhookTestStatus?.lastMessage || 'Local webhook handler self-check completed.',
-      );
-    } catch {
-      onStatusMessage('Network error running Payhip webhook handler self-check.');
-    } finally {
-      setTestingWebhook(false);
-    }
+    setTestingWebhook(false);
+    onStatusMessage('Payhip webhooks need a backend. Static mode has no webhook receiver.');
   };
 
   const updateGameDraft = (
@@ -217,45 +192,33 @@ export function StudioPayhipConfigSection({
     setSavingGameId(game.id);
     try {
       const storageTrimmed = draft.externalStoragePath.trim();
-      const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
-        method: 'PUT',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({
-          title: draft.title.trim() || game.title,
-          externalStoragePath: storageTrimmed,
-          payhipProductId: draft.payhipProductId.trim(),
-          payhipCheckoutUrl: draft.payhipCheckoutUrl.trim(),
-          pricePlaceholder: draft.pricePlaceholder.trim(),
-        }),
+      const updated = await saveLocalGamePatch(game.id, {
+        title: draft.title.trim() || game.title,
+        externalStoragePath: storageTrimmed,
+        payhipProductId: draft.payhipProductId.trim(),
+        payhipCheckoutUrl: draft.payhipCheckoutUrl.trim(),
+        pricePlaceholder: draft.pricePlaceholder.trim(),
       });
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
-      if (!res.ok || !data.game) {
-        onStatusMessage(data.error || `Failed to save Payhip configuration for ${game.title}.`);
-        return;
-      }
       setDrafts((prev) => ({
         ...prev,
         [game.id]: {
-          title: data.game!.title,
+          title: updated.title,
           externalStoragePath:
-            data.game!.externalStoragePath || data.game!.downloadPackageUrl || '',
-          payhipProductId: data.game!.payhipProductId || '',
-          payhipCheckoutUrl: data.game!.payhipCheckoutUrl || '',
-          pricePlaceholder: data.game!.pricePlaceholder || '',
+            updated.externalStoragePath || updated.downloadPackageUrl || '',
+          payhipProductId: updated.payhipProductId || '',
+          payhipCheckoutUrl: updated.payhipCheckoutUrl || '',
+          pricePlaceholder: updated.pricePlaceholder || '',
         },
       }));
       if (onGameSaved) {
-        await onGameSaved(data.game);
+        await onGameSaved(updated);
       }
       await onRefreshAll();
-      onStatusMessage(`Saved Payhip & URL configuration for “${data.game.title}”.`);
+      onStatusMessage(
+        `Saved Payhip & URL configuration for “${updated.title}”. Download the site update to publish it.`,
+      );
     } catch {
-      onStatusMessage('Network error saving Payhip game configuration.');
+      onStatusMessage('Could not save Payhip game configuration in this browser.');
     } finally {
       setSavingGameId(null);
     }
@@ -269,28 +232,14 @@ export function StudioPayhipConfigSection({
     }
     setCreatingGame(true);
     try {
-      const res = await fetch('/api/studio/games', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({
-          title: newGameDraft.title.trim(),
-          status: 'draft',
-          externalStoragePath: newGameDraft.externalStoragePath.trim(),
-          payhipProductId: newGameDraft.payhipProductId.trim(),
-          payhipCheckoutUrl: newGameDraft.payhipCheckoutUrl.trim(),
-          pricePlaceholder: newGameDraft.pricePlaceholder.trim(),
-        }),
+      const created = await saveLocalGamePatch(null, {
+        title: newGameDraft.title.trim(),
+        status: 'draft',
+        externalStoragePath: newGameDraft.externalStoragePath.trim(),
+        payhipProductId: newGameDraft.payhipProductId.trim(),
+        payhipCheckoutUrl: newGameDraft.payhipCheckoutUrl.trim(),
+        pricePlaceholder: newGameDraft.pricePlaceholder.trim(),
       });
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
-      if (!res.ok || !data.game) {
-        onStatusMessage(data.error || 'Could not create game Payhip configuration.');
-        return;
-      }
       setNewGameDraft({
         title: '',
         externalStoragePath: '',
@@ -300,14 +249,14 @@ export function StudioPayhipConfigSection({
       });
       setShowAddForm(false);
       if (onGameSaved) {
-        await onGameSaved(data.game);
+        await onGameSaved(created);
       }
       await onRefreshAll();
       onStatusMessage(
-        `Created Payhip configuration for “${data.game.title}” (saved as Draft until you publish).`,
+        `Created “${created.title}” in this browser (saved as Draft until you publish the site update).`,
       );
     } catch {
-      onStatusMessage('Network error creating game configuration.');
+      onStatusMessage('Could not create game configuration in this browser.');
     } finally {
       setCreatingGame(false);
     }

@@ -131,8 +131,8 @@ export function StudioUploaderView({
     [form.screenshotsText],
   );
 
-  // Uploads cover art, banners, screenshots, audio and video straight to Cloud Storage.
-  // The file never passes through this server, so there is no file size limit here.
+  // Saves cover art, banners, screenshots, audio and video in this browser.
+  // Download the site update to publish them with the static storefront.
   const uploadMediaWithProgress = async (
     file: File,
     label: string,
@@ -157,15 +157,14 @@ export function StudioUploaderView({
       onStatusMessage(result.error);
       return;
     }
-    setUploadProgress({label: `${label} uploaded`, percent: 100});
+    setUploadProgress({label: `${label} saved in this browser`, percent: 100});
     onDone(result.asset.url, result.asset.originalName);
-    onStatusMessage(`Uploaded ${result.asset.originalName} successfully.`);
+    onStatusMessage(`Saved ${result.asset.originalName} in this browser.`);
+    void onUploadCompleted();
     window.setTimeout(() => setUploadProgress(null), 1600);
   };
 
-  // Uploads a game file straight to Cloud Storage from the browser, then asks the server
-  // to verify it. ZIP packages get full archive inspection; other files get content checks.
-  // The file never passes through this server, so there is no size stage limit here.
+  // Saves a game file in this browser. Download the site update to publish it.
   const uploadZipBundleWithProgress = async (file: File) => {
     setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
 
@@ -192,7 +191,7 @@ export function StudioUploaderView({
       return;
     }
 
-    setUploadProgress({label: 'Package inspected & indexed', percent: 100});
+          setUploadProgress({label: 'Saved in this browser', percent: 100});
     setForm((prev) => ({
       ...prev,
       id: result.game.id,
@@ -204,11 +203,12 @@ export function StudioUploaderView({
       downloadPlatforms: result.game.downloadPlatforms || prev.downloadPlatforms,
       testedInstallPlatforms: result.game.testedInstallPlatforms || prev.testedInstallPlatforms,
       downloadFormatLabel: result.game.downloadFormatLabel || prev.downloadFormatLabel,
+      deliveryType: prev.deliveryType === 'browser' ? 'download' : prev.deliveryType,
     }));
     setFormPwaBundle(result.pwaBundle);
     await onUploadCompleted(result.game);
     onStatusMessage(
-      `Package ready for "${result.game.title}" (${result.pwaBundle.fileCount} files indexed).`,
+      `Package saved for "${result.game.title}". Download the site update to publish it.`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
   };
@@ -380,7 +380,7 @@ export function StudioUploaderView({
                 <div>
                   <h3 className="font-display text-xl font-bold text-white">Game File Upload</h3>
                   <p className="text-sm text-zinc-400">
-                    Upload a game file (ZIP, HTML, GLB and other supported types) or link your external storage file.
+                    Add a game file (ZIP, HTML, GLB and other supported types) or link your external storage file.
                   </p>
                 </div>
               </div>
@@ -404,7 +404,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                ZIP packages are inspected as archives. Other supported game files are verified by their content.
+                Files are saved in this browser. Download the site update to publish them.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />

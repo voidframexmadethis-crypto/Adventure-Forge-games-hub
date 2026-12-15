@@ -1,5 +1,6 @@
 import {useState} from 'react';
 import {Gamepad2} from 'lucide-react';
+import {resolveMediaUrl} from '../lib/localStudioStore.ts';
 
 interface ResilientImageProps {
   src: string;
@@ -17,8 +18,9 @@ export function ResilientImage({
   priority = false,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
+  const resolvedSrc = resolveMediaUrl(src);
 
-  if (!src || failed) {
+  if (!resolvedSrc || failed) {
     return (
       <div
         className={`flex flex-col items-center justify-center bg-gradient-to-br from-[#0F141B] via-[#131922] to-[#0A0D12] text-zinc-400 p-6 text-center ${className}`}
@@ -39,7 +41,7 @@ export function ResilientImage({
 
   return (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt}
       referrerPolicy="no-referrer"
       loading={priority ? 'eager' : 'lazy'}

@@ -51,6 +51,14 @@ import {
   revokeAllOwnerSessions,
   updateOwnerRecoveryCode,
 } from '../lib/localAuth.ts';
+import {
+  buildSiteUpdateZip,
+  deleteLocalGame,
+  listLocalFiles,
+  listLocalGames,
+  primeLocalMediaUrls,
+  saveLocalGamePatch,
+} from '../lib/localStudioStore.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
@@ -253,6 +261,10 @@ export function OwnerStudioPage({
 
   const [confirmDeleteGameId, setConfirmDeleteGameId] = useState<string | null>(null);
   const [deletingGameId, setDeletingGameId] = useState<string | null>(null);
+  const [localStats, setLocalStats] = useState({count: 0, bytes: 0});
+  const [downloadingSite, setDownloadingSite] = useState(false);
+  const [publishMessage, setPublishMessage] = useState<string | null>(null);
+  const localMode = isLocalOwnerSession(studioToken);
 
   useEffect(() => {
     setRemainingText(formatRemainingTime(sessionExpiresAt));
@@ -263,82 +275,71 @@ export function OwnerStudioPage({
   }, [sessionExpiresAt]);
 
   const fetchStudioData = useCallback(async () => {
-    if (!studioToken || isLocalOwnerSession(studioToken)) return;
+    if (!studioToken) return;
     try {
-      const res = await fetch('/api/studio/games', {
-        headers: ownerAuthHeaders(studioToken),
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
+      await primeLocalMediaUrls();
+      const data = await listLocalGames();
+      setGames(data);
+      setPurchases([]);
+      setPasskeys([]);
+      if (!purchaseGameId && data.length > 0) {
+        setPurchaseGameId(data[0].id);
       }
-      const data = (await res.json()) as {
-        games?: StudioGameRecord[];
-        purchases?: PurchaseLedgerRecord[];
-        passkeys?: PasskeyMeta[];
-      };
-      if (Array.isArray(data.games)) {
-        setGames(data.games);
-        if (!purchaseGameId && data.games.length > 0) {
-          setPurchaseGameId(data.games[0].id);
-        }
-      }
-      if (Array.isArray(data.purchases)) setPurchases(data.purchases);
-      if (Array.isArray(data.passkeys)) setPasskeys(data.passkeys);
-    } catch {
-      setStudioStatus('Unable to load Studio workspace data.');
+    } catch (err) {
+      setStudioStatus(
+        err instanceof Error ? err.message : 'Unable to load local Owner Studio data.',
+      );
     }
-  }, [studioToken, onLogout, purchaseGameId]);
+  }, [studioToken, purchaseGameId]);
 
   const fetchStorageStatus = useCallback(async () => {
     if (!studioToken) return;
-    const localOnly = isLocalOwnerSession(studioToken);
     setStorageLoading(true);
     try {
-      const res = await fetch('/api/studio/storage/status', {
-        headers: localOnly ? {} : ownerAuthHeaders(studioToken),
-        credentials: 'include',
+      const files = await listLocalFiles();
+      setLocalStats({
+        count: files.length,
+        bytes: files.reduce((sum, file) => sum + file.size, 0),
       });
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (res.status === 401) {
-        if (localOnly) {
-          setStorageStatus(null);
-          setStorageProbeError(
-            'Owner Studio is open in local device mode, but the backend did not accept this session. Sign in with your owner name again after the backend API is connected.',
-          );
-        } else {
-          onLogout('Your Owner Studio session expired. Please sign in again.');
-        }
-        return;
-      }
-      if (!res.ok || !contentType.includes('application/json')) {
-        const raw = await res.text().catch(() => '');
-        let upstreamMessage = '';
-        try {
-          upstreamMessage = (JSON.parse(raw) as {error?: string}).error || '';
-        } catch {
-          // The body is HTML or empty: the request did not reach the Express API.
-        }
-        setStorageStatus(null);
-        setStorageProbeError(
-          upstreamMessage ||
-            `The storage status API is not reachable: GET /api/studio/storage/status returned HTTP ${res.status}${contentType ? ` (${contentType})` : ''} instead of JSON. The Cloudflare proxy must send /api/* to the Express backend, and the backend needs GCS_BUCKET_NAME and a Google service account with access to the bucket.`,
-        );
-        return;
-      }
-      const data = (await res.json()) as DurableStorageStatus;
-      setStorageStatus(data);
+      setStorageStatus(null);
       setStorageProbeError(null);
     } catch (err) {
-      setStorageStatus(null);
       setStorageProbeError(
-        `The storage status API could not be reached: ${err instanceof Error ? err.message : 'network error'}.`,
+        err instanceof Error ? err.message : 'Could not read local browser storage.',
       );
     } finally {
       setStorageLoading(false);
     }
-  }, [studioToken, onLogout]);
+  }, [studioToken]);
+
+  const handleDownloadSiteUpdate = async () => {
+    if (!studioToken) return;
+    setDownloadingSite(true);
+    setPublishMessage(null);
+    try {
+      const allGames = await listLocalGames();
+      const files = await listLocalFiles();
+      const blob = await buildSiteUpdateZip(allGames);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `adventure-forge-site-update-${stamp}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setPublishMessage(
+        `Site update downloaded (${allGames.length} listings, ${files.length} files). Upload it to the repository as content/site-update.zip.`,
+      );
+    } catch (err) {
+      setPublishMessage(
+        err instanceof Error ? err.message : 'Could not build the site update zip.',
+      );
+    } finally {
+      setDownloadingSite(false);
+    }
+  };
 
   const handleRunStorageMigration = async (dryRun: boolean) => {
     if (!studioToken) return;
@@ -518,6 +519,10 @@ export function OwnerStudioPage({
 
   const handleRevokeAllOwnerSessions = async () => {
     if (!studioToken) return;
+    if (localMode) {
+      setStudioStatus('Session revocation needs a backend. Clear this browser profile to sign out.');
+      return;
+    }
     setRevokingAllSessions(true);
     try {
       await revokeAllOwnerSessions(studioToken, false);
@@ -532,54 +537,14 @@ export function OwnerStudioPage({
   };
 
   const fetchAnalytics = useCallback(async () => {
-    if (!studioToken || isLocalOwnerSession(studioToken)) return;
-    setAnalyticsLoading(true);
-    setAnalyticsError(null);
-    try {
-      const res = await fetch('/api/studio/analytics', {
-        headers: ownerAuthHeaders(studioToken),
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {analytics?: LiveAnalyticsSummary; error?: string};
-      if (!res.ok || !data.analytics) {
-        setAnalyticsError(data.error || 'Unable to load live analytics.');
-        return;
-      }
-      setAnalyticsData(data.analytics);
-    } catch {
-      setAnalyticsError('Unable to reach server analytics endpoint right now.');
-    } finally {
-      setAnalyticsLoading(false);
-    }
-  }, [studioToken, onLogout]);
+    if (!studioToken) return;
+    setAnalyticsLoading(false);
+    setAnalyticsData(null);
+    setAnalyticsError('Static mode does not collect live analytics. Visitors are not tracked.');
+  }, [studioToken]);
 
   const handleResetAnalytics = async () => {
-    if (!studioToken) return;
-    setAnalyticsError(null);
-    try {
-      const res = await fetch('/api/studio/analytics/reset', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken),
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {analytics?: LiveAnalyticsSummary; error?: string};
-      if (!res.ok || !data.analytics) {
-        setAnalyticsError(data.error || 'Could not reset analytics counters.');
-        return;
-      }
-      setAnalyticsData(data.analytics);
-      setStudioStatus('Live analytics counters reset to 0.');
-    } catch {
-      setAnalyticsError('Network error while resetting analytics.');
-    }
+    setStudioStatus('Static mode has no analytics counters to reset.');
   };
 
   useEffect(() => {
@@ -598,6 +563,10 @@ export function OwnerStudioPage({
 
   const handleEnrollPasskey = async () => {
     if (!studioToken) return;
+    if (localMode) {
+      setStudioStatus('Passkeys need a backend. This Owner Studio runs on this device only.');
+      return;
+    }
     setStudioStatus(null);
     if (!window.PublicKeyCredential || !navigator.credentials) {
       setStudioStatus('WebAuthn Passkeys are unavailable in this browser.');
@@ -729,6 +698,10 @@ export function OwnerStudioPage({
   const handleChangePassword = async (e: FormEvent) => {
     e.preventDefault();
     if (!studioToken) return;
+    if (localMode) {
+      setStudioStatus('Owner passcodes need a backend. This Owner Studio runs on this device only.');
+      return;
+    }
     setStudioStatus(null);
 
     if (nextPassword.trim().length < 6) {
@@ -904,6 +877,7 @@ export function OwnerStudioPage({
           testedInstallPlatforms:
             result.game.testedInstallPlatforms || prev.testedInstallPlatforms,
           downloadFormatLabel: result.game.downloadFormatLabel || prev.downloadFormatLabel,
+          deliveryType: prev.deliveryType === 'browser' ? 'download' : prev.deliveryType,
         }));
         setFormPwaBundle(result.pwaBundle);
       } else {
@@ -917,7 +891,7 @@ export function OwnerStudioPage({
           result.game.status === 'published'
             ? '— Published to storefront.'
             : '— Saved as Draft.'
-        } Stored in Google Cloud Storage.`,
+        } Saved in this browser. Download the site update to publish it.`,
       );
     } catch {
       setStudioStatus('The ZIP upload failed. Check your connection and try again.');
@@ -931,24 +905,12 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     const nextStatus: GameListingStatus = game.status === 'published' ? 'draft' : 'published';
     try {
-      const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
-        method: 'PUT',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({status: nextStatus}),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
-      if (res.ok && data.game) {
-        await fetchStudioData();
-        await onRefreshCatalog();
-        setStudioStatus(
-          `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'}.`,
-        );
-      }
+      await saveLocalGamePatch(game.id, {status: nextStatus});
+      await fetchStudioData();
+      await onRefreshCatalog();
+      setStudioStatus(
+        `${game.title} is now ${nextStatus === 'published' ? 'Published on this device' : 'Unpublished (Draft)'}. Download the site update to make it live.`,
+      );
     } catch {
       setStudioStatus('Unable to update game status.');
     }
@@ -959,19 +921,7 @@ export function OwnerStudioPage({
     setDeletingGameId(game.id);
     setStudioStatus(null);
     try {
-      const res = await fetch(`/api/studio/games/${encodeURIComponent(game.id)}`, {
-        method: 'DELETE',
-        headers: ownerAuthHeaders(studioToken),
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      if (!res.ok) {
-        setStudioStatus(`Could not delete “${game.title}”.`);
-        return;
-      }
+      await deleteLocalGame(game.id);
       setConfirmDeleteGameId(null);
       if (form.id === game.id) {
         setForm(EMPTY_FORM);
@@ -979,7 +929,9 @@ export function OwnerStudioPage({
       }
       await fetchStudioData();
       await onRefreshCatalog();
-      setStudioStatus(`Deleted “${game.title}” from storefront and studio catalog.`);
+      setStudioStatus(
+        `Deleted “${game.title}” from this browser. Existing storefront files and uploads are not removed.`,
+      );
     } catch {
       setStudioStatus('Unable to remove game listing right now.');
     } finally {
@@ -1074,33 +1026,23 @@ export function OwnerStudioPage({
     };
 
     try {
-      const isEdit = Boolean(form.id);
-      const url = isEdit
-        ? `/api/studio/games/${encodeURIComponent(form.id)}`
-        : '/api/studio/games';
-      const res = await fetch(url, {
-        method: isEdit ? 'PUT' : 'POST',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify(payload),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
+      const patch: Partial<StudioGameRecord> & {title?: string} = {
+        ...payload,
+        status: effectiveStatus,
+        pwaBundle: formPwaBundle,
+      };
+      if (form.downloadPackageUrl) {
+        patch.downloadPackageUrl = form.downloadPackageUrl;
       }
-      const data = (await res.json()) as {game?: StudioGameRecord; error?: string};
-      if (!res.ok || !data.game) {
-        setStudioStatus(data.error || 'Failed to save game.');
-        return;
-      }
+      const game = await saveLocalGamePatch(form.id || null, patch);
       await fetchStudioData();
       await onRefreshCatalog();
-      setForm((prev) => ({...prev, id: data.game!.id, status: data.game!.status}));
+      setForm((prev) => ({...prev, id: game.id, status: game.status}));
       setStudioStatus(
-        `${data.game.status === 'published' ? 'Published' : 'Saved'} “${data.game.title}” (${data.game.status}).`,
+        `${game.status === 'published' ? 'Published on this device' : 'Saved as draft'} “${game.title}”. Download the site update to make it live.`,
       );
     } catch {
-      setStudioStatus('Network error while saving game.');
+      setStudioStatus('Could not save the game in this browser.');
     } finally {
       setSavingGame(false);
     }
@@ -1109,6 +1051,10 @@ export function OwnerStudioPage({
   const handleRecordPurchase = async (e: FormEvent) => {
     e.preventDefault();
     if (!studioToken) return;
+    if (localMode) {
+      setStudioStatus('Purchase records need a backend. Static mode does not verify purchases.');
+      return;
+    }
     setStudioStatus(null);
     try {
       const res = await fetch('/api/studio/purchases', {
@@ -1145,6 +1091,10 @@ export function OwnerStudioPage({
     status: 'verified' | 'pending_verification' | 'refunded',
   ) => {
     if (!studioToken) return;
+    if (localMode) {
+      setStudioStatus('Purchase records need a backend. Static mode does not verify purchases.');
+      return;
+    }
     try {
       const res = await fetch(`/api/studio/purchases/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -1267,7 +1217,67 @@ export function OwnerStudioPage({
         </div>
       )}
 
-      {/* Durable Storage, Migration Readiness & Independent Backup Bar */}
+      {/* Local, backend-free publishing */}
+      <section
+        aria-label="Publish site update"
+        className="obsidian-surface rounded-2xl border border-emerald-500/35 px-5 py-4 space-y-3"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+            <div className="w-10 h-10 rounded-xl border border-emerald-400/40 bg-emerald-500/15 text-emerald-300 flex items-center justify-center shrink-0">
+              <UploadCloud className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white">
+                No backend. Files stay in this browser until you publish.
+              </p>
+              <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                {localStats.count} file{localStats.count === 1 ? '' : 's'} saved on this device
+                {' '}({(localStats.bytes / 1024 / 1024).toFixed(2)} MB). New listings show on this
+                device right away. Customers see them after you publish the site update.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={storageLoading}
+              onClick={() => void fetchStorageStatus()}
+              className="min-h-[40px] px-3.5 rounded-full border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              disabled={downloadingSite}
+              onClick={() => void handleDownloadSiteUpdate()}
+              className="gold-pill-button min-h-[40px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{downloadingSite ? 'Building zip...' : 'Download site update (.zip)'}</span>
+            </button>
+          </div>
+        </div>
+        <div className="pt-3 border-t border-white/[0.07] text-xs text-zinc-400 leading-relaxed space-y-1">
+          <p>
+            To make it live: download the zip, then upload it to the repository as
+            <span className="font-mono text-amber-300"> content/site-update.zip</span>
+            {' '}(GitHub → Add file → Upload files). The publish workflow unpacks
+            <span className="font-mono text-zinc-200"> public/catalog.json</span> and
+            <span className="font-mono text-zinc-200"> public/uploads/</span>. Existing games,
+            storefront data, and uploads are kept.
+          </p>
+          <p>
+            GitHub&apos;s web upload accepts files up to 25 MB. For a larger package, use the
+            external storage link field or upload with Git.
+          </p>
+          {publishMessage && <p className="text-emerald-300">{publishMessage}</p>}
+        </div>
+      </section>
+
+      {/* Legacy backend storage panel (hidden in local mode) */}
+      {!localMode && (
       <section
         aria-label="Durable Storage and Independent Backups"
         className={`obsidian-surface rounded-2xl border px-5 py-4 space-y-4 ${
@@ -1478,6 +1488,8 @@ export function OwnerStudioPage({
           </div>
         )}
       </section>
+
+      )}
 
       {/* Studio Navigation Bar + Highlighted Analytics & Library Link Controls */}
       <nav
@@ -2810,7 +2822,20 @@ export function OwnerStudioPage({
         })()}
 
       {/* TAB 4: Security, Passkeys & Durable Storage Status */}
-      {tab === 'security' && (
+      {tab === 'security' && (localMode ? (
+        <section className="rounded-2xl border border-amber-400/25 bg-[#0E1116] p-6 space-y-3">
+          <h2 className="font-display text-xl font-bold text-white">Local Owner Studio</h2>
+          <p className="text-sm text-zinc-300 leading-relaxed">
+            This studio runs in your browser with no backend and no Google sign-in. Anyone with
+            access to this browser profile can open Owner Studio by entering a name. Keep this
+            device private.
+          </p>
+          <p className="text-sm text-zinc-400 leading-relaxed">
+            Passkeys, owner passcodes, session revocation, and purchase verification need a
+            server. They are not active in static mode.
+          </p>
+        </section>
+      ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <section className="rounded-2xl border border-white/[0.08] bg-[#0E1116] p-6 space-y-4">
             <div className="flex items-center gap-2.5">
@@ -3083,7 +3108,7 @@ export function OwnerStudioPage({
             </button>
           </section>
         </div>
-      )}
+      ))}
     </div>
   );
 }

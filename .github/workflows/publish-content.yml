@@ -1,0 +1,40 @@
+name: Publish site content
+
+# Owner Studio exports a site update zip. Upload it to the repository at
+# content/site-update.zip (GitHub -> Add file -> Upload files). This workflow
+# unpacks public/catalog.json and public/uploads/* and commits them.
+on:
+  push:
+    paths:
+      - 'content/site-update.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack site update
+        run: |
+          if [ ! -f content/site-update.zip ]; then
+            echo "content/site-update.zip not found. Nothing to unpack."
+            exit 0
+          fi
+          unzip -o content/site-update.zip -d .
+          test -f public/catalog.json
+
+      - name: Commit published files
+        run: |
+          git config user.name "Adventure Forge Publisher"
+          git config user.email "actions@users.noreply.github.com"
+          git add public
+          if git diff --cached --quiet; then
+            echo "No site content changes."
+          else
+            git commit -m "Publish storefront content from Owner Studio"
+            git push
+          fi

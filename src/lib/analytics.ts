@@ -10,22 +10,7 @@ export interface ClientAnalyticsPayload {
   gameId?: string;
 }
 
-export function reportAnalyticsEvent(payload: ClientAnalyticsPayload): void {
-  try {
-    const body = JSON.stringify(payload);
-    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-      const blob = new Blob([body], {type: 'application/json'});
-      if (navigator.sendBeacon('/api/analytics/event', blob)) {
-        return;
-      }
-    }
-    void fetch('/api/analytics/event', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body,
-      keepalive: true,
-    }).catch(() => undefined);
-  } catch {
-    // Analytics must never interrupt storefront navigation or checkout
-  }
+// The site has no backend. Analytics events stay off to avoid failed network calls.
+export function reportAnalyticsEvent(_payload: ClientAnalyticsPayload): void {
+  // No server endpoint in static mode.
 }

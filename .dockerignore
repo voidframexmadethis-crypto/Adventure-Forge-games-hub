@@ -1,9 +1,0 @@
-node_modules
-dist
-.git
-.github
-.data
-*.log
-.env
-.env.*
-!.env.example

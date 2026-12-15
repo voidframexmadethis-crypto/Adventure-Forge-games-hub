@@ -4,8 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "dev": "vite --host 0.0.0.0",
+    "start": "vite preview --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
@@ -16,6 +16,7 @@
     "@google-cloud/storage": "^9.0.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@trigger.dev/sdk": "4.9.3",
     "@types/adm-zip": "^0.5.8",
     "@types/compression": "^1.8.1",
     "@vitejs/plugin-react": "^6.1.1",

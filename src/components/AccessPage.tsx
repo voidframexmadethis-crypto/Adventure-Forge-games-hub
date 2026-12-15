@@ -80,26 +80,11 @@ export function AccessPage({onSelectGame}: AccessPageProps) {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    setLoading(true);
-    setError(null);
+    setLoading(false);
     setResult(null);
-    try {
-      const res = await fetch('/api/delivery/lookup', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({email: email.trim(), transactionId: transactionId.trim()}),
-      });
-      const data = (await res.json()) as DeliveryResult & {error?: string};
-      if (!res.ok) {
-        setError(data.error || 'We could not find that purchase.');
-        return;
-      }
-      setResult(data);
-    } catch {
-      setError('Network error. Check your connection and try again.');
-    } finally {
-      setLoading(false);
-    }
+    setError(
+      'Purchase lookup needs a server. This store is static. Your Payhip receipt is your proof of purchase. Contact the seller if you need the file.',
+    );
   };
 
   const deliveryType: AppDeliveryType = result?.app.deliveryType || 'browser';

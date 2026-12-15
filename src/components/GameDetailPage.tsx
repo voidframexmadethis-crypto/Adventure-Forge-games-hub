@@ -24,6 +24,7 @@ import {
   type PublicGameListing,
 } from '../../shared/types.ts';
 import {reportAnalyticsEvent} from '../lib/analytics.ts';
+import {resolveMediaUrl} from '../lib/localStudioStore.ts';
 import {computeRatingSummary, useReviewsStore} from '../lib/reviews.ts';
 import {GameReviewsSection} from './GameReviewsSection.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
@@ -324,8 +325,8 @@ export function GameDetailPage({game, onBack, onOpenAccess}: GameDetailPageProps
           </div>
           <div className="aspect-video w-full overflow-hidden rounded-2xl border border-white/10 bg-black">
             <video
-              src={game.trailerUrl}
-              poster={game.trailerPoster || game.heroImage}
+              src={resolveMediaUrl(game.trailerUrl)}
+              poster={resolveMediaUrl(game.trailerPoster || game.heroImage)}
               controls
               playsInline
               onPlay={() => {
