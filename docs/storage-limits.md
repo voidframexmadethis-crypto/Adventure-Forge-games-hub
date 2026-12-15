@@ -44,13 +44,15 @@ as one storage read operation.
 
 ## What it would take to go beyond the ceiling
 
-1. Upgrade the hosting plan: https://freebuff.com/plans (the quota record links
-   here). The exact limits of paid plans are not shown in this workspace, and
-   this workspace did not change the plan.
-2. Or move file storage to a pay-as-you-go object store (for example S3, R2,
+1. The quota record links to https://freebuff.com/plans for upgrades. That page
+   lists coding-model plans only, not site storage amounts. This workspace
+   cannot confirm that any plan raises the 2 GB storage ceiling. No plan was
+   bought, changed, or removed.
+2. Move file storage to a pay-as-you-go object store (for example S3, R2,
    Backblaze B2, or Supabase Storage). Those have no fixed total cap, but they
-   need an account, keys, and billing details, and they still bill per GB and
-   per request.
+   need an account, keys, and billing details, and they bill per GB and per
+   request.
 
 No provider offers unlimited free storage. Every option has either a fixed
-quota or metered billing.
+quota or metered billing. Removing the built-in storage without a replacement
+would keep uploads on one device only, so visitors would not see them.
