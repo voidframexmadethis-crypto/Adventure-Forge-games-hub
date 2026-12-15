@@ -92,6 +92,10 @@ export function resolveMediaUrl(url: string): string {
   if (!url) return url;
   if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('http')) return url;
   const path = url.replace(/^\/+/, '').split('?')[0].split('#')[0];
+  if (path.startsWith('api/media/')) {
+    const localPath = path.slice('api/media/'.length);
+    return objectUrls.get(localPath) || url;
+  }
   if (!path.startsWith('uploads/')) return url;
   return objectUrls.get(path) || url;
 }

@@ -94,6 +94,11 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // Local persistent storage API runs in `wrangler dev` on port 8787.
+      // Production uses the same Worker and R2 binding.
+      proxy: {
+        '/api': 'http://127.0.0.1:8787',
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

@@ -1,12 +1,19 @@
 {
-  // Cloudflare Worker deployment for the static Adventure Forge storefront.
-  // No backend URL, no Google Cloud Run, and no server-side secrets are needed.
+  // Cloudflare Worker for the static Adventure Forge site and persistent content.
+  // No Google Cloud Run and no separate backend server.
   "name": "adventure-forge-games-hub",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application"
-  }
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "r2_buckets": [
+    {
+      "binding": "FORGE_BUCKET",
+      "bucket_name": "adventure-forge-content"
+    }
+  ]
 }

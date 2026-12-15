@@ -15,6 +15,11 @@ import {
   saveLocalFile,
   saveLocalGamePatch,
 } from './localStudioStore.ts';
+import {
+  hasOwnerUploadKey,
+  syncPersistentStudioData,
+  uploadFileToR2,
+} from './r2Upload.ts';
 
 export interface DirectUploadProgress {
   percent: number;
@@ -96,7 +101,30 @@ async function runLocalUpload(
   try {
     emit(params, 5, `Saving ${file.name} in this browser...`);
     const stored = await saveLocalFile(file, params.kind === 'package' ? 'package' : 'media');
-    emit(params, 90, 'Preparing local preview...');
+
+    let remoteUrl = '';
+    let storageLabel = 'Browser only (not persistent yet)';
+    if (hasOwnerUploadKey()) {
+      emit(params, 10, 'Starting persistent upload...');
+      try {
+        const remote = await uploadFileToR2(file, stored.path, (progress) => {
+          emit(params, progress.percent, progress.label);
+        });
+        remoteUrl = remote.url;
+        storageLabel = 'Cloudflare R2 persistent storage';
+      } catch (err) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'PERSISTENT_UPLOAD_FAILED',
+          error: `Persistent upload failed: ${
+            err instanceof Error ? err.message : 'unknown error'
+          } The file was kept in this browser only.`,
+        };
+      }
+    }
+    emit(params, 92, 'Finishing upload...');
+    const fileUrl = remoteUrl || stored.url;
 
     if (params.kind === 'package') {
       const existing = params.gameId ? await getLocalGame(params.gameId) : null;
@@ -108,9 +136,9 @@ async function runLocalUpload(
         status: params.publishNow ? 'published' : existing?.status || 'draft',
         hasDownloadPackage: true,
         downloadPackageName: file.name,
-        downloadPackageUrl: stored.url,
-        externalStoragePath: params.externalStoragePath?.trim() || existing?.externalStoragePath || stored.url,
-        storageProviderLabel: 'Static site (browser + GitHub + Cloudflare)',
+        downloadPackageUrl: fileUrl,
+        externalStoragePath: params.externalStoragePath?.trim() || existing?.externalStoragePath || fileUrl,
+        storageProviderLabel: storageLabel,
         gcsObjectKey: stored.path,
         pwaBundle,
         deliveryType: existing?.deliveryType || 'download',
@@ -118,7 +146,24 @@ async function runLocalUpload(
         downloadPlatforms: existing?.downloadPlatforms || [],
         testedInstallPlatforms: existing?.testedInstallPlatforms || [],
       });
-      emit(params, 100, 'Saved in this browser. Download the site update to publish it.');
+      if (hasOwnerUploadKey()) {
+        const synced = await syncPersistentStudioData();
+        if (!synced.ok) {
+          return {
+            ok: false,
+            status: 502,
+            code: synced.code || 'PERSISTENT_CATALOG_FAILED',
+            error: `The file reached persistent storage, but the catalog could not be saved: ${synced.error || 'unknown error'}`,
+          };
+        }
+      }
+      emit(
+        params,
+        100,
+        hasOwnerUploadKey()
+          ? 'Saved in persistent Cloudflare R2 storage.'
+          : 'Saved in this browser. Connect persistent storage to publish it.',
+      );
       return {
         ok: true,
         response: {
@@ -131,7 +176,7 @@ async function runLocalUpload(
     }
 
     const asset: UploadedPublicAsset = {
-      url: stored.url,
+      url: fileUrl,
       originalName: file.name,
       sizeBytes: file.size,
       contentType: stored.type,
@@ -139,7 +184,13 @@ async function runLocalUpload(
       crc32c: '',
       md5Hash: '',
     };
-    emit(params, 100, 'Saved in this browser.');
+    emit(
+      params,
+      100,
+      hasOwnerUploadKey()
+        ? 'Saved in persistent Cloudflare R2 storage.'
+        : 'Saved in this browser only.',
+    );
     return {
       ok: true,
       response: {
