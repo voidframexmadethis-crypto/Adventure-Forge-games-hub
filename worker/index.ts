@@ -6,7 +6,6 @@ import {
   SPLAIN_MAX_QUESTION_LENGTH,
 } from '../server/splain.ts';
 
-export {StorageDurableObject} from './storageDo.ts';
 
 interface StaticAssetsBinding {
   fetch(request: Request): Promise<Response>;
