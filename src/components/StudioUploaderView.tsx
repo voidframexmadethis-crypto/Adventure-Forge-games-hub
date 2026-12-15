@@ -24,6 +24,7 @@ import {
   type TargetPlatformKey,
 } from '../../shared/types.ts';
 import {zipSizeError} from '../../shared/uploadLimits.ts';
+import {uploadGamePackageDirect} from '../lib/directUpload.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 export interface UploaderFormState {
@@ -191,81 +192,58 @@ export function StudioUploaderView({
     reader.readAsDataURL(file);
   };
 
-  const uploadZipBundleWithProgress = (file: File) => {
+  // Uploads the ZIP straight to Cloud Storage from the browser, then asks the server to
+  // verify it. The package never passes through this server, so large files are safe.
+  const uploadZipBundleWithProgress = async (file: File) => {
     const sizeError = zipSizeError(file.size);
     if (sizeError) {
       onStatusMessage(sizeError);
       return;
     }
-    setUploadProgress({label: `Uploading game package (${file.name})...`, percent: 8});
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/studio/pwa-zip');
-    xhr.withCredentials = true;
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    if (studioToken && studioToken !== 'cookie_session') {
-      xhr.setRequestHeader('Authorization', `Bearer ${studioToken}`);
-    }
-    xhr.setRequestHeader('X-Filename', file.name);
-    xhr.setRequestHeader('X-Publish', form.status === 'published' ? 'true' : 'false');
-    if (form.id) xhr.setRequestHeader('X-Game-Id', form.id);
-    if (form.title.trim()) xhr.setRequestHeader('X-Game-Title', encodeURIComponent(form.title.trim()));
+    setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
 
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        const pct = Math.min(92, Math.max(12, Math.round((ev.loaded / ev.total) * 90)));
-        setUploadProgress({label: `Uploading ${file.name}...`, percent: pct});
-      }
-    };
+    const result = await uploadGamePackageDirect({
+      file,
+      authHeaders:
+        studioToken && studioToken !== 'cookie_session'
+          ? {Authorization: `Bearer ${studioToken}`}
+          : {},
+      gameId: form.id || undefined,
+      title: form.title.trim() || undefined,
+      publishNow: form.status === 'published',
+      externalStoragePath: form.externalStoragePath.trim() || undefined,
+      onProgress: ({percent, label}) => setUploadProgress({label, percent}),
+    });
 
-    xhr.onload = async () => {
-      if (xhr.status === 401) {
-        setUploadProgress(null);
+    if (!result.ok) {
+      setUploadProgress(null);
+      if (result.status === 401) {
         onUnauthorized();
         return;
       }
-      try {
-        const data = JSON.parse(xhr.responseText || '{}') as {
-          game?: StudioGameRecord;
-          pwaBundle?: PwaBundleInfo;
-          error?: string;
-        };
-        if (xhr.status >= 200 && xhr.status < 300 && data.game && data.pwaBundle) {
-          setUploadProgress({label: 'Package inspected & indexed', percent: 100});
-          setForm((prev) => ({
-            ...prev,
-            id: data.game!.id,
-            title: prev.title || data.game!.title,
-            coverImage: prev.coverImage || data.game!.coverImage,
-            status: data.game!.status,
-            externalStoragePath: data.game!.externalStoragePath || prev.externalStoragePath,
-            downloadPackageUrl: data.game!.downloadPackageUrl,
-            downloadPackageName: data.game!.downloadPackageName,
-            downloadPlatforms: data.game!.downloadPlatforms || prev.downloadPlatforms,
-            testedInstallPlatforms: data.game!.testedInstallPlatforms || prev.testedInstallPlatforms,
-            downloadFormatLabel: data.game!.downloadFormatLabel || prev.downloadFormatLabel,
-          }));
-          setFormPwaBundle(data.pwaBundle);
-          await onUploadCompleted(data.game);
-          onStatusMessage(
-            `Package ready for "${data.game.title}" (${data.pwaBundle.fileCount} files extracted).`,
-          );
-          window.setTimeout(() => setUploadProgress(null), 1800);
-        } else {
-          setUploadProgress(null);
-          onStatusMessage(data.error || 'Game ZIP inspection failed.');
-        }
-      } catch {
-        setUploadProgress(null);
-        onStatusMessage('ZIP upload failed. Use a valid .zip package between 500 MB and 25 TB.');
-      }
-    };
+      onStatusMessage(result.error);
+      return;
+    }
 
-    xhr.onerror = () => {
-      setUploadProgress(null);
-      onStatusMessage('Network error while uploading ZIP bundle.');
-    };
-
-    xhr.send(file);
+    setUploadProgress({label: 'Package inspected & indexed', percent: 100});
+    setForm((prev) => ({
+      ...prev,
+      id: result.game.id,
+      title: prev.title || result.game.title,
+      coverImage: prev.coverImage || result.game.coverImage,
+      status: result.game.status,
+      externalStoragePath: result.game.externalStoragePath || prev.externalStoragePath,
+      downloadPackageName: result.game.downloadPackageName,
+      downloadPlatforms: result.game.downloadPlatforms || prev.downloadPlatforms,
+      testedInstallPlatforms: result.game.testedInstallPlatforms || prev.testedInstallPlatforms,
+      downloadFormatLabel: result.game.downloadFormatLabel || prev.downloadFormatLabel,
+    }));
+    setFormPwaBundle(result.pwaBundle);
+    await onUploadCompleted(result.game);
+    onStatusMessage(
+      `Package ready for "${result.game.title}" (${result.pwaBundle.fileCount} files indexed).`,
+    );
+    window.setTimeout(() => setUploadProgress(null), 1800);
   };
 
   const handleDrop = (
@@ -278,7 +256,7 @@ export function StudioUploaderView({
     if (!file) return;
 
     if (target === 'zip') {
-      uploadZipBundleWithProgress(file);
+      void uploadZipBundleWithProgress(file);
     } else if (target === 'cover') {
       uploadMediaWithProgress(file, 'Cover Artwork', (url) =>
         setForm((prev) => ({...prev, coverImage: url, heroImage: prev.heroImage || url})),
@@ -470,7 +448,7 @@ export function StudioUploaderView({
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) uploadZipBundleWithProgress(f);
+                    if (f) void uploadZipBundleWithProgress(f);
                     e.target.value = '';
                   }}
                 />

@@ -29,23 +29,49 @@ import {
   normalizeGameCategory,
 } from './shared/types.ts';
 import {
+  MAX_PACKAGE_COVER_BYTES,
   MAX_ZIP_BYTES,
   MAX_ZIP_ENTRIES,
   MAX_ZIP_LABEL,
   MAX_ZIP_UNCOMPRESSED_BYTES,
   MIN_ZIP_BYTES,
   MIN_ZIP_LABEL,
+  formatZipBytes,
   zipSizeError,
 } from './shared/uploadLimits.ts';
+import {
+  PACKAGE_COVER_EXTENSIONS,
+  packageCoverContentType,
+  pickPackageCoverEntry,
+  pickPackageEntryFile,
+} from './shared/packageScan.ts';
+import {DIRECT_UPLOAD_COMPLETE_PATH, DIRECT_UPLOAD_INIT_PATH} from './shared/uploadProtocol.ts';
+import {
+  createPackageUploadSession,
+  discardPackageUpload,
+  findPackageUploadSession,
+  getPackageUploadPolicy,
+  inspectUploadedPackage,
+  isSafeIncomingKey,
+  markPackageUploadCompleted,
+  movePackageToRelease,
+  pruneExpiredPackageUploads,
+  sanitizePackageFilename,
+  validatePackageSize,
+  writePackageCoverToDisk,
+} from './server/packageIntake.ts';
 import {
   computeSha256Hex,
   exportIndependentBackup,
   getDurableStorageStatus,
   getGcsConfig,
   getGcsDownloadDelivery,
+  getGcsObjectSummary,
+  isGcsConfigured,
   isTimestampNewer,
   migrateLocalDataToDurableStorage,
   normalizeGcsKey,
+  readGcsObjectRange,
   syncStoreToFirestoreAdmin,
   uploadFileToGcs,
   uploadObjectToGcs,
@@ -644,72 +670,122 @@ function ensureStorageDirs() {
 
 const STORE_BACKUP_FILE = path.join(DATA_DIR, 'store.backup.json');
 
-const MAX_PACKAGE_COVER_BYTES = 8 * 1024 * 1024;
-const PACKAGE_COVER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-const PACKAGE_COVER_PREFERRED = [
-  'icon-512',
-  'icon-384',
-  'icon-192',
-  'icon',
-  'apple-touch-icon',
-  'logo',
-  'cover',
-  'banner',
-  'hero',
-  'splash',
-  'thumbnail',
-  'poster',
-];
-
-function packageCoverContentType(ext: string): string {
-  if (ext === '.png') return 'image/png';
-  if (ext === '.webp') return 'image/webp';
-  if (ext === '.gif') return 'image/gif';
-  return 'image/jpeg';
+// Stable identity for the single studio owner. It is written into every upload session and
+// into the Cloud Storage object metadata, so a creator cannot register another creator's object.
+function currentStudioOwnerKey(): string {
+  const envPasscode = (process.env.STUDIO_OWNER_PASSCODE || '').trim();
+  if (envPasscode) {
+    return `env:${crypto.createHash('sha256').update(envPasscode).digest('hex').slice(0, 24)}`;
+  }
+  const store = loadStore();
+  return `store:${(store.studioCredentialHash || 'none').slice(0, 24)}`;
 }
 
-// Chooses the image inside an uploaded package that best serves as the game cover art.
-// Manifest icons win, then files with icon / logo / cover style names, then the shallowest image.
-function pickPackageCoverEntry(
-  entryNames: string[],
-  manifestIcons?: Array<{src?: string; sizes?: string}>,
-): string | null {
-  const byLowerName = new Map(entryNames.map((name) => [name.toLowerCase(), name]));
+// Creates or updates the game record for a verified package before publishing it.
+function upsertGameFromPackage(params: {
+  gameId: string;
+  title: string;
+  filename: string;
+  externalStoragePath: string;
+  publishNow: boolean;
+  bundleInfo: PwaBundleInfo;
+  manifestDescription: string;
+  coverImageUrl: string;
+  gcsObjectKey: string;
+  storageProviderLabel: string;
+  packageCrc32c: string;
+  packageMd5Hash: string;
+}): {game: StudioGameRecord} {
+  const store = loadStore();
+  const existingIdx = params.gameId
+    ? store.games.findIndex((g) => g.id === params.gameId)
+    : -1;
+  const baseSlug =
+    (params.title || params.filename.replace(/\.zip$/i, ''))
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'game-package';
+  const targetGameId =
+    existingIdx >= 0
+      ? store.games[existingIdx].id
+      : `${baseSlug}-${crypto.randomBytes(3).toString('hex')}`;
+  const derivedTitle =
+    params.title ||
+    params.bundleInfo.manifestName ||
+    params.filename
+      .replace(/\.zip$/i, '')
+      .replace(/[-_]+/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase());
 
-  for (const icon of manifestIcons || []) {
-    const rawSrc = typeof icon?.src === 'string' ? icon.src.trim() : '';
-    if (!rawSrc) continue;
-    const cleanSrc = rawSrc.split('?')[0]!.split('#')[0]!.replace(/^\.?\//, '');
-    const match = byLowerName.get(cleanSrc.toLowerCase());
-    if (match && PACKAGE_COVER_EXTENSIONS.has(path.extname(match).toLowerCase())) {
-      return match;
-    }
+  if (existingIdx >= 0) {
+    const existing = store.games[existingIdx];
+    const updated: StudioGameRecord = {
+      ...existing,
+      status: params.publishNow ? 'published' : existing.status,
+      coverImage: existing.coverImage || params.coverImageUrl,
+      externalStoragePath: params.externalStoragePath || existing.externalStoragePath || '',
+      downloadPackageName: params.filename,
+      gcsObjectKey: params.gcsObjectKey || existing.gcsObjectKey || '',
+      packageCrc32c: params.packageCrc32c || existing.packageCrc32c,
+      packageMd5Hash: params.packageMd5Hash || existing.packageMd5Hash,
+      storageProviderLabel:
+        params.storageProviderLabel ||
+        existing.storageProviderLabel ||
+        process.env.OWNER_STORAGE_PROVIDER?.trim() ||
+        'Google Cloud Storage',
+      downloadPlatforms: Array.isArray(existing.downloadPlatforms) ? existing.downloadPlatforms : [],
+      testedInstallPlatforms: sanitizeTestedInstallPlatforms(existing.testedInstallPlatforms),
+      downloadFormatLabel: existing.downloadFormatLabel || 'PWA / Standalone ZIP (.zip)',
+      pwaBundle: params.bundleInfo,
+      hasDownloadPackage: true,
+      updatedAt: new Date().toISOString(),
+    };
+    store.games[existingIdx] = updated;
+    saveStore(store);
+    return {game: updated};
   }
 
-  const images = entryNames.filter((name) =>
-    PACKAGE_COVER_EXTENSIONS.has(path.extname(name).toLowerCase()),
-  );
-  if (images.length === 0) return null;
-
-  const rank = (name: string): number => {
-    const base = path.basename(name).toLowerCase().replace(/\.[^.]+$/, '');
-    const index = PACKAGE_COVER_PREFERRED.findIndex(
-      (token) =>
-        base === token ||
-        base.startsWith(`${token}-`) ||
-        base.startsWith(`${token}_`) ||
-        base.includes(token),
-    );
-    return index === -1 ? PACKAGE_COVER_PREFERRED.length : index;
+  const created: StudioGameRecord = {
+    id: targetGameId,
+    slug: targetGameId,
+    title: derivedTitle || 'Untitled Game Package',
+    tagline: params.manifestDescription,
+    category: 'Simulation',
+    status: params.publishNow ? 'published' : 'draft',
+    featured: params.publishNow,
+    vaultExclusive: false,
+    description: params.manifestDescription,
+    coverImage: params.coverImageUrl,
+    heroImage: '',
+    screenshots: [],
+    trailerUrl: '',
+    trailerPoster: '',
+    pricePlaceholder: '',
+    availabilityPlaceholder: '',
+    versionPlaceholder: '',
+    releasePlaceholder: '',
+    supportedDevices: [],
+    payhipProductId: '',
+    payhipCheckoutUrl: '',
+    externalStoragePath: params.externalStoragePath,
+    storageProviderLabel: params.storageProviderLabel,
+    downloadPackageUrl: '',
+    downloadPackageName: params.filename,
+    gcsObjectKey: params.gcsObjectKey,
+    packageSha256: '',
+    packageCrc32c: params.packageCrc32c,
+    packageMd5Hash: params.packageMd5Hash,
+    downloadPlatforms: [],
+    testedInstallPlatforms: [],
+    downloadFormatLabel: 'PWA / Standalone ZIP (.zip)',
+    hasPayhipConfig: false,
+    hasDownloadPackage: true,
+    pwaBundle: params.bundleInfo,
+    updatedAt: new Date().toISOString(),
   };
-
-  const ranked = [...images].sort((a, b) => {
-    const byRank = rank(a) - rank(b);
-    if (byRank !== 0) return byRank;
-    const byDepth = a.split('/').length - b.split('/').length;
-    return byDepth !== 0 ? byDepth : a.localeCompare(b);
-  });
-  return ranked[0] ?? null;
+  store.games.unshift(created);
+  saveStore(store);
+  return {game: created};
 }
 
 function readFirstBytes(filePath: string, count: number): Buffer {
@@ -4275,6 +4351,284 @@ async function startServer() {
     },
   );
 
+  // Direct-to-Cloud Storage game package upload.
+  // The browser writes the ZIP straight into the bucket, so this server never buffers it and
+  // package size does not depend on server memory or on the request body limit of the host.
+  app.post(DIRECT_UPLOAD_INIT_PATH, requireStudioAuth, async (req, res) => {
+    const studioSession = (req as StudioAuthedRequest).studioSession;
+    if (!studioSession) {
+      res.status(401).json({error: 'Owner Studio authorization required.', code: 'STUDIO_AUTH_REQUIRED'});
+      return;
+    }
+    if (!isGcsConfigured()) {
+      res.status(503).json({
+        code: 'GCS_UPLOAD_UNAVAILABLE',
+        error:
+          'Direct cloud upload is not available because Google Cloud Storage is not configured on this server. Set GCS_BUCKET_NAME and Google credentials, then try again.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const filename = sanitizePackageFilename(body.filename);
+    if (!filename) {
+      res.status(400).json({code: 'INVALID_FILENAME', error: 'Choose a .zip game package.'});
+      return;
+    }
+    const sizeBytes = Number(body.sizeBytes);
+    const policy = getPackageUploadPolicy();
+    const sizeError = validatePackageSize(sizeBytes, policy);
+    if (sizeError) {
+      res
+        .status(sizeBytes > policy.maxBytes ? 413 : 400)
+        .json({code: 'PACKAGE_SIZE_REJECTED', error: sizeError});
+      return;
+    }
+
+    const gameId = typeof body.gameId === 'string' ? body.gameId.trim() : '';
+    if (gameId) {
+      const store = loadStore();
+      if (!store.games.some((game) => game.id === gameId)) {
+        res.status(404).json({code: 'GAME_NOT_FOUND', error: 'The selected game could not be found.'});
+        return;
+      }
+    }
+
+    const gcsCfg = getGcsConfig();
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const origin = /^https?:\/\/[^\s/]+$/i.test(originHeader) ? originHeader : undefined;
+    const created = await createPackageUploadSession({
+      ownerKey: currentStudioOwnerKey(),
+      filename,
+      sizeBytes,
+      gameId,
+      title: typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '',
+      publish: body.publish === true,
+      externalStoragePath: sanitizeExternalStoragePath(
+        typeof body.externalStoragePath === 'string' ? body.externalStoragePath : '',
+      ),
+      prefix: gcsCfg.prefix,
+      origin,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({code: created.code, error: created.error});
+      return;
+    }
+
+    const session = created.session;
+    console.log(
+      `[studio-upload] session ${session.uploadId} opened for ${session.objectKey} (${formatZipBytes(sizeBytes)})`,
+    );
+    res.status(201).json({
+      uploadId: session.uploadId,
+      sessionUrl: session.sessionUrl,
+      bucketName: gcsCfg.bucketName,
+      objectKey: session.objectKey,
+      expiresAt: new Date(session.expiresAtMs).toISOString(),
+      policy,
+    });
+  });
+
+  // Verifies the object the browser uploaded, inspects the ZIP with ranged reads, then
+  // registers the game. An incomplete or unverified upload never becomes a game listing.
+  app.post(DIRECT_UPLOAD_COMPLETE_PATH, requireStudioAuth, async (req, res) => {
+    const uploadId = String(((req.body || {}) as Record<string, unknown>).uploadId || '').trim();
+    if (!/^[a-f0-9]{16,64}$/i.test(uploadId)) {
+      res.status(400).json({code: 'INVALID_UPLOAD_ID', error: 'The upload session ID is invalid.'});
+      return;
+    }
+    const session = findPackageUploadSession(uploadId);
+    if (!session) {
+      res.status(404).json({
+        code: 'UPLOAD_SESSION_UNKNOWN',
+        error: 'This upload session is unknown or already finished. Start the upload again.',
+      });
+      return;
+    }
+
+    const ownerKey = currentStudioOwnerKey();
+    if (session.ownerKey !== ownerKey) {
+      res.status(403).json({
+        code: 'UPLOAD_OWNER_MISMATCH',
+        error: 'This upload session belongs to a different studio account.',
+      });
+      return;
+    }
+
+    const gcsCfg = getGcsConfig();
+    if (!gcsCfg.configured) {
+      res.status(503).json({
+        code: 'GCS_UPLOAD_UNAVAILABLE',
+        error: 'Google Cloud Storage is not configured on this server.',
+      });
+      return;
+    }
+    if (!isSafeIncomingKey(session.objectKey, gcsCfg.prefix)) {
+      res.status(400).json({code: 'INVALID_UPLOAD_KEY', error: 'The upload target is invalid.'});
+      return;
+    }
+
+    if (session.completedGameId) {
+      const store = loadStore();
+      const already = store.games.find((game) => game.id === session.completedGameId);
+      if (already && already.pwaBundle) {
+        res.status(200).json({
+          game: already,
+          pwaBundle: already.pwaBundle,
+          upload: {
+            bucketName: gcsCfg.bucketName,
+            objectKey: already.gcsObjectKey || session.objectKey,
+            sizeBytes: session.sizeBytes,
+            generation: '',
+            crc32c: already.packageCrc32c || '',
+            md5Hash: already.packageMd5Hash || '',
+          },
+        });
+        return;
+      }
+    }
+
+    if (Date.now() > session.expiresAtMs) {
+      await discardPackageUpload(session);
+      res.status(410).json({
+        code: 'UPLOAD_SESSION_EXPIRED',
+        error: 'This upload session expired and was removed. Start the upload again.',
+      });
+      return;
+    }
+
+    const object = await getGcsObjectSummary(session.objectKey);
+    if (!object.ok) {
+      res.status(object.notFound ? 409 : 502).json({
+        code: object.notFound ? 'UPLOAD_OBJECT_MISSING' : 'CLOUD_VERIFY_FAILED',
+        error: object.notFound
+          ? 'No uploaded file was found for this session. Upload the ZIP again.'
+          : `The uploaded file could not be verified: ${object.error}`,
+      });
+      return;
+    }
+    const summary = object.summary;
+
+    if (summary.metadata.uploadId !== session.uploadId) {
+      res.status(409).json({
+        code: 'UPLOAD_IDENTITY_MISMATCH',
+        error: 'The uploaded object does not match this upload session.',
+      });
+      return;
+    }
+    if (summary.metadata.studioOwner !== ownerKey) {
+      res.status(403).json({
+        code: 'UPLOAD_OWNER_MISMATCH',
+        error: 'The uploaded object belongs to a different studio account.',
+      });
+      return;
+    }
+    if (summary.sizeBytes !== session.sizeBytes) {
+      await discardPackageUpload(session);
+      res.status(409).json({
+        code: 'UPLOAD_SIZE_MISMATCH',
+        error: `The uploaded file is ${formatZipBytes(summary.sizeBytes)} but the session expected ${formatZipBytes(session.sizeBytes)}. Upload the ZIP again.`,
+      });
+      return;
+    }
+
+    const policy = getPackageUploadPolicy();
+    const sizeError = validatePackageSize(summary.sizeBytes, policy);
+    if (sizeError) {
+      await discardPackageUpload(session);
+      res
+        .status(summary.sizeBytes > policy.maxBytes ? 413 : 400)
+        .json({code: 'PACKAGE_SIZE_REJECTED', error: sizeError});
+      return;
+    }
+
+    const header = await readGcsObjectRange(session.objectKey, 0, 4);
+    if (header.length < 4 || header[0] !== 0x50 || header[1] !== 0x4b) {
+      await discardPackageUpload(session);
+      res.status(400).json({code: 'PACKAGE_REJECTED', error: 'Invalid ZIP archive header.'});
+      return;
+    }
+
+    const inspection = await inspectUploadedPackage({
+      objectKey: session.objectKey,
+      sizeBytes: summary.sizeBytes,
+    });
+    if (!inspection.ok) {
+      await discardPackageUpload(session);
+      res
+        .status(inspection.status)
+        .json({code: 'PACKAGE_REJECTED', error: inspection.error});
+      return;
+    }
+    const inspected = inspection.package;
+
+    const moved = await movePackageToRelease(session, Date.now());
+    if (!moved.ok) {
+      res.status(502).json({
+        code: 'CLOUD_MOVE_FAILED',
+        error: `The verified package could not be stored: ${moved.error}`,
+      });
+      return;
+    }
+
+    let packageCoverUrl = '';
+    if (inspected.cover) {
+      const written = await writePackageCoverToDisk(UPLOADS_DIR, inspected.cover);
+      if (written) {
+        packageCoverUrl = `/uploads/${written.fileName}`;
+        await uploadObjectToGcs({
+          objectKey: normalizeGcsKey(gcsCfg.prefix, 'media', written.fileName),
+          buffer: inspected.cover.data,
+          contentType: packageCoverContentType(path.extname(written.fileName).toLowerCase()),
+        });
+      }
+    }
+
+    const bundleInfo: PwaBundleInfo = {
+      entryFile: inspected.entryFile,
+      manifestFound: inspected.manifestFound,
+      manifestName: inspected.manifestName,
+      manifestShortName: inspected.manifestShortName,
+      fileCount: inspected.fileCount,
+      totalSizeBytes: inspected.totalUncompressedBytes,
+      zipSizeBytes: summary.sizeBytes,
+      publishedAt: new Date().toISOString(),
+    };
+
+    const saved = upsertGameFromPackage({
+      gameId: session.gameId,
+      title: session.title,
+      filename: session.filename,
+      externalStoragePath: session.externalStoragePath,
+      publishNow: session.publish,
+      bundleInfo,
+      manifestDescription: inspected.manifestDescription,
+      coverImageUrl: packageCoverUrl,
+      gcsObjectKey: moved.objectKey,
+      storageProviderLabel: `Google Cloud Storage (${gcsCfg.bucketName})`,
+      packageCrc32c: summary.crc32c,
+      packageMd5Hash: summary.md5Hash,
+    });
+
+    markPackageUploadCompleted(session.uploadId, saved.game.id, moved.objectKey);
+    console.log(
+      `[studio-upload] session ${session.uploadId} registered game ${saved.game.id} (${formatZipBytes(summary.sizeBytes)}, ${inspected.fileCount} files)`,
+    );
+
+    res.status(201).json({
+      game: saved.game,
+      pwaBundle: bundleInfo,
+      upload: {
+        bucketName: gcsCfg.bucketName,
+        objectKey: moved.objectKey,
+        sizeBytes: summary.sizeBytes,
+        generation: summary.generation,
+        crc32c: summary.crc32c,
+        md5Hash: summary.md5Hash,
+      },
+    });
+  });
+
   app.post('/api/studio/purchases', requireStudioAuth, (req, res) => {
     const store = loadStore();
     const customerEmail =
@@ -4711,6 +5065,16 @@ async function startServer() {
 
     res.json({analytics: buildLiveAnalyticsSummary(store)});
   });
+
+  // Cancels resumable sessions that were never finished and removes their partial objects.
+  const uploadCleanupTimer = setInterval(() => {
+    void pruneExpiredPackageUploads().then((removed) => {
+      if (removed > 0) {
+        console.log(`[studio-upload] removed ${removed} abandoned upload session(s).`);
+      }
+    });
+  }, 10 * 60 * 1000);
+  uploadCleanupTimer.unref();
 
   const httpServer = http.createServer(app);
   // A 500 MB to 25 TB game package needs an upload window that does not time out.

@@ -132,6 +132,9 @@ export interface StudioGameRecord extends PublicGameListing {
   downloadPackageUrl: string;
   gcsObjectKey?: string;
   packageSha256?: string;
+  /** Cloud Storage integrity checks for packages uploaded directly to the bucket. */
+  packageCrc32c?: string;
+  packageMd5Hash?: string;
   pwaBundle?: PwaBundleInfo | null;
 }
 

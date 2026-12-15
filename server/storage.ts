@@ -112,10 +112,36 @@ export function getFirestoreAdmin(cfg: FirebaseConfigSummary): Firestore | null 
   }
 }
 
+// Minimal auth client for a local Cloud Storage emulator (STORAGE_EMULATOR_HOST).
+// A real deployment never sets that variable and keeps the normal Google credentials.
+function createEmulatorAuthClient(projectId: string) {
+  return {
+    getProjectId: async () => projectId,
+    getUniverseDomain: async () => 'googleapis.com',
+    getCredentials: async () => ({client_email: 'storage-emulator@local', private_key: ''}),
+    request: async (opts: {adapter?: (requestOpts: unknown) => Promise<unknown>}) => {
+      if (typeof opts.adapter === 'function') {
+        return opts.adapter(opts);
+      }
+      throw new Error('The storage emulator needs a request adapter.');
+    },
+  };
+}
+
 export function getGcsClient(): Storage | null {
   try {
     if (!cachedStorage) {
-      cachedStorage = new Storage();
+      const emulatorHost = (process.env.STORAGE_EMULATOR_HOST || '').trim();
+      if (emulatorHost) {
+        const projectId = (process.env.GOOGLE_CLOUD_PROJECT || '').trim() || 'adventure-forge-emulator';
+        cachedStorage = new Storage({
+          apiEndpoint: emulatorHost,
+          projectId,
+          authClient: createEmulatorAuthClient(projectId) as never,
+        });
+      } else {
+        cachedStorage = new Storage();
+      }
     }
     return cachedStorage;
   } catch {
@@ -468,6 +494,173 @@ export async function uploadFileToGcs(params: {
     return {...base, uploaded: true};
   } catch (err) {
     return {...base, uploaded: false, error: formatCloudError(err)};
+  }
+}
+
+export function isGcsConfigured(): boolean {
+  return getGcsConfig().configured;
+}
+
+function gcsFileOrNull(objectKey: string) {
+  const gcs = getGcsConfig();
+  if (!gcs.bucketName) return null;
+  const client = getGcsClient();
+  if (!client) return null;
+  return client.bucket(gcs.bucketName).file(objectKey.replace(/^\/+/, ''));
+}
+
+// Creates a Cloud Storage resumable session so the browser can upload straight to the bucket.
+// The returned URL is a short-lived write credential: never log it or send it anywhere else.
+export async function createGcsResumableUpload(params: {
+  objectKey: string;
+  contentType: string;
+  metadata: Record<string, string>;
+  origin?: string;
+}): Promise<{ok: true; sessionUrl: string; bucketName: string} | {ok: false; error: string}> {
+  const gcs = getGcsConfig();
+  if (!gcs.bucketName) {
+    return {ok: false, error: 'GCS_BUCKET_NAME is not configured on this server.'};
+  }
+  const client = getGcsClient();
+  if (!client) {
+    return {ok: false, error: 'Google Cloud Storage client unavailable.'};
+  }
+  try {
+    const file = client.bucket(gcs.bucketName).file(params.objectKey.replace(/^\/+/, ''));
+    const [sessionUrl] = await withTimeout(
+      file.createResumableUpload({
+        metadata: {
+          contentType: params.contentType,
+          cacheControl: 'private, no-store',
+          metadata: params.metadata,
+        },
+        ...(params.origin ? {origin: params.origin} : {}),
+        preconditionOpts: {ifGenerationMatch: 0},
+      }),
+      20000,
+      'GCS resumable session',
+    );
+    if (!sessionUrl) {
+      return {ok: false, error: 'Cloud Storage returned no upload session URL.'};
+    }
+    return {ok: true, sessionUrl, bucketName: gcs.bucketName};
+  } catch (err) {
+    return {ok: false, error: formatCloudError(err)};
+  }
+}
+
+// Cancels a resumable session that was never finished. Best effort only.
+export async function cancelGcsResumableSession(sessionUrl: string): Promise<void> {
+  if (!sessionUrl) return;
+  try {
+    await withTimeout(fetch(sessionUrl, {method: 'DELETE'}), 10000, 'GCS resumable cancel');
+  } catch {
+    // An expired or already finished session needs no cancellation.
+  }
+}
+
+export interface GcsObjectSummary {
+  sizeBytes: number;
+  generation: string;
+  crc32c: string;
+  md5Hash: string;
+  contentType: string;
+  updatedAt: string;
+  metadata: Record<string, string>;
+}
+
+export async function getGcsObjectSummary(
+  objectKey: string,
+): Promise<
+  | {ok: true; summary: GcsObjectSummary}
+  | {ok: false; notFound: boolean; error: string}
+> {
+  const file = gcsFileOrNull(objectKey);
+  if (!file) {
+    return {ok: false, notFound: false, error: 'GCS_BUCKET_NAME is not configured on this server.'};
+  }
+  try {
+    const [meta] = await withTimeout(file.getMetadata(), 20000, 'GCS object metadata');
+    const rawMetadata = (meta.metadata || {}) as Record<string, unknown>;
+    const metadata: Record<string, string> = {};
+    for (const [key, value] of Object.entries(rawMetadata)) {
+      if (typeof value === 'string') metadata[key] = value;
+    }
+    return {
+      ok: true,
+      summary: {
+        sizeBytes: Number(meta.size || 0),
+        generation: String(meta.generation || ''),
+        crc32c: String(meta.crc32c || ''),
+        md5Hash: String(meta.md5Hash || ''),
+        contentType: String(meta.contentType || ''),
+        updatedAt: String(meta.updated || ''),
+        metadata,
+      },
+    };
+  } catch (err) {
+    const notFound = Boolean(
+      err && typeof err === 'object' && (err as {code?: number}).code === 404,
+    );
+    return {
+      ok: false,
+      notFound,
+      error: notFound ? 'The uploaded object was not found in Cloud Storage.' : formatCloudError(err),
+    };
+  }
+}
+
+// Reads an exact byte range from a stored object. Used for streaming ZIP inspection.
+export async function readGcsObjectRange(
+  objectKey: string,
+  start: number,
+  length: number,
+): Promise<Buffer> {
+  const file = gcsFileOrNull(objectKey);
+  if (!file) throw new Error('GCS_BUCKET_NAME is not configured on this server.');
+  if (!Number.isFinite(start) || start < 0 || !Number.isFinite(length) || length <= 0) {
+    throw new Error('Invalid object byte range.');
+  }
+  const end = start + length - 1;
+  const stream = file.createReadStream({start, end});
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+// Moves a verified upload out of the incoming prefix into the private releases prefix.
+export async function moveGcsObject(
+  fromKey: string,
+  toKey: string,
+): Promise<{ok: true; objectKey: string} | {ok: false; error: string}> {
+  const from = gcsFileOrNull(fromKey);
+  if (!from) {
+    return {ok: false, error: 'GCS_BUCKET_NAME is not configured on this server.'};
+  }
+  const cleanTo = toKey.replace(/^\/+/, '');
+  try {
+    await withTimeout(from.move(cleanTo), 120000, 'GCS object move');
+    return {ok: true, objectKey: cleanTo};
+  } catch (err) {
+    return {ok: false, error: formatCloudError(err)};
+  }
+}
+
+export async function deleteGcsObject(
+  objectKey: string,
+): Promise<{ok: boolean; error?: string}> {
+  const file = gcsFileOrNull(objectKey);
+  if (!file) return {ok: false, error: 'GCS_BUCKET_NAME is not configured on this server.'};
+  try {
+    await withTimeout(file.delete({ignoreNotFound: true}), 20000, 'GCS object delete');
+    return {ok: true};
+  } catch (err) {
+    return {ok: false, error: formatCloudError(err)};
   }
 }
 

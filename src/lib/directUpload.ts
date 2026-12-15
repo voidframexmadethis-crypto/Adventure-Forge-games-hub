@@ -1,0 +1,336 @@
+// Direct-to-cloud game package upload used by both Owner Studio uploader screens.
+// 1. Ask the server for a Cloud Storage resumable session (authenticated).
+// 2. Send the ZIP straight from the browser to Cloud Storage, with real progress.
+// 3. Resume from the last accepted byte after a dropped connection.
+// 4. Ask the server to verify the stored object and register the game.
+import {
+  DEFAULT_ZIP_POLICY,
+  zipSizeError,
+  type ZipSizePolicy,
+} from '../../shared/uploadLimits.ts';
+import {
+  DIRECT_UPLOAD_COMPLETE_PATH,
+  DIRECT_UPLOAD_INIT_PATH,
+  type DirectUploadCompleteResponse,
+  type DirectUploadInitResponse,
+} from '../../shared/uploadProtocol.ts';
+import type {PwaBundleInfo, StudioGameRecord} from '../../shared/types.ts';
+
+export type DirectUploadResult =
+  | {ok: true; game: StudioGameRecord; pwaBundle: PwaBundleInfo}
+  | {ok: false; status: number; error: string; code?: string};
+
+export interface DirectUploadProgress {
+  percent: number;
+  label: string;
+}
+
+export interface DirectUploadParams {
+  file: File;
+  /** Extra headers for the Adventure Forge API calls, for example an owner bearer token. */
+  authHeaders?: Record<string, string>;
+  policy?: ZipSizePolicy;
+  gameId?: string;
+  title?: string;
+  publishNow?: boolean;
+  externalStoragePath?: string;
+  onProgress?: (progress: DirectUploadProgress) => void;
+}
+
+const MAX_UPLOAD_ATTEMPTS = 4;
+
+class SessionExpiredError extends Error {}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function emit(
+  params: DirectUploadParams,
+  percent: number,
+  label: string,
+): void {
+  params.onProgress?.({percent: clampPercent(percent), label});
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function readErrorBody(raw: string): {error?: string; code?: string} {
+  try {
+    const parsed = JSON.parse(raw || '{}') as {error?: string; code?: string};
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+function describeStorageError(xhr: XMLHttpRequest): string {
+  const body = readErrorBody(xhr.responseText || '');
+  if (body.error) return body.error;
+  if (xhr.status === 403) {
+    return 'Cloud Storage refused the upload. Check the bucket CORS rule for this store address.';
+  }
+  if (xhr.status === 412) {
+    return 'Cloud Storage rejected the upload because the target already exists. Start the upload again.';
+  }
+  if (xhr.status === 503) {
+    return 'Cloud Storage is temporarily unavailable. Try again in a moment.';
+  }
+  return `Cloud Storage returned status ${xhr.status}.`;
+}
+
+async function requestUploadSession(
+  params: DirectUploadParams,
+): Promise<{ok: true; session: DirectUploadInitResponse} | {ok: false; failure: DirectUploadResult}> {
+  let res: Response;
+  try {
+    res = await fetch(DIRECT_UPLOAD_INIT_PATH, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {'Content-Type': 'application/json', ...(params.authHeaders || {})},
+      body: JSON.stringify({
+        filename: params.file.name,
+        sizeBytes: params.file.size,
+        gameId: params.gameId || '',
+        title: params.title || '',
+        publish: Boolean(params.publishNow),
+        externalStoragePath: params.externalStoragePath || '',
+      }),
+    });
+  } catch {
+    return {
+      ok: false,
+      failure: {
+        ok: false,
+        status: 0,
+        error: 'The upload could not start because the server could not be reached.',
+        code: 'NETWORK_ERROR',
+      },
+    };
+  }
+
+  const raw = await res.text();
+  const body = readErrorBody(raw) as Partial<DirectUploadInitResponse> & {
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok || !body.sessionUrl || !body.uploadId) {
+    return {
+      ok: false,
+      failure: {
+        ok: false,
+        status: res.status,
+        error:
+          body.error ||
+          'The cloud upload session could not be created. Check that Google Cloud Storage is configured.',
+        code: body.code || (res.status === 401 ? 'STUDIO_AUTH_REQUIRED' : 'UPLOAD_SESSION_FAILED'),
+      },
+    };
+  }
+  return {ok: true, session: body as DirectUploadInitResponse};
+}
+
+function sendFileBytes(opts: {
+  sessionUrl: string;
+  file: File;
+  offset: number;
+  onLoaded: (absoluteBytes: number) => void;
+}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const total = opts.file.size;
+    if (total <= 0) {
+      reject(new Error('The selected ZIP file is empty.'));
+      return;
+    }
+    const chunk = opts.offset > 0 ? opts.file.slice(opts.offset) : opts.file;
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', opts.sessionUrl);
+    xhr.setRequestHeader('Content-Type', 'application/zip');
+    xhr.setRequestHeader('Content-Range', `bytes ${opts.offset}-${total - 1}/${total}`);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        opts.onLoaded(opts.offset + event.loaded);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status === 200 || xhr.status === 201 || xhr.status === 204) {
+        resolve();
+        return;
+      }
+      if (xhr.status === 404 || xhr.status === 410 || xhr.status === 499) {
+        reject(new SessionExpiredError('The cloud upload session expired.'));
+        return;
+      }
+      if (xhr.status === 308) {
+        reject(new Error('The cloud upload paused before it finished.'));
+        return;
+      }
+      reject(new Error(describeStorageError(xhr)));
+    };
+    xhr.onerror = () => reject(new Error('The connection to Cloud Storage failed.'));
+    xhr.ontimeout = () => reject(new Error('The upload connection timed out.'));
+    xhr.onabort = () => reject(new Error('The upload was cancelled.'));
+    xhr.send(chunk);
+  });
+}
+
+// Asks Cloud Storage how many bytes it already holds for this session.
+function queryUploadPosition(
+  sessionUrl: string,
+  total: number,
+): Promise<{kind: 'offset'; offset: number} | {kind: 'complete'} | {kind: 'expired'}> {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', sessionUrl);
+    xhr.setRequestHeader('Content-Range', `bytes */${total}`);
+    xhr.onload = () => {
+      if (xhr.status === 200 || xhr.status === 201) {
+        resolve({kind: 'complete'});
+        return;
+      }
+      if (xhr.status === 308) {
+        // Range is exposed by the bucket CORS rule; without it the upload restarts at zero.
+        const range = xhr.getResponseHeader('Range');
+        const match = range ? /bytes=0-(\d+)/i.exec(range) : null;
+        resolve({kind: 'offset', offset: match ? Number(match[1]) + 1 : 0});
+        return;
+      }
+      if (xhr.status === 404 || xhr.status === 410 || xhr.status === 499) {
+        resolve({kind: 'expired'});
+        return;
+      }
+      resolve({kind: 'offset', offset: 0});
+    };
+    xhr.onerror = () => resolve({kind: 'offset', offset: 0});
+    xhr.send();
+  });
+}
+
+export async function uploadGamePackageDirect(
+  params: DirectUploadParams,
+): Promise<DirectUploadResult> {
+  const {file} = params;
+  const policy = params.policy || DEFAULT_ZIP_POLICY;
+  const sizeError = zipSizeError(file.size, policy);
+  if (sizeError) {
+    return {ok: false, status: 400, error: sizeError, code: 'PACKAGE_SIZE_REJECTED'};
+  }
+
+  emit(params, 1, 'Starting the cloud upload...');
+  const started = await requestUploadSession(params);
+  if (!started.ok) return started.failure;
+
+  const session = started.session;
+  const serverPolicy = session.policy || policy;
+  const serverSizeError = zipSizeError(file.size, serverPolicy);
+  if (serverSizeError) {
+    return {ok: false, status: 400, error: serverSizeError, code: 'PACKAGE_SIZE_REJECTED'};
+  }
+
+  let offset = 0;
+  let uploaded = false;
+  let lastError = '';
+
+  for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      emit(
+        params,
+        (offset / file.size) * 100,
+        `Reconnecting to the cloud upload (attempt ${attempt} of ${MAX_UPLOAD_ATTEMPTS})...`,
+      );
+      await delay(700 * (attempt - 1));
+      const position = await queryUploadPosition(session.sessionUrl, file.size);
+      if (position.kind === 'expired') {
+        return {
+          ok: false,
+          status: 410,
+          error: 'The cloud upload session expired. Start the upload again.',
+          code: 'UPLOAD_SESSION_EXPIRED',
+        };
+      }
+      if (position.kind === 'complete') {
+        uploaded = true;
+        break;
+      }
+      offset = position.offset;
+    }
+
+    try {
+      await sendFileBytes({
+        sessionUrl: session.sessionUrl,
+        file,
+        offset,
+        onLoaded: (absoluteBytes) => {
+          emit(
+            params,
+            (absoluteBytes / file.size) * 100,
+            `Uploading ${file.name}...`,
+          );
+        },
+      });
+      uploaded = true;
+      break;
+    } catch (err) {
+      if (err instanceof SessionExpiredError) {
+        return {
+          ok: false,
+          status: 410,
+          error: 'The cloud upload session expired. Start the upload again.',
+          code: 'UPLOAD_SESSION_EXPIRED',
+        };
+      }
+      lastError = err instanceof Error ? err.message : 'Network error during the upload.';
+    }
+  }
+
+  if (!uploaded) {
+    return {
+      ok: false,
+      status: 0,
+      error: `The upload stopped before it finished. ${lastError} Keep this page open and try again.`,
+      code: 'UPLOAD_INTERRUPTED',
+    };
+  }
+
+  emit(params, 99, 'Verifying the package on the server...');
+  let res: Response;
+  try {
+    res = await fetch(DIRECT_UPLOAD_COMPLETE_PATH, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {'Content-Type': 'application/json', ...(params.authHeaders || {})},
+      body: JSON.stringify({uploadId: session.uploadId}),
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error:
+        'The file reached Cloud Storage, but the server could not confirm it. Try the upload again.',
+      code: 'NETWORK_ERROR',
+    };
+  }
+
+  const raw = await res.text();
+  const body = readErrorBody(raw) as Partial<DirectUploadCompleteResponse> & {
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok || !body.game || !body.pwaBundle) {
+    return {
+      ok: false,
+      status: res.status,
+      error:
+        body.error ||
+        'The package was uploaded but could not be verified. Try again or choose a different ZIP.',
+      code: body.code || 'UPLOAD_COMPLETION_FAILED',
+    };
+  }
+
+  emit(params, 100, 'Package verified and registered');
+  return {ok: true, game: body.game, pwaBundle: body.pwaBundle};
+}

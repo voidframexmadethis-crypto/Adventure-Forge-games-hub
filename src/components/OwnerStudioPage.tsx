@@ -59,6 +59,7 @@ import {APP_CATEGORIES, type AppDeliveryType} from '../../shared/types.ts';
 import {StudioPayhipConfigSection} from './StudioPayhipConfigSection.tsx';
 import {StudioReviewsManager} from './StudioReviewsManager.tsx';
 import {zipSizeError} from '../../shared/uploadLimits.ts';
+import {uploadGamePackageDirect} from '../lib/directUpload.ts';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
 import type {UploaderFormState} from './StudioUploaderView.tsx';
 
@@ -832,36 +833,25 @@ export function OwnerStudioPage({
     setPwaUploading(true);
     setStudioStatus(null);
     try {
-      const headers: Record<string, string> = {
-        ...ownerAuthHeaders(studioToken),
-        'Content-Type': 'application/octet-stream',
-        'X-Filename': file.name,
-        'X-Publish': options?.publishNow ? 'true' : 'false',
-      };
-      if (options?.gameId) {
-        headers['X-Game-Id'] = options.gameId;
-      }
-      if (options?.title?.trim()) {
-        headers['X-Game-Title'] = encodeURIComponent(options.title.trim());
-      }
-
-      const res = await fetch('/api/studio/pwa-zip', {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: file,
+      // The ZIP goes straight from this browser to Cloud Storage. The app server only
+      // creates the upload session and verifies the finished object.
+      const result = await uploadGamePackageDirect({
+        file,
+        authHeaders: ownerAuthHeaders(studioToken),
+        gameId: options?.gameId,
+        title: options?.title?.trim() || undefined,
+        publishNow: Boolean(options?.publishNow),
+        onProgress: ({percent, label}) => {
+          setStudioStatus(`${label} ${percent}%`);
+        },
       });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {
-        game?: StudioGameRecord;
-        pwaBundle?: PwaBundleInfo;
-        error?: string;
-      };
-      if (!res.ok || !data.game || !data.pwaBundle) {
-        setStudioStatus(data.error || 'PWA ZIP publishing failed.');
+
+      if (!result.ok) {
+        if (result.status === 401) {
+          onLogout('Your Owner Studio session expired. Please sign in again.');
+          return;
+        }
+        setStudioStatus(result.error);
         return;
       }
 
@@ -872,36 +862,33 @@ export function OwnerStudioPage({
       if (options?.syncEditor) {
         setForm((prev) => ({
           ...prev,
-          id: data.game!.id,
-          title: prev.title || data.game!.title,
-          coverImage: prev.coverImage || data.game!.coverImage,
-          status: data.game!.status,
-          externalStoragePath: data.game!.externalStoragePath || prev.externalStoragePath,
-          downloadPackageUrl: data.game!.downloadPackageUrl,
-          downloadPackageName: data.game!.downloadPackageName,
-          downloadPlatforms: data.game!.downloadPlatforms || prev.downloadPlatforms,
+          id: result.game.id,
+          title: prev.title || result.game.title,
+          coverImage: prev.coverImage || result.game.coverImage,
+          status: result.game.status,
+          externalStoragePath: result.game.externalStoragePath || prev.externalStoragePath,
+          downloadPackageName: result.game.downloadPackageName,
+          downloadPlatforms: result.game.downloadPlatforms || prev.downloadPlatforms,
           testedInstallPlatforms:
-            data.game!.testedInstallPlatforms || prev.testedInstallPlatforms,
-          downloadFormatLabel: data.game!.downloadFormatLabel || prev.downloadFormatLabel,
+            result.game.testedInstallPlatforms || prev.testedInstallPlatforms,
+          downloadFormatLabel: result.game.downloadFormatLabel || prev.downloadFormatLabel,
         }));
-        setFormPwaBundle(data.pwaBundle);
+        setFormPwaBundle(result.pwaBundle);
       } else {
         setQuickPwaTitle('');
       }
 
       setStudioStatus(
-        `Download package ready for “${data.game.title}” (${data.pwaBundle.fileCount} archived files${
-          data.pwaBundle.manifestFound ? ', PWA manifest detected' : ''
-        })${
-          data.game.status === 'published' ? ' — Published to storefront.' : ' — Saved as Draft.'
-        }${
-          data.game.gcsObjectKey
-            ? ' Stored in Google Cloud Storage.'
-            : ' Stored locally on container disk (see Durable Storage status).'
-        }`,
+        `Download package ready for “${result.game.title}” (${result.pwaBundle.fileCount} archived files${
+          result.pwaBundle.manifestFound ? ', PWA manifest detected' : ''
+        }) ${
+          result.game.status === 'published'
+            ? '— Published to storefront.'
+            : '— Saved as Draft.'
+        } Stored in Google Cloud Storage.`,
       );
     } catch {
-      setStudioStatus('ZIP upload failed. Use a valid .zip package between 500 MB and 25 TB.');
+      setStudioStatus('The ZIP upload failed. Check your connection and try again.');
     } finally {
       setPwaUploading(false);
       e.target.value = '';

@@ -139,7 +139,7 @@ service cloud.firestore {
           'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
           'supportedDevices', 'payhipProductId', 'payhipCheckoutUrl', 'hasPayhipConfig',
           'hasDownloadPackage', 'externalStoragePath', 'downloadPackageUrl',
-          'gcsObjectKey', 'packageSha256',
+          'gcsObjectKey', 'packageSha256', 'packageCrc32c', 'packageMd5Hash',
           'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
           'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle',
           'deliveryType', 'launchUrl', 'installNotes',
@@ -181,6 +181,8 @@ service cloud.firestore {
         (!('downloadPackageUrl' in data) || (data.downloadPackageUrl is string && data.downloadPackageUrl.size() <= 1024)) &&
         (!('gcsObjectKey' in data) || (data.gcsObjectKey is string && data.gcsObjectKey.size() <= 1024)) &&
         (!('packageSha256' in data) || (data.packageSha256 is string && data.packageSha256.size() <= 128)) &&
+        (!('packageCrc32c' in data) || (data.packageCrc32c is string && data.packageCrc32c.size() <= 64)) &&
+        (!('packageMd5Hash' in data) || (data.packageMd5Hash is string && data.packageMd5Hash.size() <= 64)) &&
         (!('downloadPackageName' in data) || (data.downloadPackageName is string && data.downloadPackageName.size() <= 256)) &&
         (!('downloadPlatforms' in data) || (
           data.downloadPlatforms is list &&
@@ -337,7 +339,7 @@ service cloud.firestore {
           'availabilityPlaceholder', 'versionPlaceholder', 'releasePlaceholder',
           'supportedDevices', 'payhipProductId', 'payhipCheckoutUrl', 'hasPayhipConfig',
           'hasDownloadPackage', 'externalStoragePath', 'downloadPackageUrl',
-          'gcsObjectKey', 'packageSha256',
+          'gcsObjectKey', 'packageSha256', 'packageCrc32c', 'packageMd5Hash',
           'downloadPackageName', 'downloadPlatforms', 'testedInstallPlatforms',
           'downloadFormatLabel', 'storageProviderLabel', 'pwaBundle', 'updatedAt'
         ]);
