@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import type {IntegrationReadiness, StudioGameRecord} from '../../shared/types.ts';
 import {saveLocalGamePatch} from '../lib/localStudioStore.ts';
-import {isPersistentStorageConnected} from '../lib/persistentStore.ts';
 
 interface StudioPayhipConfigSectionProps {
   studioToken: string;
@@ -216,9 +215,7 @@ export function StudioPayhipConfigSection({
       }
       await onRefreshAll();
       onStatusMessage(
-        isPersistentStorageConnected()
-          ? `Saved Payhip & URL configuration for “${updated.title}” to persistent storage.`
-          : `Saved Payhip & URL configuration for “${updated.title}”. Sign in with Freebuff to publish it for all visitors.`,
+        `Saved Payhip & URL configuration for “${updated.title}” in this browser. Download the site update ZIP to publish it for visitors.`,
       );
     } catch {
       onStatusMessage('Could not save Payhip game configuration in this browser.');

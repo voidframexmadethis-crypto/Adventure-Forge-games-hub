@@ -32,7 +32,7 @@ two-minute wait ends, and prints the video page.
 
 `POST /api/studio/explainers` creates a narrated explainer from a question.
 
-- Auth: the storage owner signed in with Freebuff (same-origin request)
+- Auth: same-origin request from this site
 - Body: `{"question": "How does a binary search work?"}`
 - Response: `201` with `id`, `url`, `status`, and `embed_code`
 

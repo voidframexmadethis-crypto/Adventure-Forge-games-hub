@@ -1,7 +1,14 @@
-// Releases store. Published releases live in the site's persistent storage
-// (releases.json) and are readable by every visitor through /api/releases.
+// Local releases store. Releases stay in this browser and are published by the
+// Owner Studio site update ZIP through public/releases.json and public/uploads/*.
 import type {GameRelease, StudioGameRecord} from '../../shared/types.ts';
-import {isPersistentStorageConnected} from './persistentStore.ts';
+import {
+  deleteLocalFile,
+  listLocalGames,
+  listLocalReleases,
+  resolveMediaUrl,
+  saveLocalRelease,
+  deleteLocalRelease,
+} from './localStudioStore.ts';
 
 export function todayIsoDate(): string {
   const now = new Date();
@@ -25,9 +32,9 @@ export function makeReleaseId(): string {
 }
 
 export function releaseDownloadHref(release: Pick<GameRelease, 'downloadUrl' | 'fileName'>): string {
-  const base = release.downloadUrl.startsWith('/api/media/')
-    ? release.downloadUrl
-    : release.downloadUrl;
+  const base = resolveMediaUrl(release.downloadUrl);
+  if (!base) return base;
+  if (base.startsWith('blob:') || base.startsWith('data:')) return base;
   const separator = base.includes('?') ? '&' : '?';
   const filename = encodeURIComponent(release.fileName || 'release.zip');
   return `${base}${separator}download=1&filename=${filename}`;
@@ -76,7 +83,7 @@ function normalizeRelease(raw: unknown): GameRelease | null {
   return release;
 }
 
-function sortNewestFirst(releases: GameRelease[]): GameRelease[] {
+export function sortReleasesNewestFirst(releases: GameRelease[]): GameRelease[] {
   return [...releases].sort((a, b) => {
     const byDate = (b.releaseDate || '').localeCompare(a.releaseDate || '');
     if (byDate !== 0) return byDate;
@@ -85,18 +92,35 @@ function sortNewestFirst(releases: GameRelease[]): GameRelease[] {
 }
 
 export async function fetchPublicReleases(): Promise<GameRelease[]> {
+  const byId = new Map<string, GameRelease>();
   try {
-    const res = await fetch('/api/releases', {cache: 'no-store'});
+    const res = await fetch('/releases.json', {cache: 'no-store'});
     const type = (res.headers.get('content-type') || '').toLowerCase();
-    if (!res.ok || !type.includes('application/json')) return [];
-    const data = (await res.json()) as {releases?: unknown};
-    if (!Array.isArray(data?.releases)) return [];
-    return data.releases
-      .map(normalizeRelease)
-      .filter((item): item is GameRelease => item !== null && item.status === 'published');
+    if (res.ok && type.includes('application/json')) {
+      const data = (await res.json()) as {releases?: unknown};
+      if (Array.isArray(data?.releases)) {
+        for (const raw of data.releases) {
+          const release = normalizeRelease(raw);
+          if (release && release.status === 'published') byId.set(release.id, release);
+        }
+      }
+    }
   } catch {
-    return [];
+    // A missing static releases file is normal before the first publish.
   }
+  try {
+    for (const release of await listLocalReleases()) {
+      const normalized = normalizeRelease(release);
+      if (normalized && normalized.status === 'published') {
+        byId.set(normalized.id, normalized);
+      }
+    }
+  } catch {
+    // Browser storage may be blocked; static releases still work.
+  }
+  return sortReleasesNewestFirst(
+    Array.from(byId.values()).filter((item) => item.status === 'published'),
+  );
 }
 
 export async function fetchStudioReleases(): Promise<{
@@ -106,31 +130,16 @@ export async function fetchStudioReleases(): Promise<{
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/studio/releases', {cache: 'no-store'});
-    const type = (res.headers.get('content-type') || '').toLowerCase();
-    const data = type.includes('application/json')
-      ? ((await res.json()) as {releases?: unknown; code?: string; error?: string})
-      : null;
-    if (!res.ok) {
-      return {
-        ok: false,
-        releases: [],
-        code: data?.code || `HTTP_${res.status}`,
-        error: data?.error || `Could not load releases (HTTP ${res.status}).`,
-      };
-    }
-    const releases = Array.isArray(data?.releases)
-      ? data.releases
-          .map(normalizeRelease)
-          .filter((item): item is GameRelease => item !== null)
-      : [];
-    return {ok: true, releases};
+    const releases = (await listLocalReleases())
+      .map(normalizeRelease)
+      .filter((item): item is GameRelease => item !== null);
+    return {ok: true, releases: sortReleasesNewestFirst(releases)};
   } catch (err) {
     return {
       ok: false,
       releases: [],
-      code: 'NETWORK_ERROR',
-      error: err instanceof Error ? err.message : 'Could not reach persistent storage.',
+      code: 'LOCAL_STORAGE_ERROR',
+      error: err instanceof Error ? err.message : 'Could not read releases in this browser.',
     };
   }
 }
@@ -139,33 +148,17 @@ export async function saveStudioRelease(
   release: GameRelease,
 ): Promise<{ok: boolean; releases?: GameRelease[]; code?: string; error?: string}> {
   try {
-    const res = await fetch('/api/studio/releases', {
-      method: 'PUT',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({releases: [release]}),
-    });
-    const type = (res.headers.get('content-type') || '').toLowerCase();
-    const data = type.includes('application/json')
-      ? ((await res.json()) as {releases?: unknown; code?: string; error?: string})
-      : null;
-    if (!res.ok) {
-      return {
-        ok: false,
-        code: data?.code || `HTTP_${res.status}`,
-        error: data?.error || `Could not save the release (HTTP ${res.status}).`,
-      };
+    const normalized = normalizeRelease(release);
+    if (!normalized) {
+      return {ok: false, code: 'INVALID_RELEASE', error: 'The release data is incomplete.'};
     }
-    const releases = Array.isArray(data?.releases)
-      ? data.releases
-          .map(normalizeRelease)
-          .filter((item): item is GameRelease => item !== null)
-      : undefined;
-    return {ok: true, releases};
+    await saveLocalRelease(normalized);
+    return {ok: true, releases: sortReleasesNewestFirst(await listLocalReleases())};
   } catch (err) {
     return {
       ok: false,
-      code: 'NETWORK_ERROR',
-      error: err instanceof Error ? err.message : 'Could not save the release.',
+      code: 'LOCAL_STORAGE_ERROR',
+      error: err instanceof Error ? err.message : 'Could not save the release in this browser.',
     };
   }
 }
@@ -181,42 +174,47 @@ export async function deleteStudioRelease(
   error?: string;
 }> {
   try {
-    const res = await fetch(
-      `/api/studio/releases/${encodeURIComponent(releaseId)}?deleteFile=1`,
-      {method: 'DELETE'},
-    );
-    const type = (res.headers.get('content-type') || '').toLowerCase();
-    const data = type.includes('application/json')
-      ? ((await res.json()) as {
-          releases?: unknown;
-          fileDeleted?: boolean;
-          fileKeptByReference?: boolean;
-          code?: string;
-          error?: string;
-        })
-      : null;
-    if (!res.ok) {
-      return {
-        ok: false,
-        code: data?.code || `HTTP_${res.status}`,
-        error: data?.error || `Could not delete the release (HTTP ${res.status}).`,
-      };
+    const existing = await listLocalReleases();
+    const target = existing.find((item) => item.id === releaseId);
+    if (!target) {
+      return {ok: false, code: 'RELEASE_NOT_FOUND', error: 'Release not found.'};
     }
-    const releases = Array.isArray(data?.releases)
-      ? data.releases
-          .map(normalizeRelease)
-          .filter((item): item is GameRelease => item !== null)
-      : undefined;
+    const remaining = existing.filter((item) => item.id !== releaseId);
+    await deleteLocalRelease(releaseId);
+    let fileDeleted = false;
+    let fileKeptByReference = false;
+    if (target.storageKey) {
+      const referencedByRelease = remaining.some(
+        (item) =>
+          item.storageKey === target.storageKey ||
+          (Boolean(target.downloadUrl) && item.downloadUrl === target.downloadUrl),
+      );
+      let referencedByGame = false;
+      if (!referencedByRelease) {
+        const games: StudioGameRecord[] = await listLocalGames().catch(() => []);
+        referencedByGame = games.some(
+          (game) =>
+            game.gcsObjectKey === target.storageKey ||
+            (Boolean(target.downloadUrl) && game.downloadPackageUrl === target.downloadUrl),
+        );
+      }
+      if (referencedByRelease || referencedByGame) {
+        fileKeptByReference = true;
+      } else {
+        await deleteLocalFile(target.storageKey);
+        fileDeleted = true;
+      }
+    }
     return {
       ok: true,
-      releases,
-      fileDeleted: data?.fileDeleted === true,
-      fileKeptByReference: data?.fileKeptByReference === true,
+      releases: sortReleasesNewestFirst(remaining),
+      fileDeleted,
+      fileKeptByReference,
     };
   } catch (err) {
     return {
       ok: false,
-      code: 'NETWORK_ERROR',
+      code: 'LOCAL_STORAGE_ERROR',
       error: err instanceof Error ? err.message : 'Could not delete the release.',
     };
   }
@@ -264,7 +262,6 @@ export async function recordReleaseForUploadedGame(
     sizeBytes?: number;
   },
 ): Promise<{ok: boolean; release?: GameRelease; error?: string}> {
-  if (!isPersistentStorageConnected()) return {ok: false};
   if (!game.downloadPackageUrl) {
     return {ok: false, error: 'The uploaded game has no download URL.'};
   }
@@ -301,7 +298,6 @@ export async function recordReleaseForUploadedGame(
 export async function publishReleaseForGame(
   game: StudioGameRecord,
 ): Promise<{ok: boolean; release?: GameRelease; error?: string}> {
-  if (!isPersistentStorageConnected()) return {ok: false};
   const loaded = await fetchStudioReleases();
   if (!loaded.ok) return {ok: false, error: loaded.error};
 

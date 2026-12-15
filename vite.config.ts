@@ -94,8 +94,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // Local persistent storage API runs in `wrangler dev` on port 8787.
-      // Production uses the same Worker with the site's built-in storage binding.
+      // Optional local Worker API (Splain explainer route) runs in `wrangler dev` on port 8787.
       proxy: {
         '/api': 'http://127.0.0.1:8787',
       },

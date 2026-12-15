@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import type {ChangeEvent, FormEvent} from 'react';
 import {
   AlertCircle,
@@ -60,15 +60,6 @@ import {
   saveLocalGame,
   saveLocalGamePatch,
 } from '../lib/localStudioStore.ts';
-import {
-  getPersistentSignInUrl,
-  isPersistentStorageConnected,
-  loadStudioDataFromPersistentStorage,
-  migrateLocalFilesToPersistentStorage,
-  syncPersistentStudioData,
-  testPersistentStorage,
-  type PersistentStorageTest,
-} from '../lib/persistentStore.ts';
 import type {StudioLaunchTab} from './Navbar.tsx';
 import type {StudioSessionPayload} from '../lib/localAuth.ts';
 import {ResilientImage} from './ResilientImage.tsx';
@@ -279,9 +270,6 @@ export function OwnerStudioPage({
   const [localStats, setLocalStats] = useState({count: 0, bytes: 0});
   const [downloadingSite, setDownloadingSite] = useState(false);
   const [publishMessage, setPublishMessage] = useState<string | null>(null);
-  const [persistentTest, setPersistentTest] = useState<PersistentStorageTest | null>(null);
-  const [persistentSyncing, setPersistentSyncing] = useState(false);
-  const didAutoSyncRef = useRef(false);
   const localMode = isLocalOwnerSession(studioToken);
 
   useEffect(() => {
@@ -296,17 +284,7 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     try {
       await primeLocalMediaUrls();
-      const local = await listLocalGames();
-      let data = local;
-      if (isPersistentStorageConnected()) {
-        const remote = await loadStudioDataFromPersistentStorage();
-        if (remote && remote.games.length > 0) {
-          const byId = new Map(local.map((game) => [game.id, game]));
-          for (const game of remote.games) byId.set(game.id, game);
-          data = Array.from(byId.values());
-          for (const game of data) await saveLocalGame(game);
-        }
-      }
+      const data = await listLocalGames();
       setGames(data);
       setPurchases([]);
       setPasskeys([]);
@@ -331,32 +309,6 @@ export function OwnerStudioPage({
       });
       setStorageStatus(null);
       setStorageProbeError(null);
-      const test = await testPersistentStorage();
-      setPersistentTest(test);
-      if (test.authorized && !didAutoSyncRef.current) {
-        didAutoSyncRef.current = true;
-        setPersistentSyncing(true);
-        try {
-          const migration = await migrateLocalFilesToPersistentStorage((progress) => {
-            setPublishMessage(progress.label);
-          });
-          if (!migration.ok) {
-            setPublishMessage(
-              `Connected, but some local files could not be uploaded: ${migration.error || 'unknown error'}`,
-            );
-          } else if (migration.uploaded > 0) {
-            setPublishMessage(
-              `Uploaded ${migration.uploaded} local file${migration.uploaded === 1 ? '' : 's'} to persistent storage.`,
-            );
-          } else {
-            setPublishMessage(null);
-          }
-        } finally {
-          setPersistentSyncing(false);
-        }
-        await fetchStudioData();
-        await onRefreshCatalog();
-      }
     } catch (err) {
       setStorageProbeError(
         err instanceof Error ? err.message : 'Could not read local browser storage.',
@@ -364,22 +316,7 @@ export function OwnerStudioPage({
     } finally {
       setStorageLoading(false);
     }
-  }, [studioToken, fetchStudioData, onRefreshCatalog]);
-
-  const syncNow = async (deletedIds: string[] = []): Promise<string> => {
-    if (!isPersistentStorageConnected()) {
-      return ' Persistent storage is not connected. Refresh the Persistent storage panel and try again.';
-    }
-    setPersistentSyncing(true);
-    try {
-      const synced = await syncPersistentStudioData(undefined, {deletedIds});
-      return synced.ok ? '' : ` Persistent save failed: ${synced.error || synced.code}`;
-    } catch (err) {
-      return ` Persistent save failed: ${err instanceof Error ? err.message : 'network error'}`;
-    } finally {
-      setPersistentSyncing(false);
-    }
-  };
+  }, [studioToken]);
 
   const handleDownloadSiteUpdate = async () => {
     if (!studioToken) return;
@@ -907,8 +844,7 @@ export function OwnerStudioPage({
     setPwaUploading(true);
     setStudioStatus(null);
     try {
-      // The ZIP goes straight from this browser to Cloud Storage. The app server only
-      // creates the upload session and verifies the finished object.
+      // The ZIP stays in this browser and goes into the site update ZIP.
       const result = await uploadGamePackageDirect({
         file,
         authHeaders: ownerAuthHeaders(studioToken),
@@ -930,21 +866,19 @@ export function OwnerStudioPage({
       }
 
       let releaseWarning = '';
-      if (isPersistentStorageConnected()) {
-        const recorded = await recordReleaseForUploadedGame(result.game, {
-          version: form.versionPlaceholder,
-          description: form.description,
-          releaseDate: form.releasePlaceholder,
-          fileName: file.name,
-          sizeBytes: file.size,
-        });
-        if (!recorded.ok && recorded.error) {
-          releaseWarning = ` Release could not be saved: ${recorded.error}`;
-        } else if (options?.publishNow) {
-          const published = await publishReleaseForGame(result.game);
-          if (!published.ok && published.error) {
-            releaseWarning = ` Release could not be published: ${published.error}`;
-          }
+      const recorded = await recordReleaseForUploadedGame(result.game, {
+        version: form.versionPlaceholder,
+        description: form.description,
+        releaseDate: form.releasePlaceholder,
+        fileName: file.name,
+        sizeBytes: file.size,
+      });
+      if (!recorded.ok && recorded.error) {
+        releaseWarning = ` Release could not be saved: ${recorded.error}`;
+      } else if (options?.publishNow) {
+        const published = await publishReleaseForGame(result.game);
+        if (!published.ok && published.error) {
+          releaseWarning = ` Release could not be published: ${published.error}`;
         }
       }
 
@@ -980,12 +914,10 @@ export function OwnerStudioPage({
           result.game.status === 'published'
             ? '— Published to storefront.'
             : '— Saved as Draft.'
-        } ${
-          isPersistentStorageConnected()
-            ? options?.publishNow
-              ? 'Saved in persistent storage and published as a release.'
-              : 'Saved in persistent storage. A draft release is ready in the Releases tab.'
-            : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.'
+        } Saved in this browser. Download the site update ZIP to make it live.${
+          options?.publishNow
+            ? ' It is also published as a release.'
+            : ' A draft release is ready in the Releases tab.'
         }${releaseWarning}`,
       );
     } catch {
@@ -1001,11 +933,10 @@ export function OwnerStudioPage({
     const nextStatus: GameListingStatus = game.status === 'published' ? 'draft' : 'published';
     try {
       await saveLocalGamePatch(game.id, {status: nextStatus});
-      const syncWarning = await syncNow();
       await fetchStudioData();
       await onRefreshCatalog();
       setStudioStatus(
-        `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'}.${syncWarning}`,
+        `${game.title} is now ${nextStatus === 'published' ? 'Published' : 'Unpublished (Draft)'} in this browser. Download the site update ZIP to make it live.`,
       );
     } catch {
       setStudioStatus('Unable to update game status.');
@@ -1018,7 +949,6 @@ export function OwnerStudioPage({
     setStudioStatus(null);
     try {
       await deleteLocalGame(game.id);
-      const syncWarning = await syncNow([game.id]);
       setConfirmDeleteGameId(null);
       if (form.id === game.id) {
         setForm(EMPTY_FORM);
@@ -1027,7 +957,7 @@ export function OwnerStudioPage({
       await fetchStudioData();
       await onRefreshCatalog();
       setStudioStatus(
-        `Deleted “${game.title}” from the listing catalog. Existing upload files are not removed.${syncWarning}`,
+        `Deleted “${game.title}” from the listing catalog in this browser. Existing upload files are not removed. Download the site update ZIP to publish the change.`,
       );
     } catch {
       setStudioStatus('Unable to remove game listing right now.');
@@ -1036,8 +966,7 @@ export function OwnerStudioPage({
     }
   };
 
-  // Uploads cover art and trailer straight to Cloud Storage. There is no file size limit
-  // here; the server verifies the real file format after the upload.
+  // Uploads cover art and trailer into this browser. The site update ZIP carries them.
   const handleFileUpload = async (
     e: ChangeEvent<HTMLInputElement>,
     field: 'coverImage' | 'heroImage' | 'trailerUrl',
@@ -1133,9 +1062,8 @@ export function OwnerStudioPage({
         patch.downloadPackageUrl = form.downloadPackageUrl;
       }
       const game = await saveLocalGamePatch(form.id || null, patch);
-      const syncWarning = await syncNow();
       let releaseNote = '';
-      if (effectiveStatus === 'published' && isPersistentStorageConnected()) {
+      if (effectiveStatus === 'published') {
         const releaseResult = await publishReleaseForGame(game);
         if (!releaseResult.ok && releaseResult.error) {
           releaseNote = ` Release could not be published: ${releaseResult.error}`;
@@ -1145,7 +1073,7 @@ export function OwnerStudioPage({
       await onRefreshCatalog();
       setForm((prev) => ({...prev, id: game.id, status: game.status}));
       setStudioStatus(
-        `${game.status === 'published' ? 'Published' : 'Saved as draft'} “${game.title}”.${syncWarning}${releaseNote}`,
+        `${game.status === 'published' ? 'Published' : 'Saved as draft'} “${game.title}” in this browser. Download the site update ZIP to make it live.${releaseNote}`,
       );
     } catch {
       setStudioStatus('Could not save the game in this browser.');
@@ -1323,94 +1251,6 @@ export function OwnerStudioPage({
         </div>
       )}
 
-      {/* Persistent storage */}
-      <section
-        aria-label="Persistent storage"
-        className={`obsidian-surface rounded-2xl border px-5 py-4 space-y-3 ${
-          persistentTest?.authorized ? 'border-emerald-500/35' : 'border-amber-400/35'
-        }`}
-      >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-            <div
-              className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                persistentTest?.authorized
-                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                  : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
-              }`}
-            >
-              <HardDrive className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-white">
-                {persistentTest?.authorized
-                  ? 'Persistent storage connected'
-                  : 'Persistent storage not connected'}
-              </p>
-              <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                {persistentTest?.message || 'Checking persistent storage...'}
-                {persistentTest?.authorized
-                  ? ' Files and listings are saved online and visible to every visitor. No keys or settings are needed.'
-                  : ' No keys or settings are needed. No app-level file size or game count cap.'}
-              </p>
-            </div>
-          </div>
-          {persistentTest?.authorized && (
-            <button
-              type="button"
-              disabled={storageLoading}
-              onClick={() => void fetchStorageStatus()}
-              className="min-h-[40px] px-3.5 rounded-full border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
-            </button>
-          )}
-        </div>
-
-        {persistentTest && !persistentTest.authorized && persistentTest.code === 'SIGN_IN_REQUIRED' && (
-          <div className="pt-3 border-t border-white/[0.07] flex flex-col sm:flex-row sm:items-center gap-3">
-            <a
-              href={getPersistentSignInUrl()}
-              className="gold-pill-button min-h-[44px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <HardDrive className="w-3.5 h-3.5" />
-              <span>Sign in with Freebuff</span>
-            </a>
-            <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Sign in once with your Freebuff account. The first account that signs in becomes the
-              storage owner. No setup, no keys, and no Cloudflare account needed.
-            </p>
-          </div>
-        )}
-
-        {(persistentTest?.authorized || persistentTest?.code === 'NOT_OWNER') && (
-          <div className="pt-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className={persistentTest?.authorized ? 'text-emerald-300' : 'text-amber-300'}>
-              {persistentTest?.authorized
-                ? 'Files and listings are saved online for every visitor.'
-                : 'Sign out, then sign in with the owner account.'}
-            </span>
-            {persistentTest?.signedIn && (
-              <form method="post" action="/auth/freebuff/signout">
-                <input type="hidden" name="returnTo" value="/#/owner-studio" />
-                <button
-                  type="submit"
-                  className="min-h-[34px] px-3 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
-                >
-                  Sign out
-                </button>
-              </form>
-            )}
-          </div>
-        )}
-
-        {persistentSyncing && (
-          <p className="text-xs text-zinc-400">Saving the catalog to persistent storage...</p>
-        )}
-        {publishMessage && <p className="text-xs text-emerald-300">{publishMessage}</p>}
-      </section>
-
       {/* Local draft and backup */}
       <section
         aria-label="Publish site update"
@@ -1426,9 +1266,9 @@ export function OwnerStudioPage({
                 Local draft and backup
               </p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                {localStats.count} file{localStats.count === 1 ? '' : 's'} cached on this device
-                {' '}({(localStats.bytes / 1024 / 1024).toFixed(2)} MB). Use the zip to move a copy
-                through GitHub. The live store uses persistent storage automatically.
+                {localStats.count} file{localStats.count === 1 ? '' : 's'} saved on this device
+                {' '}({(localStats.bytes / 1024 / 1024).toFixed(2)} MB). The site update ZIP
+                carries games, releases, and files encoded in Base64 and Base85.
               </p>
             </div>
           </div>
@@ -1453,18 +1293,23 @@ export function OwnerStudioPage({
             </button>
           </div>
         </div>
+        {publishMessage && (
+          <p className="text-xs text-emerald-300">{publishMessage}</p>
+        )}
         <div className="pt-3 border-t border-white/[0.07] text-xs text-zinc-400 leading-relaxed space-y-1">
           <p>
             To make it live: download the zip, then upload it to the repository as
             <span className="font-mono text-amber-300"> content/site-update.zip</span>
-            {' '}(GitHub → Add file → Upload files). The publish workflow unpacks
+            {' '}(GitHub → Add file → Upload files). The publish workflow decodes the
+            Base64 and Base85 files into
+            <span className="font-mono text-zinc-200"> public/uploads/</span> and copies
             <span className="font-mono text-zinc-200"> public/catalog.json</span> and
-            <span className="font-mono text-zinc-200"> public/uploads/</span>. Existing games,
-            storefront data, and uploads are kept.
+            <span className="font-mono text-zinc-200"> public/releases.json</span>. Existing
+            games, storefront data, and uploads are kept.
           </p>
           <p>
             GitHub&apos;s web upload accepts files up to 25 MB. For a larger package, use
-            persistent storage or the external storage link field.
+            the external storage link field.
           </p>
         </div>
       </section>
@@ -2055,8 +1900,6 @@ export function OwnerStudioPage({
           games={games}
           integrations={integrations}
           onRefreshAll={async () => {
-            const syncWarning = await syncNow();
-            if (syncWarning) setStudioStatus(syncWarning.trim());
             await fetchStudioData();
             await onRefreshCatalog();
           }}
@@ -2592,7 +2435,7 @@ export function OwnerStudioPage({
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs font-mono text-white focus:outline-none focus:border-sky-400"
                 />
                 <p className="mt-1 text-[11px] text-zinc-500">
-                  Tip: Use an HTTPS External Storage URL (R2/S3) or bundled preset artwork so binaries and thumbnails remain permanently accessible across rebuilds.
+                  Tip: Use an HTTPS External Storage URL or bundled preset artwork so binaries and thumbnails remain permanently accessible across rebuilds.
                 </p>
               </div>
 
@@ -2604,7 +2447,7 @@ export function OwnerStudioPage({
                   type="text"
                   value={form.storageProviderLabel}
                   onChange={(e) => setForm({...form, storageProviderLabel: e.target.value})}
-                  placeholder="e.g. Cloudflare R2, Amazon S3, Owner Storage"
+                  placeholder="e.g. External HTTPS URL, site update ZIP"
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-sky-400"
                 />
               </div>

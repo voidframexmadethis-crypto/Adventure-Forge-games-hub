@@ -2,7 +2,8 @@ name: Publish site content
 
 # Owner Studio exports a site update zip. Upload it to the repository at
 # content/site-update.zip (GitHub -> Add file -> Upload files). This workflow
-# unpacks public/catalog.json and public/uploads/* and commits them.
+# decodes Base64 and Base85 file entries into public/uploads/* and copies
+# public/catalog.json and public/releases.json into the site.
 on:
   push:
     paths:
@@ -25,6 +26,10 @@ jobs:
             exit 0
           fi
           unzip -o content/site-update.zip -d .
+          if [ -f encoded-manifest.json ]; then
+            python3 scripts/decode-site-update.py
+          fi
+          rm -rf encoded encoded-manifest.json README-publish.txt adventure-forge-studio-backup.json
           test -f public/catalog.json
 
       - name: Commit published files

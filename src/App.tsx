@@ -96,9 +96,8 @@ export default function App() {
   const loadStorefront = useCallback(async () => {
     try {
       await primeLocalMediaUrls().catch(() => undefined);
-      const [catRes, persistentCatRes, cloudGames, localGames, publicReleases] = await Promise.all([
+      const [catRes, cloudGames, localGames, publicReleases] = await Promise.all([
         fetch('/catalog.json', {cache: 'no-store'}).catch(() => null),
-        fetch('/api/catalog', {cache: 'no-store'}).catch(() => null),
         fetchPublicGamesFromCloud().catch(() => []),
         listLocalGames().catch(() => []),
         fetchPublicReleases().catch(() => []),
@@ -116,14 +115,9 @@ export default function App() {
       };
       const catalogBody = await readJson<{games?: PublicGameListing[]}>(catRes);
       const staticGames = catalogBody?.games ?? [];
-      const persistentBody = await readJson<{games?: PublicGameListing[]}>(persistentCatRes);
-      const persistentGames = persistentBody?.games ?? [];
       const mergedById = new Map<string, PublicGameListing>();
       for (const sg of staticGames) {
         if (sg) mergedById.set(sg.id, sg);
-      }
-      for (const pg of persistentGames) {
-        if (pg) mergedById.set(pg.id, pg);
       }
       if (Array.isArray(cloudGames)) {
         for (const cg of cloudGames) {

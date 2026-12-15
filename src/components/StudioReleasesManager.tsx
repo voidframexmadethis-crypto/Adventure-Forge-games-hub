@@ -11,14 +11,9 @@ import {
 } from 'lucide-react';
 import type {GameRelease, StudioGameRecord} from '../../shared/types.ts';
 import {
-  createLocalFilePath,
-  setLocalPreviewUrl,
-} from '../lib/localStudioStore.ts';
-import {
-  isPersistentStorageConnected,
-  uploadFileToPersistentStorage,
+  saveLocalFile,
   type UploadProgress,
-} from '../lib/persistentStore.ts';
+} from '../lib/localStudioStore.ts';
 import {
   deleteStudioRelease,
   fetchStudioReleases,
@@ -71,14 +66,6 @@ export function StudioReleasesManager({
   const [lastPublished, setLastPublished] = useState<GameRelease | null>(null);
 
   const loadReleases = useCallback(async () => {
-    if (!isPersistentStorageConnected()) {
-      setReleases([]);
-      setLoading(false);
-      setLoadError(
-        'Connect to persistent storage in the panel above to load and publish releases.',
-      );
-      return;
-    }
     setLoading(true);
     setLoadError(null);
     const result = await fetchStudioReleases();
@@ -106,29 +93,19 @@ export function StudioReleasesManager({
       setUploadError('The selected ZIP is empty (0 bytes).');
       return;
     }
-    if (!isPersistentStorageConnected()) {
-      setUploadError(
-        'Connect to persistent storage in the panel above to upload the ZIP.',
-      );
-      return;
-    }
     setUploaded(null);
     setUploading(true);
     setUploadProgress({percent: 2, label: `Preparing ${file.name}...`});
     try {
-      const key = createLocalFilePath(file, 'package');
-      const remote = await uploadFileToPersistentStorage(file, key, (progress) => {
-        setUploadProgress(progress);
-      });
-      setLocalPreviewUrl(key, file);
+      const stored = await saveLocalFile(file, 'package');
       setUploaded({
-        key,
-        url: remote.url,
+        key: stored.path,
+        url: stored.url,
         fileName: file.name,
         sizeBytes: file.size,
       });
-      setUploadProgress({percent: 100, label: 'ZIP uploaded to persistent storage.'});
-      onStatusMessage(`Uploaded ${file.name} to persistent storage.`);
+      setUploadProgress({percent: 100, label: 'ZIP saved in this browser.'});
+      onStatusMessage(`Saved ${file.name} in this browser.`);
     } catch (err) {
       setUploadProgress(null);
       setUploadError(
@@ -159,10 +136,6 @@ export function StudioReleasesManager({
       setFormMessage('Choose and upload a game ZIP first.');
       return;
     }
-    if (!isPersistentStorageConnected()) {
-      setFormMessage('Connect to persistent storage to publish releases for all visitors.');
-      return;
-    }
     setPublishing(true);
     try {
       const release: GameRelease = {
@@ -188,7 +161,7 @@ export function StudioReleasesManager({
       }
       setReleases(saved.releases || [release, ...releases]);
       setLastPublished(release);
-      setFormMessage(`Published ${release.title} v${release.version}. It is now live for all visitors.`);
+      setFormMessage(`Published ${release.title} v${release.version} in this browser. Download the site update ZIP to make it live for visitors.`);
       onStatusMessage(`Published release ${release.title} v${release.version}.`);
       setTitle('');
       setVersion('');
@@ -208,10 +181,6 @@ export function StudioReleasesManager({
   };
 
   const handlePublishExisting = async (release: GameRelease) => {
-    if (!isPersistentStorageConnected()) {
-      setLoadError('Connect to persistent storage to publish releases.');
-      return;
-    }
     setBusyReleaseId(release.id);
     setLoadError(null);
     try {
@@ -242,10 +211,6 @@ export function StudioReleasesManager({
       }? This cannot be undone.`,
     );
     if (!confirmed) return;
-    if (!isPersistentStorageConnected()) {
-      setListError('Connect to persistent storage in the panel above to delete releases.');
-      return;
-    }
     setDeletingReleaseId(release.id);
     setListError(null);
     setListMessage(null);
@@ -305,8 +270,8 @@ export function StudioReleasesManager({
               Publish a Game Release
             </h2>
             <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-              Upload a game ZIP with its title, version, description, and release date. Each
-              published release gets its own public download link, and older releases stay online.
+              Upload a game ZIP with its title, version, description, and release date. Releases
+              stay in this browser and go into the site update ZIP with their download links.
             </p>
           </div>
           <button
@@ -319,16 +284,6 @@ export function StudioReleasesManager({
             <span>Refresh</span>
           </button>
         </div>
-
-        {!isPersistentStorageConnected() && (
-          <p
-            role="alert"
-            className="rounded-2xl border border-amber-400/35 bg-amber-400/[0.07] p-4 text-sm text-amber-100 leading-relaxed"
-          >
-            Persistent storage is not connected. Connect it in the Persistent storage panel
-            above. Then come back here to upload and publish releases.
-          </p>
-        )}
 
         <form onSubmit={handlePublish} className="space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -417,7 +372,7 @@ export function StudioReleasesManager({
                 <div>
                   <p className="text-sm font-semibold text-white">Game ZIP file *</p>
                   <p className="text-xs text-zinc-400">
-                    Pick the .zip from this device. It uploads straight to persistent storage.
+                    Pick the .zip from this device. It stays in this browser and goes into the site update ZIP.
                   </p>
                 </div>
               </div>
@@ -463,8 +418,8 @@ export function StudioReleasesManager({
               <p className="flex items-center gap-2 text-xs text-emerald-300">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>
-                  Uploaded {uploaded.fileName} ({formatReleaseBytes(uploaded.sizeBytes) || 'saved'})
-                  to persistent storage.
+                  Saved {uploaded.fileName} ({formatReleaseBytes(uploaded.sizeBytes) || 'saved'})
+                  in this browser.
                 </span>
               </p>
             )}
@@ -493,7 +448,8 @@ export function StudioReleasesManager({
           {lastPublished && (
             <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/[0.07] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs text-emerald-200">
-                Published: {lastPublished.title} v{lastPublished.version}. Public download link is live.
+                Published: {lastPublished.title} v{lastPublished.version}. The download link is ready;
+                download the site update ZIP to make it live.
               </p>
               <a
                 href={releaseDownloadHref(lastPublished)}

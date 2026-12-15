@@ -1,77 +1,50 @@
-# Persistent storage with no setup
+# Local Owner Studio and site update ZIP
 
-Adventure Forge runs on Freebuff Site hosting. It does not use Google Cloud Run,
-Google sign-in, or a separate server. It does not need a Cloudflare account,
-an R2 bucket, or API keys.
+Adventure Forge runs as a static site. It does not use Google Cloud Run,
+Google sign-in, hosted persistent storage, a Cloudflare R2 bucket, or API keys.
 
-Uploaded files and game listings are stored in the site's built-in object
-storage (binding `FILES`), for both the preview and production environments.
-Every visitor reads the public catalog from `/api/catalog` and files from
-`/api/media/...`.
+Owner Studio saves games, releases, and uploaded files in this browser's
+IndexedDB. No file is sent to a hosted storage provider.
 
-## How the owner saves games and releases
+## Owner Studio
 
-1. Open `/#/owner-studio` on the site (for example
-   `https://adventure-forge-games-hub-ahbmti.freebuff.site/#/owner-studio`).
-2. Enter a name to open Owner Studio on this device. No keys, sign-in, or
-   settings are needed.
-3. **Persistent storage** connects automatically. Existing local drafts on this
-   device upload and their links are rewritten to `/api/media/...`, so old drafts
-   become visible to visitors.
-4. Use **Upload Game** to select a ZIP from an iPhone or other device. The ZIP
-   uploads in 40 MB chunks, shows progress, and saves a draft release.
-5. Use the **Releases** tab to publish a release with its title, version,
-   description, release date, and ZIP. Published releases appear on the public
-   storefront with a download link. Publishing a newer version keeps older
-   releases available.
+1. Open `/#/owner-studio`.
+2. Enter a name to open Owner Studio on this device.
+3. Use **Upload Game** or the **Releases** tab to choose a ZIP or image. It is
+   saved in this browser.
+4. Use **Download site update (.zip)** in the Local draft and backup section.
 
-Visitors never sign in. Owner writes are accepted only from the site's own
-origin. A save merges with the saved game list, so a save never removes games
-saved by another device. Deleting a game removes only that game.
+Games and releases stay on the device that made them until you publish the
+site update ZIP.
 
-## What is already set up
+## What the site update ZIP contains
 
-- Site ID: `8c1f2a4e-5b6d-4c7a-9e8f-1a2b3c4d5e6f` (also in `site.config.json`).
-- Preview: `https://adventure-forge-games-hub-ahbmti-preview.freebuff.site`
-- Production: `https://adventure-forge-games-hub-ahbmti.freebuff.site`
-- Storage: built-in object storage, binding `FILES`, in preview and production.
-- Auth: Freebuff auth variables are still present on the site, but Owner
-  Studio no longer needs sign-in. Writes are same-origin only.
-- Releases data: `releases.json` in the same bucket. Public reads use
-  `GET /api/releases`; owner reads and writes use `/api/studio/releases`.
+- `public/catalog.json`: the public game listings.
+- `public/releases.json`: the published releases.
+- `encoded/base64/public/uploads/...b64`: each uploaded file encoded in Base64.
+- `encoded/base85/public/uploads/...b85`: each uploaded file encoded in Base85.
+- `encoded-manifest.json`: the list of encoded files and their sizes.
+- `adventure-forge-studio-backup.json`: games and releases backup.
 
-## Limits
+Base82 is not a standard encoding. Base85 is used as the text encoding that
+uses a smaller alphabet than Base64. The publish workflow decodes both copies
+and checks that they match before writing the files to `public/uploads/*`.
 
-- The app has no cap on the number of games, releases, catalog size, uploads,
-  or file size.
-- Each chunk sent to the Worker can be up to 40 MB. Files upload in as many
-  chunks as needed.
-- Files go straight to persistent storage and are not copied into browser
-  storage, so browser storage quota is not a limit.
-- The hosting plan sets the outer limit: the free plan includes 2 GB of object
-  storage, 200,000 requests per month, and related read/write limits. No
-  provider offers unlimited free storage. See `docs/storage-limits.md` for the
-  exact quotas.
+## Publishing a site update
 
-## GitHub Releases uploads
+1. Download `adventure-forge-site-update-YYYY-MM-DD.zip` from Owner Studio.
+2. Upload it to the repository as `content/site-update.zip`.
+3. The `Publish site content` workflow runs `scripts/decode-site-update.py`.
+   It checks both encoded copies, writes the decoded files to `public/uploads/*`,
+   copies `public/catalog.json` and `public/releases.json`, and commits the
+   changes.
+4. Existing games, storefront data, and uploads are kept. Nothing is deleted.
 
-Automatic GitHub Releases uploads are not enabled. Uploading a release asset
-requires an authenticated GitHub API request. The deployed Worker has no GitHub
-credential, and the connected GitHub integration only supports git fetch, pull,
-and push. It cannot create releases or upload assets. Owner Studio therefore
-keeps the direct upload workflow to the site's built-in storage. No API token
-or extra authorization is required for that workflow.
+GitHub's web upload accepts files up to 25 MB. Files larger than that need
+another delivery method, such as the external storage link field in Owner
+Studio.
 
-## Backup path
+## Existing data
 
-Owner Studio can still export a site update zip with `public/catalog.json` and
-`public/uploads/*`. Upload it to `content/site-update.zip` on GitHub, and the
-`Publish site content` workflow unpacks it. This does not delete existing
-games, storefront data, or uploads.
-
-## Local development
-
-`wrangler.jsonc` binds a local `FILES` bucket and sends `/api/*` and `/auth/*`
-to the Worker. Sign in needs the site's Freebuff auth variables; they are
-injected on deploy. Without them, public pages and `/api/catalog` still load
-and owner writes return `AUTH_NOT_CONFIGURED`.
+Removing this storage path does not delete stored releases or game files. No
+existing release or game file was deleted during this change.

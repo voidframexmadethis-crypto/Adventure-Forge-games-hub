@@ -29,7 +29,6 @@ import {
   VIDEO_ACCEPT_ATTRIBUTE,
 } from '../../shared/uploadTypes.ts';
 import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
-import {isPersistentStorageConnected} from '../lib/persistentStore.ts';
 import {
   publishReleaseForGame,
   recordReleaseForUploadedGame,
@@ -136,8 +135,8 @@ export function StudioUploaderView({
     [form.screenshotsText],
   );
 
-  // Saves cover art, banners, screenshots, audio and video to persistent storage
-  // when signed in, with a browser copy for preview. No app-level size cap.
+  // Saves cover art, banners, screenshots, audio and video in this browser.
+  // The site update ZIP carries them to the live store.
   const uploadMediaWithProgress = async (
     file: File,
     label: string,
@@ -162,23 +161,19 @@ export function StudioUploaderView({
       onStatusMessage(result.error);
       return;
     }
-    const persistent = isPersistentStorageConnected();
     setUploadProgress({
-      label: `${label} saved ${persistent ? 'to persistent storage' : 'in this browser'}`,
+      label: `${label} saved in this browser`,
       percent: 100,
     });
     onDone(result.asset.url, result.asset.originalName);
     onStatusMessage(
-      persistent
-        ? `Saved ${result.asset.originalName} to persistent storage.`
-        : `Saved ${result.asset.originalName} in this browser. Sign in with Freebuff to publish it for all visitors.`,
+      `Saved ${result.asset.originalName} in this browser. Download the site update ZIP to publish it for visitors.`,
     );
     void onUploadCompleted();
     window.setTimeout(() => setUploadProgress(null), 1600);
   };
 
-  // Saves a game file to persistent storage in chunks when signed in.
-  // The browser keeps a local copy for preview. No app-level size cap.
+  // Saves a game file in this browser. The site update ZIP carries it to the live store.
   const uploadZipBundleWithProgress = async (file: File) => {
     setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
 
@@ -205,11 +200,8 @@ export function StudioUploaderView({
       return;
     }
 
-    const persistent = isPersistentStorageConnected();
     setUploadProgress({
-      label: persistent
-        ? 'ZIP saved in persistent storage.'
-        : 'ZIP saved in this browser only.',
+      label: 'ZIP saved in this browser.',
       percent: 100,
     });
     setForm((prev) => ({
@@ -229,33 +221,29 @@ export function StudioUploaderView({
     setFormPwaBundle(result.pwaBundle);
 
     let releaseNote = '';
-    if (persistent) {
-      if (form.status === 'published') {
-        const releaseResult = await publishReleaseForGame(result.game);
-        if (!releaseResult.ok && releaseResult.error) {
-          releaseNote = ` Release could not be published: ${releaseResult.error}`;
-        }
-      } else {
-        const releaseResult = await recordReleaseForUploadedGame(result.game, {
-          version: form.versionPlaceholder,
-          description: form.description,
-          releaseDate: form.releasePlaceholder,
-          fileName: file.name,
-          sizeBytes: file.size,
-        });
-        if (!releaseResult.ok && releaseResult.error) {
-          releaseNote = ` Release draft could not be saved: ${releaseResult.error}`;
-        }
+    if (form.status === 'published') {
+      const releaseResult = await publishReleaseForGame(result.game);
+      if (!releaseResult.ok && releaseResult.error) {
+        releaseNote = ` Release could not be published: ${releaseResult.error}`;
+      }
+    } else {
+      const releaseResult = await recordReleaseForUploadedGame(result.game, {
+        version: form.versionPlaceholder,
+        description: form.description,
+        releaseDate: form.releasePlaceholder,
+        fileName: file.name,
+        sizeBytes: file.size,
+      });
+      if (!releaseResult.ok && releaseResult.error) {
+        releaseNote = ` Release draft could not be saved: ${releaseResult.error}`;
       }
     }
 
     await onUploadCompleted(result.game);
     onStatusMessage(
-      persistent
-        ? form.status === 'published'
-          ? `Package saved for "${result.game.title}" in persistent storage. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab.${releaseNote}`
-          : `Package saved for "${result.game.title}" in persistent storage. A draft release is ready in the Releases tab. Press Publish to Storefront to publish it.${releaseNote}`
-        : `Package saved for "${result.game.title}". Sign in with Freebuff to publish it for all visitors.`,
+      form.status === 'published'
+        ? `Package saved for "${result.game.title}" in this browser. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab. Download the site update ZIP to make it live.${releaseNote}`
+        : `Package saved for "${result.game.title}" in this browser. A draft release is ready in the Releases tab. Press Publish to Storefront to publish it. Download the site update ZIP to make it live.${releaseNote}`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
   };
@@ -451,7 +439,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Files go to persistent storage. No app-level size cap.
+                Files stay in this browser and go into the site update ZIP.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />
@@ -520,7 +508,7 @@ export function StudioUploaderView({
                   type="text"
                   value={form.storageProviderLabel}
                   onChange={(e) => setForm({...form, storageProviderLabel: e.target.value})}
-                  placeholder="e.g. Cloudflare R2, Owner Storage"
+                  placeholder="e.g. External HTTPS URL, site update ZIP"
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-amber-400"
                 />
               </div>

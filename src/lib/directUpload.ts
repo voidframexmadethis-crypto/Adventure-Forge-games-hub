@@ -10,18 +10,11 @@ import type {UploadKind} from '../../shared/uploadTypes.ts';
 import type {PwaBundleInfo, StudioGameRecord} from '../../shared/types.ts';
 import {
   buildPwaBundle,
-  createLocalFilePath,
   getLocalGame,
   resolveMediaUrl,
   saveLocalFile,
   saveLocalGamePatch,
-  setLocalPreviewUrl,
 } from './localStudioStore.ts';
-import {
-  isPersistentStorageConnected,
-  syncPersistentStudioData,
-  uploadFileToPersistentStorage,
-} from './persistentStore.ts';
 
 export interface DirectUploadProgress {
   percent: number;
@@ -102,48 +95,14 @@ async function runLocalUpload(
 
   try {
     const kind = params.kind === 'package' ? 'package' : 'media';
-    const persistent = isPersistentStorageConnected();
-    emit(
-      params,
-      5,
-      persistent
-        ? `Uploading ${file.name} to persistent storage...`
-        : `Saving ${file.name} in this browser...`,
-    );
+    emit(params, 5, `Saving ${file.name} in this browser...`);
 
-    let fileUrl = '';
-    let storagePath = '';
-    let storageType = file.type || 'application/octet-stream';
-    let storageLabel = 'Browser only (not persistent yet)';
-
-    if (persistent) {
-      // The file goes straight to persistent storage. It is not copied into
-      // browser storage, so the browser's own quota is not a limit.
-      storagePath = createLocalFilePath(file, kind);
-      try {
-        const remote = await uploadFileToPersistentStorage(file, storagePath, (progress) => {
-          emit(params, progress.percent, progress.label);
-        });
-        fileUrl = remote.url;
-        storageLabel = 'Persistent storage';
-      } catch (err) {
-        return {
-          ok: false,
-          status: 502,
-          code: 'PERSISTENT_UPLOAD_FAILED',
-          error: `Persistent upload failed: ${
-            err instanceof Error ? err.message : 'unknown error'
-          } The file was not saved.`,
-        };
-      }
-      setLocalPreviewUrl(storagePath, file);
-    } else {
-      const stored = await saveLocalFile(file, kind);
-      storagePath = stored.path;
-      storageType = stored.type;
-      fileUrl = stored.url;
-      emit(params, 92, 'Finishing upload...');
-    }
+    const stored = await saveLocalFile(file, kind);
+    const storagePath = stored.path;
+    const storageType = stored.type;
+    const fileUrl = stored.url;
+    const storageLabel = 'This browser (site update ZIP)';
+    emit(params, 92, 'Finishing upload...');
 
     if (params.kind === 'package') {
       const existing = params.gameId ? await getLocalGame(params.gameId) : null;
@@ -165,24 +124,11 @@ async function runLocalUpload(
         downloadPlatforms: existing?.downloadPlatforms || [],
         testedInstallPlatforms: existing?.testedInstallPlatforms || [],
       });
-      if (persistent) {
-        const synced = await syncPersistentStudioData();
-        if (!synced.ok) {
-          return {
-            ok: false,
-            status: 502,
-            code: synced.code || 'PERSISTENT_CATALOG_FAILED',
-            error: `The file reached persistent storage, but the catalog could not be saved: ${synced.error || 'unknown error'}`,
-          };
-        }
-        emit(params, 100, 'Saved in persistent storage.');
-      } else {
-        emit(
-          params,
-          100,
-          'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
-        );
-      }
+      emit(
+        params,
+        100,
+        'Saved in this browser. Download the site update ZIP to publish it for visitors.',
+      );
       return {
         ok: true,
         response: {
@@ -206,9 +152,7 @@ async function runLocalUpload(
     emit(
       params,
       100,
-      persistent
-        ? 'Saved in persistent storage.'
-        : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.',
+      'Saved in this browser. Download the site update ZIP to publish it for visitors.',
     );
     return {
       ok: true,
