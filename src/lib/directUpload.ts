@@ -75,13 +75,34 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function readErrorBody(raw: string): {error?: string; code?: string} {
+function readErrorBody(raw: string): {error?: string; code?: string; hint?: string} {
   try {
-    const parsed = JSON.parse(raw || '{}') as {error?: string; code?: string};
+    const parsed = JSON.parse(raw || '{}') as {error?: string; code?: string; hint?: string};
     return parsed;
   } catch {
     return {};
   }
+}
+
+// An HTML page or empty 4xx/5xx means the request never reached the Express API
+// (for example a static-only site). Say so plainly instead of blaming Cloud Storage.
+function nonJsonApiFailure(method: string, path: string, res: Response, contentType: string): UploadFailure {
+  const status = res.status;
+  const typeLabel = contentType ? ` (${contentType})` : '';
+  if (contentType.includes('text/html') || status === 404 || status === 405 || status === 501) {
+    return {
+      ok: false,
+      status,
+      code: 'API_NOT_CONNECTED',
+      error: `The Adventure Forge API is not connected at this address: ${method} ${path} returned HTTP ${status}${typeLabel} instead of a JSON answer from the backend. The site served its static page. The Cloudflare proxy must send /api/* to the Express backend, and the backend needs GCS_BUCKET_NAME and a Google service account with access to the bucket.`,
+    };
+  }
+  return {
+    ok: false,
+    status,
+    code: 'API_BAD_RESPONSE',
+    error: `The Adventure Forge API answered ${method} ${path} with HTTP ${status}${typeLabel} instead of JSON. Try again, or check the backend logs.`,
+  };
 }
 
 function describeStorageError(xhr: XMLHttpRequest): string {
@@ -133,20 +154,28 @@ async function requestUploadSession(
     };
   }
 
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const raw = await res.text();
+  if (!contentType.includes('application/json')) {
+    return {ok: false, failure: nonJsonApiFailure('POST', DIRECT_UPLOAD_INIT_PATH, res, contentType)};
+  }
   const body = readErrorBody(raw) as Partial<DirectUploadInitResponse> & {
     error?: string;
+    hint?: string;
     code?: string;
   };
   if (!res.ok || !body.sessionUrl || !body.uploadId) {
+    const message = body.error
+      ? body.hint && !body.error.includes(body.hint)
+        ? `${body.error} ${body.hint}`
+        : body.error
+      : 'The cloud upload session could not be created. The backend did not say why; check the backend logs.';
     return {
       ok: false,
       failure: {
         ok: false,
         status: res.status,
-        error:
-          body.error ||
-          'The cloud upload session could not be created. Check that Google Cloud Storage is configured.',
+        error: message,
         code: body.code || (res.status === 401 ? 'STUDIO_AUTH_REQUIRED' : 'UPLOAD_SESSION_FAILED'),
       },
     };
@@ -333,18 +362,22 @@ async function runDirectUpload(
     };
   }
 
+  const completeType = (res.headers.get('content-type') || '').toLowerCase();
   const raw = await res.text();
+  if (!completeType.includes('application/json')) {
+    return nonJsonApiFailure('POST', DIRECT_UPLOAD_COMPLETE_PATH, res, completeType);
+  }
   const body = readErrorBody(raw) as Partial<DirectUploadCompleteResponse> & {
     error?: string;
+    hint?: string;
     code?: string;
   };
   if (!res.ok || !body) {
+    const message = body.error || 'The file was uploaded but could not be verified. Try again or choose a different file.';
     return {
       ok: false,
       status: res.status,
-      error:
-        body.error ||
-        'The file was uploaded but could not be verified. Try again or choose a different file.',
+      error: body.hint && !message.includes(body.hint) ? `${message} ${body.hint}` : message,
       code: body.code || 'UPLOAD_COMPLETION_FAILED',
     };
   }

@@ -176,6 +176,12 @@ export interface CustomerAccountRecord {
   updatedAt?: string;
 }
 
+export type GcsCredentialSource =
+  | 'emulator'
+  | 'service-account-key'
+  | 'runtime-service-account'
+  | 'none';
+
 export interface DurableStorageStatus {
   runtimePlatform: string;
   ephemeralLocalPath: string;
@@ -187,12 +193,19 @@ export interface DurableStorageStatus {
   firestoreDatabaseId: string;
   firestoreAdminReachable: boolean;
   firestoreBlocker: string | null;
+  storageProviderLabel: string;
   gcsConfigured: boolean;
   gcsBucketName: string;
   gcsBackupBucketName: string;
+  gcsProjectId: string | null;
+  gcsCredentials: GcsCredentialSource;
+  gcsServiceAccountEmail: string | null;
   gcsReachable: boolean;
   gcsBlocker: string | null;
+  gcsUploadSessionReady: boolean;
+  gcsUploadSessionBlocker: string | null;
   durableReady: boolean;
+  storageBlockers: string[];
   summaryMessage: string;
   lastBackupAt?: string | null;
   lastBackupSha256?: string | null;

@@ -88,6 +88,13 @@ const gcsServer = http.createServer(async (req, res) => {
 
   // Start a resumable session.
   if (req.method === 'POST' && p.startsWith('/upload/storage/v1/b/') && p.endsWith('/o')) {
+    const uploadBucket = decodeURIComponent(/^\/upload\/storage\/v1\/b\/([^/]+)\/o/.exec(p)?.[1] || '');
+    if (uploadBucket !== BUCKET) {
+      sendJson(res, 404, {
+        error: {code: 404, message: `The specified bucket does not exist: ${uploadBucket}`},
+      });
+      return;
+    }
     let payload = {};
     try {
       payload = JSON.parse(body.toString('utf8') || '{}');
@@ -191,6 +198,20 @@ const gcsServer = http.createServer(async (req, res) => {
     const copy = {...entry, generation: String(generationCounter++)};
     objects.set(toName, copy);
     sendJson(res, 200, objectResource(toName, copy));
+    return;
+  }
+
+  // Bucket existence probe.
+  const bucketMatch = /^\/storage\/v1\/b\/([^/]+)$/.exec(p);
+  if (bucketMatch && req.method === 'GET') {
+    const bucketName = decodeURIComponent(bucketMatch[1]);
+    if (bucketName === BUCKET) {
+      sendJson(res, 200, {kind: 'storage#bucket', id: BUCKET, name: BUCKET, location: 'US'});
+    } else {
+      sendJson(res, 404, {
+        error: {code: 404, message: `The specified bucket does not exist: ${bucketName}`},
+      });
+    }
     return;
   }
 
@@ -855,11 +876,27 @@ async function main() {
     pass('HTML game file stays private, not served as public media');
   }
 
+  // 17. Storage status reports the real provider, bucket, identity and session readiness.
+  {
+    const res = await fetch(`${APP_BASE}/api/studio/storage/status`, {headers: {cookie}});
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /application\/json/);
+    const status = await res.json();
+    assert.equal(status.storageProviderLabel, 'Google Cloud Storage');
+    assert.equal(status.gcsBucketName, BUCKET);
+    assert.equal(status.gcsReachable, true);
+    assert.equal(status.gcsUploadSessionReady, true);
+    assert.equal(status.gcsCredentials, 'emulator');
+    assert.equal(status.durableReady, false, 'Firestore Admin is not available in this test');
+    assert.ok(Array.isArray(status.storageBlockers) && status.storageBlockers.length > 0);
+    pass('storage status reports provider, bucket, identity and upload-session readiness');
+  }
+
   app.kill('SIGTERM');
   await waitForClose(APP_PORT);
   await sleep(300);
 
-  // 17. Missing Cloud Storage: clear error, no local fallback.
+  // 18. Missing bucket name: clear error, no local fallback.
   {
     const noCloudApp = startApp({GCS_BUCKET_NAME: ''});
     await waitForPort(APP_PORT);
@@ -870,9 +907,46 @@ async function main() {
       kind: 'media',
     });
     assert.equal(blocked.status, 503);
-    assert.equal(blocked.body.code, 'GCS_UPLOAD_UNAVAILABLE');
+    assert.equal(blocked.body.code, 'GCS_BUCKET_NOT_CONFIGURED');
+    assert.match(blocked.body.error, /GCS_BUCKET_NAME/);
+    const statusRes = await fetch(`${APP_BASE}/api/studio/storage/status`, {
+      headers: {cookie: noCloudCookie},
+    });
+    const status = await statusRes.json();
+    assert.equal(status.gcsReachable, false);
+    assert.equal(status.gcsUploadSessionReady, false);
+    assert.equal(status.durableReady, false);
+    assert.match(String(status.gcsBlocker), /GCS_BUCKET_NAME/);
+    const again = await initUpload(noCloudCookie, {filename: 'setup.exe', sizeBytes: 10, kind: 'package'});
+    assert.equal(again.status, 400, 'type check still runs before the storage check');
     noCloudApp.kill('SIGTERM');
-    pass('missing cloud storage returns a clear error, no local fallback');
+    pass('missing GCS_BUCKET_NAME returns GCS_BUCKET_NOT_CONFIGURED, no local fallback');
+  }
+  await waitForClose(APP_PORT);
+  await sleep(300);
+
+  // 19. Bucket that does not exist: the real reason, with the bucket name.
+  {
+    const wrongApp = startApp({GCS_BUCKET_NAME: 'adventure-forge-missing-bucket'});
+    await waitForPort(APP_PORT);
+    const wrongCookie = await login();
+    const res = await initUpload(wrongCookie, {
+      filename: 'game.png',
+      sizeBytes: 67,
+      kind: 'media',
+    });
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'GCS_BUCKET_NOT_FOUND');
+    assert.match(res.body.error, /adventure-forge-missing-bucket/);
+    const statusRes = await fetch(`${APP_BASE}/api/studio/storage/status`, {
+      headers: {cookie: wrongCookie},
+    });
+    const status = await statusRes.json();
+    assert.equal(status.gcsReachable, false);
+    assert.equal(status.gcsUploadSessionReady, false);
+    assert.match(String(status.gcsBlocker), /adventure-forge-missing-bucket/);
+    wrongApp.kill('SIGTERM');
+    pass('missing bucket returns GCS_BUCKET_NOT_FOUND with the bucket name');
   }
 
   const failed = results.filter((item) => !item.ok);

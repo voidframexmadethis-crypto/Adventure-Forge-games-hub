@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {Readable} from 'node:stream';
 import {Storage} from '@google-cloud/storage';
@@ -149,6 +150,166 @@ export function getGcsClient(): Storage | null {
   }
 }
 
+export interface GcsCredentialInfo {
+  source: DurableStorageStatus['gcsCredentials'];
+  serviceAccountEmail: string | null;
+  projectId: string | null;
+}
+
+// Reports which Google Cloud identity the backend will use, without ever exposing key material.
+export async function getGcsCredentialInfo(): Promise<GcsCredentialInfo> {
+  const projectId =
+    (process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || '').trim() || null;
+  if ((process.env.STORAGE_EMULATOR_HOST || '').trim()) {
+    return {source: 'emulator', serviceAccountEmail: null, projectId};
+  }
+  const hasKeyFile = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
+  const hasUserAdc = (() => {
+    try {
+      return fs.existsSync(
+        path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json'),
+      );
+    } catch {
+      return false;
+    }
+  })();
+  const onGoogleRuntime = Boolean(
+    process.env.K_SERVICE || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCE_METADATA_HOST,
+  );
+  if (!hasKeyFile && !hasUserAdc && !onGoogleRuntime) {
+    return {source: 'none', serviceAccountEmail: null, projectId};
+  }
+  let serviceAccountEmail: string | null = null;
+  try {
+    const client = getGcsClient() as unknown as {
+      authClient?: {getCredentials?: () => Promise<{client_email?: string}>};
+    } | null;
+    const creds = await withTimeout(
+      client?.authClient?.getCredentials?.() ?? Promise.resolve(null),
+      3000,
+      'Google credentials probe',
+    );
+    if (creds && typeof creds.client_email === 'string' && creds.client_email) {
+      serviceAccountEmail = creds.client_email;
+    }
+  } catch {
+    // The metadata server may be slow or blocked; the detected source is still reported.
+  }
+  return {
+    source: hasKeyFile || hasUserAdc ? 'service-account-key' : 'runtime-service-account',
+    serviceAccountEmail,
+    projectId,
+  };
+}
+
+export type GcsFailureCode =
+  | 'GCS_BUCKET_NOT_CONFIGURED'
+  | 'GCS_CREDENTIALS_MISSING'
+  | 'GCS_AUTH_FAILED'
+  | 'GCS_BUCKET_NOT_FOUND'
+  | 'GCS_PERMISSION_DENIED'
+  | 'GCS_API_DISABLED'
+  | 'GCS_UNREACHABLE'
+  | 'GCS_SESSION_FAILED';
+
+export interface GcsFailure {
+  ok: false;
+  code: GcsFailureCode;
+  error: string;
+  hint: string;
+}
+
+// Turns a raw Google Cloud error into an actionable message: what failed and what to change.
+export function classifyGcsFailure(err: unknown, bucketName: string): GcsFailure {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : 'Unknown Google Cloud Storage error';
+  const rawCode = (err as {code?: unknown} | null)?.code;
+  const statusMatch = String(rawCode ?? '').match(/^\d{3}$/);
+  const status = statusMatch ? Number(statusMatch[0]) : NaN;
+  const lower = raw.toLowerCase();
+  const bucketLabel = bucketName || 'the configured bucket';
+
+  if (
+    lower.includes('has not been used in project') ||
+    lower.includes('accessnotconfigured') ||
+    lower.includes('service_disabled') ||
+    lower.includes('service disabled') ||
+    (lower.includes('storage api') && lower.includes('disabled'))
+  ) {
+    return {
+      ok: false,
+      code: 'GCS_API_DISABLED',
+      error: `The Cloud Storage API is disabled for this Google Cloud project: ${raw}`,
+      hint: 'Enable storage.googleapis.com in the bucket project, wait a minute, then try again.',
+    };
+  }
+  if (
+    lower.includes('could not load the default credentials') ||
+    lower.includes('invalid_grant') ||
+    lower.includes('invalid grant') ||
+    status === 401 ||
+    lower.includes('unauthenticated') ||
+    lower.includes('invalid authentication credentials')
+  ) {
+    return {
+      ok: false,
+      code: 'GCS_AUTH_FAILED',
+      error: `Google Cloud Storage rejected the backend credentials: ${raw}`,
+      hint: 'Run the backend on Cloud Run with a runtime service account, or set GOOGLE_APPLICATION_CREDENTIALS on the host to a valid service-account key file.',
+    };
+  }
+  if (
+    status === 404 ||
+    lower.includes('does not exist') ||
+    lower.includes('not found') ||
+    lower.includes('no such bucket')
+  ) {
+    return {
+      ok: false,
+      code: 'GCS_BUCKET_NOT_FOUND',
+      error: `The Cloud Storage bucket "${bucketLabel}" was not found: ${raw}`,
+      hint: `Set GCS_BUCKET_NAME on the backend to an existing bucket in the service account project (the current value is "${bucketLabel}").`,
+    };
+  }
+  if (
+    status === 403 ||
+    lower.includes('permission') ||
+    lower.includes('forbidden') ||
+    lower.includes('does not have storage.') ||
+    lower.includes('insufficient permission')
+  ) {
+    return {
+      ok: false,
+      code: 'GCS_PERMISSION_DENIED',
+      error: `The backend service account does not have permission to use bucket "${bucketLabel}": ${raw}`,
+      hint: `Grant the runtime service account roles/storage.objectAdmin on bucket "${bucketLabel}" (or storage.objects.create, storage.objects.get, storage.objects.delete and storage.buckets.get).`,
+    };
+  }
+  if (
+    ['enotfound', 'econnrefused', 'econnreset', 'etimedout', 'eai_again', 'socket hang up', 'network'].some(
+      (token) => lower.includes(token),
+    ) ||
+    lower.includes('timed out')
+  ) {
+    return {
+      ok: false,
+      code: 'GCS_UNREACHABLE',
+      error: `The backend could not reach Google Cloud Storage: ${raw}`,
+      hint: 'Check the Cloud Run egress settings and that storage.googleapis.com is reachable from the backend.',
+    };
+  }
+  return {
+    ok: false,
+    code: 'GCS_SESSION_FAILED',
+    error: `Cloud Storage could not create a resumable upload session for "${bucketLabel}": ${raw}`,
+    hint: 'Check the bucket name, the service-account roles and the Cloud Storage API status in the Google Cloud console.',
+  };
+}
+
 export function computeSha256Hex(buffer: Buffer): string {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
@@ -215,16 +376,16 @@ export async function getDurableStorageStatus(params: {
   let firestoreBlocker: string | null = null;
   // Cloud Run provides ambient credentials. A local host without ADC would otherwise
   // throw from a detached Google auth promise and take the whole server down.
-  const googleAuthAvailable = Boolean(
-    process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim() ||
-      process.env.K_SERVICE ||
-      process.env.GOOGLE_CLOUD_PROJECT,
-  );
+  const credentials = await getGcsCredentialInfo();
+  // Firestore Admin needs real Google credentials; the local emulator does not provide them.
+  const googleAuthAvailable =
+    credentials.source !== 'none' && credentials.source !== 'emulator';
 
   if (!firestoreConfigured) {
     firestoreBlocker = 'firebase-applet-config.json is missing projectId or firestoreDatabaseId.';
   } else if (!googleAuthAvailable) {
-    firestoreBlocker = 'No Google credentials on this host; Firestore Admin probe skipped.';
+    firestoreBlocker =
+      'No Google credentials on the backend. Run on Cloud Run with a service account, or set GOOGLE_APPLICATION_CREDENTIALS.';
   } else {
     const db = getFirestoreAdmin(firebaseConfig);
     if (!db) {
@@ -246,15 +407,18 @@ export async function getDurableStorageStatus(params: {
   let detectedBucketName = gcs.bucketName;
   let gcsReachable = false;
   let gcsBlocker: string | null = null;
+  let gcsUploadSessionReady = false;
+  let gcsUploadSessionBlocker: string | null = null;
   const client = getGcsClient();
 
-  if (!googleAuthAvailable) {
-    gcsBlocker = 'No Google credentials on this host; Cloud Storage probe skipped.';
+  if (credentials.source === 'none') {
+    gcsBlocker =
+      'The backend has no Google Cloud credentials. Run it on Cloud Run with a service account, or set GOOGLE_APPLICATION_CREDENTIALS on the host.';
   } else if (!client) {
     gcsBlocker = 'Google Cloud Storage client could not initialize.';
   } else if (gcs.candidateBuckets.length === 0) {
     gcsBlocker =
-      'GCS_BUCKET_NAME is not configured and no storageBucket was found in firebase-applet-config.json.';
+      'GCS_BUCKET_NAME is not set on the backend and firebase-applet-config.json has no storageBucket. Set GCS_BUCKET_NAME to the existing bucket.';
   } else {
     const probeErrors: string[] = [];
     for (const candidate of gcs.candidateBuckets) {
@@ -270,16 +434,37 @@ export async function getDurableStorageStatus(params: {
           gcsBlocker = null;
           break;
         }
-        probeErrors.push(`Bucket "${candidate}" does not exist.`);
+        probeErrors.push(`Bucket "${candidate}" does not exist or is not visible to the backend service account.`);
       } catch (err) {
-        probeErrors.push(`${candidate}: ${formatCloudError(err)}`);
+        const failure = classifyGcsFailure(err, candidate);
+        probeErrors.push(`${failure.error} ${failure.hint}`);
       }
     }
     if (!gcsReachable) {
       gcsBlocker = gcs.configured
         ? probeErrors[0] || `Configured GCS bucket "${gcs.bucketName}" is unreachable.`
-        : `No authorized Cloud Storage bucket found (${probeErrors.join(' | ')}). Creating a bucket requires Cloud Billing & IAM access.`;
+        : `No accessible Cloud Storage bucket found (${probeErrors.join(' | ')}). Set GCS_BUCKET_NAME to the existing bucket.`;
     }
+  }
+
+  // A reachable bucket is not enough: the browser upload needs a resumable session,
+  // which requires storage.objects.create on the bucket. Start one and cancel it.
+  if (gcsReachable && detectedBucketName) {
+    const probeKey = `${gcs.prefix}/uploads/probes/${crypto.randomUUID()}.probe`;
+    const probe = await createGcsResumableUpload({
+      objectKey: probeKey,
+      contentType: 'application/octet-stream',
+      metadata: {probe: 'storage-status'},
+    });
+    if (probe.ok) {
+      gcsUploadSessionReady = true;
+      await cancelGcsResumableSession(probe.sessionUrl);
+    } else {
+      gcsUploadSessionBlocker = `${probe.error} ${probe.hint}`;
+    }
+  } else {
+    gcsUploadSessionBlocker =
+      gcsBlocker || 'Upload sessions are unavailable because the bucket is not reachable.';
   }
 
   let lastBackupAt: string | null = null;
@@ -303,12 +488,25 @@ export async function getDurableStorageStatus(params: {
     // Ignore unreadable backup cache
   }
 
-  const durableReady = firestoreAdminReachable && gcsReachable;
-  let summaryMessage =
-    'Durable cloud storage is active: metadata in Firestore and binaries in Google Cloud Storage.';
-  if (!durableReady) {
-    summaryMessage =
-      'Local .data/ storage persists across normal server restarts only and is ephemeral across Cloud Run redeployments. Firestore Admin IAM and a Cloud Storage bucket (which requires billing approval) are still needed for off-container cloud persistence.';
+  const durableReady = firestoreAdminReachable && gcsReachable && gcsUploadSessionReady;
+  const storageBlockers: string[] = [];
+  if (!firestoreAdminReachable) {
+    storageBlockers.push(`Firestore: ${firestoreBlocker || 'not reachable from the backend'}`);
+  }
+  if (!gcsReachable) {
+    storageBlockers.push(`Cloud Storage bucket: ${gcsBlocker || 'not reachable from the backend'}`);
+  } else if (!gcsUploadSessionReady) {
+    storageBlockers.push(
+      `Upload sessions: ${gcsUploadSessionBlocker || 'the resumable upload probe failed'}`,
+    );
+  }
+  let summaryMessage: string;
+  if (durableReady) {
+    summaryMessage = `Durable cloud storage is active: metadata in Firestore and binaries in Google Cloud Storage bucket "${detectedBucketName}".`;
+  } else if (storageBlockers.length > 0) {
+    summaryMessage = `Durable cloud storage is not ready. ${storageBlockers.join(' ')}`;
+  } else {
+    summaryMessage = 'Durable cloud storage is not ready.';
   }
 
   return {
@@ -322,12 +520,19 @@ export async function getDurableStorageStatus(params: {
     firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
     firestoreAdminReachable,
     firestoreBlocker,
-    gcsConfigured: Boolean(detectedBucketName),
+    storageProviderLabel: 'Google Cloud Storage',
+    gcsConfigured: gcs.configured || Boolean(detectedBucketName),
     gcsBucketName: detectedBucketName,
     gcsBackupBucketName: gcs.backupBucketName || detectedBucketName,
+    gcsProjectId: credentials.projectId || firebaseConfig.projectId || null,
+    gcsCredentials: credentials.source,
+    gcsServiceAccountEmail: credentials.serviceAccountEmail,
     gcsReachable,
     gcsBlocker,
+    gcsUploadSessionReady,
+    gcsUploadSessionBlocker,
     durableReady,
+    storageBlockers,
     summaryMessage,
     lastBackupAt,
     lastBackupSha256,
@@ -516,14 +721,33 @@ export async function createGcsResumableUpload(params: {
   contentType: string;
   metadata: Record<string, string>;
   origin?: string;
-}): Promise<{ok: true; sessionUrl: string; bucketName: string} | {ok: false; error: string}> {
+}): Promise<{ok: true; sessionUrl: string; bucketName: string} | GcsFailure> {
   const gcs = getGcsConfig();
   if (!gcs.bucketName) {
-    return {ok: false, error: 'GCS_BUCKET_NAME is not configured on this server.'};
+    return {
+      ok: false,
+      code: 'GCS_BUCKET_NOT_CONFIGURED',
+      error: 'GCS_BUCKET_NAME is not set on the backend, so no Cloud Storage upload session can be created.',
+      hint: 'Set GCS_BUCKET_NAME in the Cloud Run service environment to the existing bucket name, then redeploy or restart the service.',
+    };
+  }
+  const credentials = await getGcsCredentialInfo();
+  if (credentials.source === 'none') {
+    return {
+      ok: false,
+      code: 'GCS_CREDENTIALS_MISSING',
+      error: 'The backend has no Google Cloud credentials, so it cannot reach Cloud Storage.',
+      hint: 'Run the backend on Cloud Run with a runtime service account, or set GOOGLE_APPLICATION_CREDENTIALS on the host to a service-account key file.',
+    };
   }
   const client = getGcsClient();
   if (!client) {
-    return {ok: false, error: 'Google Cloud Storage client unavailable.'};
+    return {
+      ok: false,
+      code: 'GCS_AUTH_FAILED',
+      error: 'The Google Cloud Storage client could not start on the backend.',
+      hint: 'Check the @google-cloud/storage install and the backend credentials.',
+    };
   }
   try {
     const file = client.bucket(gcs.bucketName).file(params.objectKey.replace(/^\/+/, ''));
@@ -541,11 +765,16 @@ export async function createGcsResumableUpload(params: {
       'GCS resumable session',
     );
     if (!sessionUrl) {
-      return {ok: false, error: 'Cloud Storage returned no upload session URL.'};
+      return {
+        ok: false,
+        code: 'GCS_SESSION_FAILED',
+        error: `Cloud Storage returned no upload session URL for bucket "${gcs.bucketName}".`,
+        hint: 'Check the Cloud Storage API status and the backend logs.',
+      };
     }
     return {ok: true, sessionUrl, bucketName: gcs.bucketName};
   } catch (err) {
-    return {ok: false, error: formatCloudError(err)};
+    return classifyGcsFailure(err, gcs.bucketName);
   }
 }
 

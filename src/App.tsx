@@ -98,10 +98,19 @@ export default function App() {
         fetch('/api/integrations/status').catch(() => null),
         fetchPublicGamesFromCloud().catch(() => []),
       ]);
-      const serverGames =
-        catRes && catRes.ok
-          ? (((await catRes.json()) as {games?: PublicGameListing[]}).games ?? [])
-          : [];
+      const readJson = async <T,>(res: Response | null): Promise<T | null> => {
+        if (!res || !res.ok) return null;
+        if (!(res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+          return null;
+        }
+        try {
+          return (await res.json()) as T;
+        } catch {
+          return null;
+        }
+      };
+      const catalogBody = await readJson<{games?: PublicGameListing[]}>(catRes);
+      const serverGames = catalogBody?.games ?? [];
       const mergedById = new Map<string, PublicGameListing>();
       if (Array.isArray(cloudGames)) {
         for (const cg of cloudGames) {
@@ -112,8 +121,9 @@ export default function App() {
         if (sg) mergedById.set(sg.id, sg);
       }
       setGames(Array.from(mergedById.values()));
-      if (intRes && intRes.ok) {
-        setIntegrations((await intRes.json()) as IntegrationReadiness);
+      const integrationsBody = await readJson<IntegrationReadiness>(intRes);
+      if (integrationsBody) {
+        setIntegrations(integrationsBody);
       }
     } catch {
       // Keep existing games or fallback gracefully without blocking the storefront

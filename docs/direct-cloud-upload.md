@@ -52,8 +52,82 @@ or on the request body limit of the host. The app server only parses small JSON 
 | `STUDIO_OWNER_PASSCODE` | Owner passcode. The upload owner marker is derived from it. |
 | `STUDIO_MAX_UNCOMPRESSED_BYTES` | Optional ZIP inspection guard for how far an archive may expand. Default `27487790694400` (25 TB). This is a decompression-safety limit, not a file size limit. |
 
-If `GCS_BUCKET_NAME` is missing, `/api/studio/files/init` answers `503` with code
-`GCS_UPLOAD_UNAVAILABLE`. It does not fall back to local disk.
+If the storage setup is wrong, `/api/studio/files/init` answers `503` with a specific code
+and a hint that names the fix. It never falls back to local disk:
+
+| Code | Meaning |
+| --- | --- |
+| `GCS_BUCKET_NOT_CONFIGURED` | `GCS_BUCKET_NAME` is not set on the backend. |
+| `GCS_CREDENTIALS_MISSING` | No Google Cloud credentials on the backend host. |
+| `GCS_AUTH_FAILED` | Google rejected the credentials (expired key, wrong service account). |
+| `GCS_BUCKET_NOT_FOUND` | The bucket name does not exist in the service account project. |
+| `GCS_PERMISSION_DENIED` | The service account lacks the bucket permissions listed below. |
+| `GCS_API_DISABLED` | The Cloud Storage API is disabled for the project. |
+| `GCS_UNREACHABLE` | The backend cannot reach `storage.googleapis.com`. |
+
+## Production connection: Cloudflare site → Express backend
+
+The production storefront (`adventure-forge-games-hub.voidframexmadethis.workers.dev`) is
+a Cloudflare Worker with static assets. It has no Google Cloud credentials and cannot create
+upload sessions itself. It must forward `/api/*` and `/uploads/*` to the Express backend
+(`server.ts`) that runs with the Google Cloud service account.
+
+The Worker entry is `worker/index.ts` (configured by `wrangler.jsonc`). It uses the shared
+bridge in `worker/apiBridge.ts`. Pages deployments use `functions/api/_middleware.ts` and
+`functions/uploads/_middleware.ts`. Both read one setting:
+
+| Setting | Where | Value |
+| --- | --- | --- |
+| `BACKEND_ORIGIN` | Cloudflare Worker / Pages environment variables | Base URL of the Express backend, for example `https://adventure-forge-api-xxxx.us-west1.run.app` |
+
+If `BACKEND_ORIGIN` is missing, unreachable, or points to a login page, the bridge answers
+JSON with code `API_BACKEND_NOT_CONFIGURED`, `API_BACKEND_UNREACHABLE`,
+`API_BACKEND_REDIRECTED` or `API_BACKEND_HTML` and a hint. It never passes an HTML page to
+the storefront.
+
+Steps for an administrator:
+
+1. Deploy this commit so the Worker contains `worker/index.ts` and `wrangler.jsonc`.
+2. In Cloudflare → Workers & Pages → `adventure-forge-games-hub` → Settings → Variables,
+   add `BACKEND_ORIGIN` with the Express backend URL. Redeploy.
+3. Make sure the Express backend is a publicly reachable Cloud Run service (not an AI Studio
+   preview URL with a login wall) and set its environment:
+   - `GCS_BUCKET_NAME` = the existing bucket (the one with `storageBucket` in
+     `firebase-applet-config.json`, for example `promising-nation-hn50x.firebasestorage.app`).
+   - `STUDIO_OWNER_PASSCODE`, `STUDIO_SESSION_SECRET`, `STUDIO_RP_ID` (the storefront host).
+   - `GCS_PREFIX` (optional, default `adventure-forge`).
+4. Grant the Cloud Run runtime service account the bucket permissions below.
+5. Add the production origin to the bucket CORS rule.
+
+Check the backend identity from a Cloud Run shell or any host with the same service account:
+
+```bash
+gcloud run services describe YOUR_SERVICE --region=YOUR_REGION \
+  --format="value(spec.template.spec.serviceAccountName)"
+gcloud storage buckets get-iam-policy gs://YOUR_BUCKET_NAME
+```
+
+Grant the bucket role to that service account:
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET_NAME \
+  --member="serviceAccount:YOUR_SERVICE_ACCOUNT@YOUR_PROJECT.iam.gserviceaccount.com" \
+  --role="roles/storage.objectAdmin"
+```
+
+`roles/storage.objectAdmin` covers create, read, delete and list for objects. Firestore
+metadata sync also needs `roles/datastore.user` on the project. Never put service-account
+keys, `BACKEND_ORIGIN` credentials or any secret in browser code or commit them.
+
+## Storage status panel
+
+Owner Studio reads `GET /api/studio/storage/status`. The response lists the provider
+(`storageProviderLabel`), bucket name, project, credential source (`gcsCredentials`:
+`service-account-key`, `runtime-service-account`, `emulator` or `none`), service-account
+email when known, whether the bucket exists (`gcsReachable`), whether the backend actually
+created and cancelled a test resumable session (`gcsUploadSessionReady`), Firestore Admin
+reachability, `durableReady` and the exact `storageBlockers` list. `durableReady` is true
+only when Firestore is reachable and Cloud Storage accepts a resumable upload session.
 
 ## Service account permissions
 
@@ -71,15 +145,22 @@ short-lived write credential.
 ## Required bucket CORS rule
 
 Browser uploads do not work until the bucket CORS rule lists the storefront origin.
-Replace `https://YOUR-STORE-ORIGIN` with the real production origin, including the scheme
-and no trailing slash.
+Replace `https://YOUR-STORE-ORIGIN` with the real production origin (for example a custom
+domain), including the scheme and no trailing slash. The `workers.dev` origin above is this
+repository's production storefront. Direct uploads from the browser go straight to
+`storage.googleapis.com` with the session URL from the backend, so CORS must list the exact
+origin the browser shows in the address bar. Do not claim browser uploads work until a real
+file reaches the bucket from the production origin.
 
 `cors.json`:
 
 ```json
 [
   {
-    "origin": ["https://YOUR-STORE-ORIGIN"],
+    "origin": [
+      "https://YOUR-STORE-ORIGIN",
+      "https://adventure-forge-games-hub.voidframexmadethis.workers.dev"
+    ],
     "method": ["PUT", "POST", "GET", "HEAD", "DELETE"],
     "responseHeader": [
       "Content-Type",

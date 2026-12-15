@@ -230,6 +230,7 @@ export function OwnerStudioPage({
 
   // Durable Storage, Migration & Independent Backup state
   const [storageStatus, setStorageStatus] = useState<DurableStorageStatus | null>(null);
+  const [storageProbeError, setStorageProbeError] = useState<string | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [migratingStorage, setMigratingStorage] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
@@ -291,23 +292,49 @@ export function OwnerStudioPage({
   }, [studioToken, onLogout, purchaseGameId]);
 
   const fetchStorageStatus = useCallback(async () => {
-    if (!studioToken || isLocalOwnerSession(studioToken)) return;
+    if (!studioToken) return;
+    const localOnly = isLocalOwnerSession(studioToken);
     setStorageLoading(true);
     try {
       const res = await fetch('/api/studio/storage/status', {
-        headers: ownerAuthHeaders(studioToken),
+        headers: localOnly ? {} : ownerAuthHeaders(studioToken),
         credentials: 'include',
       });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
+        if (localOnly) {
+          setStorageStatus(null);
+          setStorageProbeError(
+            'Owner Studio is open in local device mode, but the backend did not accept this session. Sign in with your owner name again after the backend API is connected.',
+          );
+        } else {
+          onLogout('Your Owner Studio session expired. Please sign in again.');
+        }
         return;
       }
-      if (res.ok) {
-        const data = (await res.json()) as DurableStorageStatus;
-        setStorageStatus(data);
+      if (!res.ok || !contentType.includes('application/json')) {
+        const raw = await res.text().catch(() => '');
+        let upstreamMessage = '';
+        try {
+          upstreamMessage = (JSON.parse(raw) as {error?: string}).error || '';
+        } catch {
+          // The body is HTML or empty: the request did not reach the Express API.
+        }
+        setStorageStatus(null);
+        setStorageProbeError(
+          upstreamMessage ||
+            `The storage status API is not reachable: GET /api/studio/storage/status returned HTTP ${res.status}${contentType ? ` (${contentType})` : ''} instead of JSON. The Cloudflare proxy must send /api/* to the Express backend, and the backend needs GCS_BUCKET_NAME and a Google service account with access to the bucket.`,
+        );
+        return;
       }
-    } catch {
-      // Non-fatal storage status probe failure
+      const data = (await res.json()) as DurableStorageStatus;
+      setStorageStatus(data);
+      setStorageProbeError(null);
+    } catch (err) {
+      setStorageStatus(null);
+      setStorageProbeError(
+        `The storage status API could not be reached: ${err instanceof Error ? err.message : 'network error'}.`,
+      );
     } finally {
       setStorageLoading(false);
     }
@@ -326,6 +353,13 @@ export function OwnerStudioPage({
       });
       if (res.status === 401) {
         onLogout('Your Owner Studio session expired. Please sign in again.');
+        return;
+      }
+      const migrationType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!migrationType.includes('application/json')) {
+        setStorageFeedback(
+          `The storage migration API is not reachable: POST /api/studio/storage/migrate returned HTTP ${res.status}${migrationType ? ` (${migrationType})` : ''} instead of JSON.`,
+        );
         return;
       }
       const data = (await res.json()) as {
@@ -1259,11 +1293,17 @@ export function OwnerStudioPage({
               <p className="text-sm font-semibold text-white">
                 {storageStatus?.durableReady
                   ? 'Durable Storage Active (Firestore + Google Cloud Storage)'
-                  : 'Ephemeral Container Fallback (.data/) — Durable Cloud Storage Pending'}
+                  : storageProbeError
+                    ? 'Storage Status Unavailable — Backend API Not Connected'
+                    : storageStatus
+                      ? 'Cloud Storage Not Ready — Durable Storage Pending'
+                      : 'Checking Firestore and Google Cloud Storage readiness...'}
               </p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                {storageStatus?.summaryMessage ||
-                  'Checking Firestore and Google Cloud Storage readiness...'}
+                {storageProbeError
+                  ? storageProbeError
+                  : storageStatus?.summaryMessage ||
+                    'Checking Firestore and Google Cloud Storage readiness...'}
                 {storageStatus
                   ? ` Local files: ${storageStatus.localUploadsCount} (${(
                       storageStatus.localUploadsBytes /
@@ -1335,12 +1375,73 @@ export function OwnerStudioPage({
           </div>
         </div>
 
-        {(storageStatus?.firestoreBlocker ||
-          storageStatus?.gcsBlocker ||
-          storageStatus?.lastBackupSha256 ||
+        {(storageProbeError ||
+          storageStatus ||
           storageFeedback ||
           migrationReport) && (
           <div className="pt-3 border-t border-white/[0.07] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            {storageProbeError && (
+              <div className="md:col-span-2 rounded-xl border border-rose-500/30 bg-rose-500/[0.06] p-3 space-y-1 text-rose-200">
+                <p className="font-semibold">Backend API status</p>
+                <p>{storageProbeError}</p>
+              </div>
+            )}
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">Cloud provider</p>
+              <p className="text-zinc-300">
+                {storageStatus?.storageProviderLabel || 'Google Cloud Storage'}
+              </p>
+              <p className="text-zinc-500">
+                Runtime: {storageStatus?.runtimePlatform || 'unknown'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">
+                Bucket ({storageStatus?.gcsBucketName || 'GCS_BUCKET_NAME unset'})
+              </p>
+              <p className={storageStatus?.gcsReachable ? 'text-emerald-300' : 'text-amber-300'}>
+                {storageStatus?.gcsReachable
+                  ? 'Bucket exists and is reachable from the backend'
+                  : storageStatus?.gcsBlocker || 'Not checked'}
+              </p>
+              <p className="text-zinc-500">
+                Project: {storageStatus?.gcsProjectId || 'unknown'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">Authentication</p>
+              <p
+                className={
+                  storageStatus &&
+                  (storageStatus.gcsCredentials === 'service-account-key' ||
+                    storageStatus.gcsCredentials === 'runtime-service-account' ||
+                    storageStatus.gcsCredentials === 'emulator')
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
+                }
+              >
+                {!storageStatus
+                  ? 'Unknown: storage status not loaded'
+                  : storageStatus.gcsCredentials === 'none'
+                    ? 'No Google Cloud credentials on the backend'
+                    : storageStatus.gcsCredentials === 'emulator'
+                      ? 'Local Cloud Storage emulator (STORAGE_EMULATOR_HOST)'
+                      : storageStatus.gcsCredentials === 'service-account-key'
+                        ? 'Service-account key file (GOOGLE_APPLICATION_CREDENTIALS)'
+                        : 'Cloud Run runtime service account (ambient credentials)'}
+              </p>
+              {storageStatus?.gcsServiceAccountEmail && (
+                <p className="text-zinc-500 break-all">{storageStatus.gcsServiceAccountEmail}</p>
+              )}
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">Upload sessions (resumable)</p>
+              <p className={storageStatus?.gcsUploadSessionReady ? 'text-emerald-300' : 'text-amber-300'}>
+                {storageStatus?.gcsUploadSessionReady
+                  ? 'Ready: the backend created and cancelled a test session'
+                  : storageStatus?.gcsUploadSessionBlocker || 'Not checked'}
+              </p>
+            </div>
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
               <p className="font-semibold text-zinc-200">
                 Firestore ({storageStatus?.firestoreProjectId || 'unconfigured'})
@@ -1348,17 +1449,15 @@ export function OwnerStudioPage({
               <p className={storageStatus?.firestoreAdminReachable ? 'text-emerald-300' : 'text-amber-300'}>
                 {storageStatus?.firestoreAdminReachable
                   ? 'Reachable via Admin SDK'
-                  : storageStatus?.firestoreBlocker || 'Not reachable from runtime'}
+                  : storageStatus?.firestoreBlocker || 'Not checked'}
               </p>
             </div>
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">
-                Google Cloud Storage ({storageStatus?.gcsBucketName || 'GCS_BUCKET_NAME unset'})
-              </p>
-              <p className={storageStatus?.gcsReachable ? 'text-emerald-300' : 'text-amber-300'}>
-                {storageStatus?.gcsReachable
-                  ? 'Bucket reachable & writable'
-                  : storageStatus?.gcsBlocker || 'Not configured'}
+              <p className="font-semibold text-zinc-200">Durable storage</p>
+              <p className={storageStatus?.durableReady ? 'text-emerald-300' : 'text-amber-300'}>
+                {storageStatus?.durableReady
+                  ? 'Ready: metadata in Firestore and files in Cloud Storage'
+                  : 'Not ready: .data/ files are temporary and are lost when the container is replaced'}
               </p>
             </div>
             {storageStatus?.lastBackupSha256 && (
@@ -2953,7 +3052,7 @@ export function OwnerStudioPage({
                 >
                   {storageStatus?.gcsReachable
                     ? storageStatus.gcsBucketName
-                    : 'Staged (Pending Bucket & IAM)'}
+                    : 'Not connected (see Durable Storage panel)'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">

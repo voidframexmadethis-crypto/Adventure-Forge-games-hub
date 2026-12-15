@@ -189,11 +189,14 @@ export async function createUploadSession(params: {
     },
   });
   if (!created.ok) {
+    console.error(
+      `[studio-upload] upload session failed (${created.code}): ${created.error} ${created.hint}`,
+    );
     return {
       ok: false,
-      status: 502,
-      code: 'CLOUD_SESSION_FAILED',
-      error: `The cloud upload session could not be created: ${created.error}`,
+      status: 503,
+      code: created.code,
+      error: `${created.error} ${created.hint}`,
     };
   }
 

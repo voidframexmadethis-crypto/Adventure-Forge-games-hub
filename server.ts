@@ -58,7 +58,6 @@ import {
   getGcsConfig,
   getGcsDownloadDelivery,
   getGcsObjectSummary,
-  isGcsConfigured,
   isTimestampNewer,
   migrateLocalDataToDurableStorage,
   normalizeGcsKey,
@@ -3938,14 +3937,6 @@ async function startServer() {
     const studioSession = (req as StudioAuthedRequest).studioSession;
     if (!studioSession) {
       res.status(401).json({error: 'Owner Studio authorization required.', code: 'STUDIO_AUTH_REQUIRED'});
-      return;
-    }
-    if (!isGcsConfigured()) {
-      res.status(503).json({
-        code: 'GCS_UPLOAD_UNAVAILABLE',
-        error:
-          'Direct cloud upload is not available because Google Cloud Storage is not configured on this server. Set GCS_BUCKET_NAME and Google credentials, then try again.',
-      });
       return;
     }
 

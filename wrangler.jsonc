@@ -1,0 +1,15 @@
+{
+  // Cloudflare Worker deployment for the Adventure Forge storefront.
+  // Set BACKEND_ORIGIN in the Worker settings to the Express backend base URL
+  // (for example https://<cloud-run-service>.<region>.run.app). Do not commit
+  // credentials or service-account keys here.
+  "name": "adventure-forge-games-hub",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/uploads/*"]
+  }
+}
