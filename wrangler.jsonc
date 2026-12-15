@@ -1,6 +1,8 @@
 {
-  // Local development config for the Worker (wrangler dev).
-  // The site is static. No hosted storage binding or sign-in is used.
+  // Adventure Forge Cloudflare Worker configuration.
+  // Serves the static storefront and first-party storage API on the same
+  // Adventure Forge domain. Persistent storage uses Cloudflare's SQLite-backed
+  // Durable Objects (no R2 bucket or external storage provider).
   "name": "adventure-forge-games-hub",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
@@ -9,5 +11,19 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
+  },
+  "exports": {
+    "StorageDurableObject": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "STORAGE_LIBRARY",
+        "class_name": "StorageDurableObject"
+      }
+    ]
   }
 }
