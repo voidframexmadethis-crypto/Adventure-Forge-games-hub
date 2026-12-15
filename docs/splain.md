@@ -40,5 +40,3 @@ The video is link-only (`public` audience in the Splain API: anyone with the
 link can watch it, and search engines do not list it). If the key is missing,
 the route returns `503 SPLAIN_KEY_NOT_CONFIGURED`. If Splain rejects the request,
 the route returns `502 SPLAIN_REQUEST_FAILED` with Splain's status and error code.
-
-Build marker test.
