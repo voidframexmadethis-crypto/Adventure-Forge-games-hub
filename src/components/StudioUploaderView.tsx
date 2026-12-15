@@ -30,6 +30,10 @@ import {
 } from '../../shared/uploadTypes.ts';
 import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
 import {isPersistentStorageConnected} from '../lib/persistentStore.ts';
+import {
+  publishReleaseForGame,
+  recordReleaseForUploadedGame,
+} from '../lib/releasesStore.ts';
 import {ResilientImage} from './ResilientImage.tsx';
 
 export interface UploaderFormState {
@@ -201,7 +205,13 @@ export function StudioUploaderView({
       return;
     }
 
-          setUploadProgress({label: 'Saved in this browser', percent: 100});
+    const persistent = isPersistentStorageConnected();
+    setUploadProgress({
+      label: persistent
+        ? 'ZIP saved in persistent storage.'
+        : 'ZIP saved in this browser only.',
+      percent: 100,
+    });
     setForm((prev) => ({
       ...prev,
       id: result.game.id,
@@ -209,6 +219,7 @@ export function StudioUploaderView({
       coverImage: prev.coverImage || result.game.coverImage,
       status: result.game.status,
       externalStoragePath: result.game.externalStoragePath || prev.externalStoragePath,
+      downloadPackageUrl: result.game.downloadPackageUrl || prev.downloadPackageUrl,
       downloadPackageName: result.game.downloadPackageName,
       downloadPlatforms: result.game.downloadPlatforms || prev.downloadPlatforms,
       testedInstallPlatforms: result.game.testedInstallPlatforms || prev.testedInstallPlatforms,
@@ -216,10 +227,34 @@ export function StudioUploaderView({
       deliveryType: prev.deliveryType === 'browser' ? 'download' : prev.deliveryType,
     }));
     setFormPwaBundle(result.pwaBundle);
+
+    let releaseNote = '';
+    if (persistent) {
+      if (form.status === 'published') {
+        const releaseResult = await publishReleaseForGame(result.game);
+        if (!releaseResult.ok && releaseResult.error) {
+          releaseNote = ` Release could not be published: ${releaseResult.error}`;
+        }
+      } else {
+        const releaseResult = await recordReleaseForUploadedGame(result.game, {
+          version: form.versionPlaceholder,
+          description: form.description,
+          releaseDate: form.releasePlaceholder,
+          fileName: file.name,
+          sizeBytes: file.size,
+        });
+        if (!releaseResult.ok && releaseResult.error) {
+          releaseNote = ` Release draft could not be saved: ${releaseResult.error}`;
+        }
+      }
+    }
+
     await onUploadCompleted(result.game);
     onStatusMessage(
-      isPersistentStorageConnected()
-        ? `Package saved for "${result.game.title}" in persistent storage.`
+      persistent
+        ? form.status === 'published'
+          ? `Package saved for "${result.game.title}" in persistent storage. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab.${releaseNote}`
+          : `Package saved for "${result.game.title}" in persistent storage. A draft release is ready in the Releases tab. Press Publish to Storefront to publish it.${releaseNote}`
         : `Package saved for "${result.game.title}". Sign in with Freebuff to publish it for all visitors.`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
@@ -416,7 +451,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Files go to persistent storage when you sign in. No app-level size cap.
+                Files go to persistent storage. No app-level size cap.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />

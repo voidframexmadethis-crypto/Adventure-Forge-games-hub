@@ -17,14 +17,17 @@ import {
   DELIVERY_TYPE_LABELS,
   resolveDeliveryType,
   type GameCategory,
+  type GameRelease,
   type PublicGameListing,
 } from '../../shared/types.ts';
+import {ReleasesList} from './ReleasesList.tsx';
 import {computeRatingSummary, useReviewsStore} from '../lib/reviews.ts';
 import {GameCard, toSafeCheckoutHref} from './GameCard.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
 
 interface StorefrontHomeProps {
   games: PublicGameListing[];
+  releases?: GameRelease[];
   onSelectGame: (gameId: string) => void;
   onNavigate: (
     route: 'discover' | 'categories' | 'featured' | 'new' | 'access' | 'about',
@@ -69,6 +72,7 @@ function SectionHeader({
 
 export function StorefrontHome({
   games,
+  releases = [],
   onSelectGame,
   onNavigate,
   onBrowseCategory,
@@ -113,7 +117,7 @@ export function StorefrontHome({
     onNavigate('discover');
   };
 
-  if (games.length === 0) {
+  if (games.length === 0 && releases.length === 0) {
     return (
       <motion.div
         initial={{opacity: 0}}
@@ -320,6 +324,17 @@ export function StorefrontHome({
               <GameCard key={game.id} game={game} onSelect={onSelectGame} />
             ))}
           </div>
+        </section>
+      )}
+
+      {/* Published releases */}
+      {releases.length > 0 && (
+        <section aria-labelledby="published-releases" className="space-y-4">
+          <SectionHeader
+            eyebrow="Download now"
+            title="Latest releases"
+          />
+          <ReleasesList releases={releases} onSelectGame={onSelectGame} />
         </section>
       )}
 

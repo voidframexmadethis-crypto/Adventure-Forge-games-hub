@@ -77,38 +77,6 @@ export async function testPersistentStorage(): Promise<PersistentStorageTest> {
     };
   }
 
-  let signedIn = false;
-  try {
-    const res = await fetch('/auth/freebuff/session', {cache: 'no-store'});
-    const type = (res.headers.get('content-type') || '').toLowerCase();
-    if (res.ok && type.includes('application/json')) {
-      const data = (await res.json()) as {user?: PersistentStorageUser | null};
-      signedIn = Boolean(data?.user);
-    } else if (res.status === 404 || res.status === 503) {
-      persistentAuthorized = false;
-      return {
-        apiReachable: true,
-        authorized: false,
-        signedIn: false,
-        code: 'AUTH_NOT_CONFIGURED',
-        message: 'Sign in with Freebuff is not turned on for this site yet.',
-      };
-    }
-  } catch {
-    signedIn = false;
-  }
-
-  if (!signedIn) {
-    persistentAuthorized = false;
-    return {
-      apiReachable: true,
-      authorized: false,
-      signedIn: false,
-      code: 'SIGN_IN_REQUIRED',
-      message: 'Sign in with Freebuff to save uploads and listings for all visitors.',
-    };
-  }
-
   try {
     const res = await fetch('/api/studio/data', {cache: 'no-store'});
     if (res.ok) {
@@ -119,27 +87,56 @@ export async function testPersistentStorage(): Promise<PersistentStorageTest> {
       return {
         apiReachable: true,
         authorized: true,
-        signedIn: true,
+        signedIn: Boolean(data?.user && data.user.sub !== 'owner'),
         user: data?.user,
         code: 'CONNECTED',
-        message: 'Connected to persistent storage.',
+        message: 'Connected to persistent storage. No keys or settings are needed.',
       };
     }
     persistentAuthorized = false;
     const info = await errorInfo(res, `Persistent storage returned HTTP ${res.status}.`);
     if (res.status === 401) {
-      return {
-        apiReachable: true,
-        authorized: false,
-        signedIn: false,
-        code: info.code || 'SIGN_IN_REQUIRED',
-        message: info.error || 'Sign in with Freebuff to save uploads for all visitors.',
-      };
+      // Older deployments may still require the optional Freebuff sign-in.
+      let signedIn = false;
+      try {
+        const sessionRes = await fetch('/auth/freebuff/session', {cache: 'no-store'});
+        const type = (sessionRes.headers.get('content-type') || '').toLowerCase();
+        if (sessionRes.ok && type.includes('application/json')) {
+          const data = (await sessionRes.json()) as {user?: PersistentStorageUser | null};
+          signedIn = Boolean(data?.user);
+        }
+      } catch {
+        signedIn = false;
+      }
+      if (!signedIn) {
+        return {
+          apiReachable: true,
+          authorized: false,
+          signedIn: false,
+          code: info.code || 'SIGN_IN_REQUIRED',
+          message: info.error || 'Sign in with Freebuff to save uploads for all visitors.',
+        };
+      }
+      const retry = await fetch('/api/studio/data', {cache: 'no-store'});
+      if (retry.ok) {
+        const data = (await retry.json().catch(() => null)) as {
+          user?: PersistentStorageUser;
+        } | null;
+        persistentAuthorized = true;
+        return {
+          apiReachable: true,
+          authorized: true,
+          signedIn: true,
+          user: data?.user,
+          code: 'CONNECTED',
+          message: 'Connected to persistent storage.',
+        };
+      }
     }
     return {
       apiReachable: true,
       authorized: false,
-      signedIn: true,
+      signedIn: false,
       code: info.code || 'PERSISTENT_ERROR',
       message: info.error,
     };
@@ -148,7 +145,7 @@ export async function testPersistentStorage(): Promise<PersistentStorageTest> {
     return {
       apiReachable: true,
       authorized: false,
-      signedIn: true,
+      signedIn: false,
       code: 'NETWORK_ERROR',
       message: err instanceof Error ? err.message : 'Could not reach persistent storage.',
     };

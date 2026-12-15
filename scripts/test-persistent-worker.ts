@@ -82,6 +82,10 @@ class MemoryBucket {
     return {key, size: bytes.length, etag};
   }
 
+  async delete(key: string) {
+    this.objects.delete(key);
+  }
+
   private handle(key: string, uploadId: string) {
     return {
       uploadId,
@@ -162,14 +166,14 @@ async function main() {
   let data = await res.json();
   assert.deepEqual(data.games, []);
 
-  // 2. Owner data needs sign-in.
+  // 2. Owner data opens without sign-in, keys, or credentials.
   currentUser = null;
   res = await handleRequest(makeRequest('/api/studio/data'), env, auth);
-  assert.equal(res.status, 401);
-  assert.equal((await res.json()).code, 'SIGN_IN_REQUIRED');
+  assert.equal(res.status, 200);
+  data = await res.json();
+  assert.deepEqual(data.games, []);
 
   // 3. Owner write from a foreign origin is rejected.
-  currentUser = ownerA;
   res = await handleRequest(
     makeRequest('/api/studio/data', 'PUT', {origin: 'https://evil.example', body: JSON.stringify({games: []})}),
     env,
@@ -178,15 +182,7 @@ async function main() {
   assert.equal(res.status, 403);
   assert.equal((await res.json()).code, 'BAD_ORIGIN');
 
-  // 4. First signed-in account claims ownership and can read data.
-  res = await handleRequest(makeRequest('/api/studio/data'), env, auth);
-  assert.equal(res.status, 200);
-  data = await res.json();
-  assert.deepEqual(data.games, []);
-  assert.equal(data.user.sub, 'user-a');
-  assert.ok(bucket.objects.has('owner.json'), 'owner record should be claimed');
-
-  // 5. Owner saves a game; visitor sees it without signing in.
+  // 4. Owner saves a game from the site origin without signing in.
   const game = {id: 'game-1', title: 'Test Game', status: 'published'};
   const catalog = {version: 1, generatedAt: new Date().toISOString(), games: [{id: 'game-1', title: 'Test Game'}]};
   res = await handleRequest(
@@ -201,18 +197,17 @@ async function main() {
   assert.equal(data.games.length, 1);
   assert.equal(data.games[0].title, 'Test Game');
 
-  // 6. A different Freebuff account cannot write.
+  // 5. A signed-in Freebuff account is optional and does not block writes.
   currentUser = userB;
   res = await handleRequest(
-    makeRequest('/api/studio/data', 'PUT', {body: JSON.stringify({games: [], catalog: {games: []}})}),
+    makeRequest('/api/studio/data', 'PUT', {body: JSON.stringify({games: [game], catalog})}),
     env,
     auth,
   );
-  assert.equal(res.status, 403);
-  assert.equal((await res.json()).code, 'NOT_OWNER');
+  assert.equal(res.status, 200);
+  currentUser = null;
 
-  // 7. Chunked upload as the owner.
-  currentUser = ownerA;
+  // 6. Chunked upload without sign-in.
   const key = 'uploads/media/abc123-cover.png';
   res = await handleRequest(
     makeRequest('/api/studio/upload/start', 'POST', {
@@ -287,10 +282,165 @@ async function main() {
   res = await handleRequest(makeRequest('/api/media/uploads/media/..%2Fsecret.txt'), env, auth);
   assert.equal(res.status, 404);
 
-  // 10. Without auth config, owner routes say so and the public catalog works.
+  // 10. Releases: owner saves a draft and a published release; older releases stay.
+  const draftRelease = {
+    id: 'rel-draft',
+    title: 'Test Game',
+    version: '1.1.0',
+    description: 'Draft build',
+    releaseDate: '2026-12-20',
+    fileName: 'test-game-1.1.0.zip',
+    sizeBytes: 8,
+    downloadUrl: '/api/media/uploads/package/test-game-1.1.0.zip',
+    storageKey: 'uploads/package/test-game-1.1.0.zip',
+    contentType: 'application/zip',
+    status: 'draft',
+    createdAt: new Date().toISOString(),
+  };
+  const oldRelease = {
+    id: 'rel-old',
+    title: 'Test Game',
+    version: '1.0.0',
+    description: 'Older build',
+    releaseDate: '2026-12-01',
+    fileName: 'test-game-1.0.0.zip',
+    sizeBytes: 8,
+    downloadUrl: '/api/media/uploads/package/test-game-1.0.0.zip',
+    storageKey: 'uploads/package/test-game-1.0.0.zip',
+    contentType: 'application/zip',
+    status: 'published',
+    createdAt: new Date().toISOString(),
+    publishedAt: new Date().toISOString(),
+  };
+  res = await handleRequest(
+    makeRequest('/api/studio/releases', 'PUT', {
+      body: JSON.stringify({releases: [draftRelease, oldRelease]}),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  const savedReleases = await res.json();
+  assert.equal(savedReleases.releases.length, 2);
+
+  // Public endpoint lists only published releases.
+  currentUser = null;
+  res = await handleRequest(makeRequest('/api/releases'), env, auth);
+  assert.equal(res.status, 200);
+  data = await res.json();
+  assert.equal(data.releases.length, 1);
+  assert.equal(data.releases[0].id, 'rel-old');
+
+  // Publishing the newer release keeps the older one available.
+  const publishedRelease = {
+    ...draftRelease,
+    status: 'published',
+    publishedAt: new Date().toISOString(),
+  };
+  res = await handleRequest(
+    makeRequest('/api/studio/releases', 'PUT', {
+      body: JSON.stringify({releases: [publishedRelease]}),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).releases.length, 2);
+  currentUser = null;
+  res = await handleRequest(makeRequest('/api/releases'), env, auth);
+  data = await res.json();
+  assert.equal(data.releases.length, 2);
+  assert.equal(data.releases[0].id, 'rel-draft');
+  assert.ok(data.releases.some((r: {id: string}) => r.id === 'rel-old'), 'older release is kept');
+
+  // Owner release routes open without sign-in, and reject foreign origins.
+  res = await handleRequest(makeRequest('/api/studio/releases'), env, auth);
+  assert.equal(res.status, 200);
+  res = await handleRequest(
+    makeRequest('/api/studio/releases', 'PUT', {
+      origin: 'https://evil.example',
+      body: JSON.stringify({releases: []}),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 403);
+
+  // 11. ZIP upload/complete is served as a downloadable attachment.
+  const zipKey = 'uploads/package/test-game-release.zip';
+  res = await handleRequest(
+    makeRequest('/api/studio/upload/start', 'POST', {
+      body: JSON.stringify({key: zipKey, name: 'test-game-release.zip', contentType: 'application/octet-stream'}),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  const zipStart = await res.json();
+  const zipBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]);
+  res = await handleRequest(
+    makeRequest(
+      `/api/studio/upload/part?key=${encodeURIComponent(zipKey)}&uploadId=${zipStart.uploadId}&partNumber=1`,
+      'PUT',
+      {body: zipBytes, contentType: 'application/octet-stream'},
+    ),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  const zipPart = await res.json();
+  res = await handleRequest(
+    makeRequest('/api/studio/upload/complete', 'POST', {
+      body: JSON.stringify({key: zipKey, uploadId: zipStart.uploadId, parts: [zipPart]}),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  currentUser = null;
+  res = await handleRequest(
+    makeRequest('/api/media/uploads/package/test-game-release.zip?download=1&filename=test-game-release.zip'),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/zip');
+  assert.equal(
+    res.headers.get('content-disposition'),
+    'attachment; filename="test-game-release.zip"',
+  );
+  assert.deepEqual(Array.from(new Uint8Array(await res.arrayBuffer())), Array.from(zipBytes));
+
+  // 12. Deleting a release removes its file when asked, and leaves other releases.
+  const linkedRelease = {
+    ...publishedRelease,
+    id: 'rel-zip',
+    downloadUrl: `/api/media/${zipKey}`,
+    storageKey: zipKey,
+  };
+  res = await handleRequest(
+    makeRequest('/api/studio/releases', 'PUT', {
+      body: JSON.stringify({releases: [linkedRelease]}),
+    }),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  res = await handleRequest(
+    makeRequest('/api/studio/releases/rel-zip?deleteFile=1', 'DELETE'),
+    env,
+    auth,
+  );
+  assert.equal(res.status, 200);
+  const afterDelete = await res.json();
+  assert.equal(afterDelete.releases.length, 2);
+  assert.equal(bucket.objects.has(zipKey), false);
+  res = await handleRequest(makeRequest(`/api/media/${zipKey}`), env, auth);
+  assert.equal(res.status, 404);
+
+  // 13. Without auth config, owner routes and the public catalog both work.
   res = await handleRequest(makeRequest('/api/studio/data'), env, null);
-  assert.equal(res.status, 503);
-  assert.equal((await res.json()).code, 'AUTH_NOT_CONFIGURED');
+  assert.equal(res.status, 200);
   res = await handleRequest(makeRequest('/api/catalog'), env, null);
   assert.equal(res.status, 200);
 

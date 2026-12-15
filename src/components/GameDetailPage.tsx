@@ -21,6 +21,7 @@ import {
   DELIVERY_TYPE_LABELS,
   resolveDeliveryType,
   type AppDeliveryType,
+  type GameRelease,
   type PublicGameListing,
 } from '../../shared/types.ts';
 import {reportAnalyticsEvent} from '../lib/analytics.ts';
@@ -28,10 +29,12 @@ import {resolveMediaUrl} from '../lib/localStudioStore.ts';
 import {computeRatingSummary, useReviewsStore} from '../lib/reviews.ts';
 import {GameReviewsSection} from './GameReviewsSection.tsx';
 import {ResilientImage} from './ResilientImage.tsx';
+import {ReleasesList} from './ReleasesList.tsx';
 import {toSafeCheckoutHref} from './GameCard.tsx';
 
 interface GameDetailPageProps {
   game: PublicGameListing;
+  releases?: GameRelease[];
   onBack: () => void;
   onOpenAccess: () => void;
 }
@@ -48,7 +51,7 @@ const DELIVERY_TITLE: Record<AppDeliveryType, string> = {
   download: 'Download package',
 };
 
-export function GameDetailPage({game, onBack, onOpenAccess}: GameDetailPageProps) {
+export function GameDetailPage({game, releases = [], onBack, onOpenAccess}: GameDetailPageProps) {
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const trailerTrackedRef = useRef(false);
 
@@ -364,6 +367,18 @@ export function GameDetailPage({game, onBack, onOpenAccess}: GameDetailPageProps
               </button>
             ))}
           </div>
+        </section>
+      )}
+
+      {releases.length > 0 && (
+        <section aria-labelledby="game-releases-heading">
+          <h2
+            id="game-releases-heading"
+            className="mb-4 font-display text-xl font-bold text-white"
+          >
+            Releases &amp; downloads
+          </h2>
+          <ReleasesList releases={releases} showGameTitle={false} />
         </section>
       )}
 

@@ -28,6 +28,7 @@ export type AppRoute =
 export type StudioLaunchTab =
   | 'listings'
   | 'uploader'
+  | 'releases'
   | 'reviews'
   | 'analytics'
   | 'payhip'

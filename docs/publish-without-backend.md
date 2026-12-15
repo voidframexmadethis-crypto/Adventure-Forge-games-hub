@@ -9,23 +9,25 @@ storage (binding `FILES`), for both the preview and production environments.
 Every visitor reads the public catalog from `/api/catalog` and files from
 `/api/media/...`.
 
-## How the owner saves games
+## How the owner saves games and releases
 
 1. Open `/#/owner-studio` on the site (for example
    `https://adventure-forge-games-hub-ahbmti.freebuff.site/#/owner-studio`).
-2. Enter a name to open Owner Studio on this device.
-3. In **Persistent storage**, press **Sign in with Freebuff**. There are no keys
-   or settings to fill in.
-4. The first Freebuff account that signs in becomes the storage owner. Later
-   saves and uploads from that account go online for all visitors.
-5. Existing local drafts on this device upload automatically and their links
-   are rewritten to `/api/media/...`, so old drafts become visible to visitors.
-6. Use **Game Uploader** or **Manage Listings**. Files go online in 40 MB
-   chunks.
+2. Enter a name to open Owner Studio on this device. No keys, sign-in, or
+   settings are needed.
+3. **Persistent storage** connects automatically. Existing local drafts on this
+   device upload and their links are rewritten to `/api/media/...`, so old drafts
+   become visible to visitors.
+4. Use **Upload Game** to select a ZIP from an iPhone or other device. The ZIP
+   uploads in 40 MB chunks, shows progress, and saves a draft release.
+5. Use the **Releases** tab to publish a release with its title, version,
+   description, release date, and ZIP. Published releases appear on the public
+   storefront with a download link. Publishing a newer version keeps older
+   releases available.
 
-Visitors never sign in. Only writing listings or files needs the owner sign-in.
-A save merges with the saved game list, so a save never removes games saved by
-another device. Deleting a game removes only that game.
+Visitors never sign in. Owner writes are accepted only from the site's own
+origin. A save merges with the saved game list, so a save never removes games
+saved by another device. Deleting a game removes only that game.
 
 ## What is already set up
 
@@ -33,21 +35,23 @@ another device. Deleting a game removes only that game.
 - Preview: `https://adventure-forge-games-hub-ahbmti-preview.freebuff.site`
 - Production: `https://adventure-forge-games-hub-ahbmti.freebuff.site`
 - Storage: built-in object storage, binding `FILES`, in preview and production.
-- Auth: Sign in with Freebuff, enabled in preview and production. The hosting
-  adds `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER`, and `APP_ORIGIN`.
+- Auth: Freebuff auth variables are still present on the site, but Owner
+  Studio no longer needs sign-in. Writes are same-origin only.
+- Releases data: `releases.json` in the same bucket. Public reads use
+  `GET /api/releases`; owner reads and writes use `/api/studio/releases`.
 
 ## Limits
 
-- The app has no cap on the number of games, the catalog size, the number of
-  uploads, or file size.
+- The app has no cap on the number of games, releases, catalog size, uploads,
+  or file size.
 - Each chunk sent to the Worker can be up to 40 MB. Files upload in as many
   chunks as needed.
-- When signed in, files go straight to persistent storage and are not copied
-  into browser storage, so browser storage quota is not a limit.
+- Files go straight to persistent storage and are not copied into browser
+  storage, so browser storage quota is not a limit.
 - The hosting plan sets the outer limit: the free plan includes 2 GB of object
   storage, 200,000 requests per month, and related read/write limits. No
-  provider offers unlimited free storage. To raise the limit, upgrade the
-  hosting plan at https://freebuff.com/plans.
+  provider offers unlimited free storage. See `docs/storage-limits.md` for the
+  exact quotas.
 
 ## Backup path
 

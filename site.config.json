@@ -4,5 +4,5 @@
   "previewUrl": "https://adventure-forge-games-hub-ahbmti-preview.freebuff.site",
   "productionUrl": "https://adventure-forge-games-hub-ahbmti.freebuff.site",
   "storage": "Built-in site object storage (binding FILES), preview and production",
-  "auth": "Sign in with Freebuff for owner writes only"
+  "auth": "No sign-in, keys, or setup for owner writes; same-origin requests only"
 }

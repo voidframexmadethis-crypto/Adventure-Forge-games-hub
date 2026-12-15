@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {Gamepad2, Lock} from 'lucide-react';
-import type {GameCategory, IntegrationReadiness, PublicGameListing} from '../shared/types.ts';
+import type {GameCategory, GameRelease, IntegrationReadiness, PublicGameListing} from '../shared/types.ts';
 import {AccessPage} from './components/AccessPage.tsx';
 import {AboutPage} from './components/AboutPage.tsx';
 import {CategoriesPage} from './components/CategoriesPage.tsx';
@@ -17,6 +17,7 @@ import {useGamepadNavigation} from './hooks/useGamepadNavigation.ts';
 import {OfflineIndicator} from './hooks/usePWAInstall.tsx';
 import {reportAnalyticsEvent} from './lib/analytics.ts';
 import {fetchPublicGamesFromCloud} from './lib/studioCloudSync.ts';
+import {fetchPublicReleases} from './lib/releasesStore.ts';
 import {
   clearLocalOwnerSession,
   fetchOwnerSession,
@@ -81,6 +82,7 @@ export default function App() {
   const [studioLaunchTab, setStudioLaunchTab] = useState<StudioLaunchTab>('listings');
   const [pendingStudioTab, setPendingStudioTab] = useState<StudioLaunchTab | null>(null);
   const [games, setGames] = useState<PublicGameListing[]>([]);
+  const [releases, setReleases] = useState<GameRelease[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationReadiness | null>(null);
   const [loading, setLoading] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -94,11 +96,12 @@ export default function App() {
   const loadStorefront = useCallback(async () => {
     try {
       await primeLocalMediaUrls().catch(() => undefined);
-      const [catRes, persistentCatRes, cloudGames, localGames] = await Promise.all([
+      const [catRes, persistentCatRes, cloudGames, localGames, publicReleases] = await Promise.all([
         fetch('/catalog.json', {cache: 'no-store'}).catch(() => null),
         fetch('/api/catalog', {cache: 'no-store'}).catch(() => null),
         fetchPublicGamesFromCloud().catch(() => []),
         listLocalGames().catch(() => []),
+        fetchPublicReleases().catch(() => []),
       ]);
       const readJson = async <T,>(res: Response | null): Promise<T | null> => {
         if (!res || !res.ok) return null;
@@ -131,6 +134,7 @@ export default function App() {
         if (lg && lg.status !== 'draft') mergedById.set(lg.id, toPublicListing(lg));
       }
       setGames(Array.from(mergedById.values()));
+      setReleases(Array.isArray(publicReleases) ? publicReleases : []);
       setIntegrations(null);
     } catch {
       // Keep existing games or fallback gracefully without blocking the storefront
@@ -356,6 +360,7 @@ export default function App() {
             {route === 'home' && (
               <StorefrontHome
                 games={games}
+                releases={releases}
                 onSelectGame={openGame}
                 onNavigate={(next) => {
                   if (next === 'discover') setDiscoverCategory('All');
@@ -448,6 +453,12 @@ export default function App() {
               (selectedGame ? (
                 <GameDetailPage
                   game={selectedGame}
+                  releases={releases.filter(
+                    (release) =>
+                      release.gameId === selectedGame.id ||
+                      release.title.trim().toLowerCase() ===
+                        selectedGame.title.trim().toLowerCase(),
+                  )}
                   onBack={() => navigate('discover')}
                   onOpenAccess={() => navigate('access')}
                 />

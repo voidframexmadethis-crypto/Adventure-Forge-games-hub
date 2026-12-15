@@ -1,7 +1,7 @@
 // Worker for the Adventure Forge static site and persistent content.
-// Files and listings live in the site's built-in object storage (env.FILES).
-// Visitors can read the catalog and media without signing in. The owner signs
-// in with Freebuff to upload and save listings. There are no keys to configure.
+// Files, listings, and releases live in the site's built-in object storage
+// (env.FILES). Visitors and Owner Studio need no sign-in or keys to read and
+// write from the site's own origin.
 import {createFreebuffAuth, isSameOriginRequest} from '@freebuff/auth';
 import type {FreebuffAuth, FreebuffUser} from '@freebuff/auth';
 import {
@@ -56,6 +56,7 @@ interface R2Bucket {
     options?: {httpMetadata?: {contentType?: string}},
   ): Promise<R2MultipartUpload>;
   resumeMultipartUpload(key: string, uploadId: string): R2MultipartUpload;
+  delete(key: string): Promise<void>;
 }
 
 interface StaticAssetsBinding {
@@ -78,7 +79,87 @@ interface OwnerAuth {
 const PART_SIZE = 40 * 1024 * 1024;
 const DATA_KEY = 'studio-games.json';
 const CATALOG_KEY = 'catalog.json';
-const OWNER_KEY = 'owner.json';
+const RELEASES_KEY = 'releases.json';
+
+interface StoredRelease {
+  id: string;
+  gameId?: string;
+  title: string;
+  version: string;
+  description: string;
+  releaseDate: string;
+  fileName: string;
+  sizeBytes: number;
+  downloadUrl: string;
+  storageKey: string;
+  contentType: string;
+  status: 'draft' | 'published';
+  createdAt: string;
+  publishedAt?: string;
+}
+
+function normalizeRelease(raw: unknown): StoredRelease | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = typeof value.id === 'string' ? value.id.trim() : '';
+  const title = typeof value.title === 'string' ? value.title.trim() : '';
+  const version = typeof value.version === 'string' ? value.version.trim() : '';
+  const downloadUrl = typeof value.downloadUrl === 'string' ? value.downloadUrl.trim() : '';
+  if (!id || !title || !version || !downloadUrl) return null;
+  const fileName = typeof value.fileName === 'string' ? value.fileName.trim() : '';
+  const createdAt =
+    typeof value.createdAt === 'string' && value.createdAt
+      ? value.createdAt
+      : new Date().toISOString();
+  const release: StoredRelease = {
+    id,
+    title,
+    version,
+    description: typeof value.description === 'string' ? value.description : '',
+    releaseDate: typeof value.releaseDate === 'string' ? value.releaseDate : '',
+    fileName,
+    sizeBytes:
+      typeof value.sizeBytes === 'number' && Number.isFinite(value.sizeBytes) && value.sizeBytes >= 0
+        ? value.sizeBytes
+        : 0,
+    downloadUrl,
+    storageKey: typeof value.storageKey === 'string' ? value.storageKey : '',
+    contentType: typeof value.contentType === 'string' ? value.contentType : 'application/zip',
+    status: value.status === 'published' ? 'published' : 'draft',
+    createdAt,
+  };
+  if (typeof value.gameId === 'string' && value.gameId.trim()) {
+    release.gameId = value.gameId.trim();
+  }
+  if (typeof value.publishedAt === 'string' && value.publishedAt) {
+    release.publishedAt = value.publishedAt;
+  }
+  return release;
+}
+
+async function readReleases(bucket: R2Bucket): Promise<StoredRelease[]> {
+  const object = await bucket.get(RELEASES_KEY);
+  if (!object) return [];
+  try {
+    const parsed = JSON.parse(await object.text()) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray((parsed as {releases?: unknown})?.releases)
+        ? (parsed as {releases: unknown[]}).releases
+        : [];
+    return list.map(normalizeRelease).filter((item): item is StoredRelease => item !== null);
+  } catch {
+    return [];
+  }
+}
+
+function sortReleasesNewestFirst(releases: StoredRelease[]): StoredRelease[] {
+  return [...releases].sort((a, b) => {
+    const dateCompare = (b.releaseDate || '').localeCompare(a.releaseDate || '');
+    if (dateCompare !== 0) return dateCompare;
+    return (b.publishedAt || b.createdAt).localeCompare(a.publishedAt || a.createdAt);
+  });
+}
 
 function json(status: number, body: unknown, cache = 'no-store'): Response {
   return new Response(JSON.stringify(body), {
@@ -130,39 +211,14 @@ async function getCatalogText(bucket: R2Bucket): Promise<string> {
   return JSON.stringify({version: 1, generatedAt: new Date().toISOString(), games: []});
 }
 
-// The first Freebuff account that signs in to Owner Studio claims this storage.
-// After that, only that account can save listings or upload files.
-async function isStorageOwner(bucket: R2Bucket, user: FreebuffUser): Promise<boolean> {
-  const existing = await bucket.get(OWNER_KEY);
-  if (existing) {
-    try {
-      const parsed = JSON.parse(await existing.text()) as {sub?: unknown};
-      return parsed?.sub === user.sub;
-    } catch {
-      return false;
-    }
-  }
-  await bucket.put(
-    OWNER_KEY,
-    JSON.stringify({sub: user.sub, claimedAt: new Date().toISOString()}),
-    {httpMetadata: {contentType: 'application/json; charset=utf-8'}},
-  );
-  const verify = await bucket.get(OWNER_KEY);
-  if (!verify) return false;
-  try {
-    const parsed = JSON.parse(await verify.text()) as {sub?: unknown};
-    return parsed?.sub === user.sub;
-  } catch {
-    return false;
-  }
-}
-
+// Owner Studio writes need no keys or sign-in. State-changing requests must
+// still come from this site's own origin so other websites cannot write here.
 async function requireOwner(
   request: Request,
   env: WorkerEnv,
-  auth: OwnerAuth | null,
-  bucket: R2Bucket,
-): Promise<{user: FreebuffUser} | Response> {
+  _auth: OwnerAuth | null,
+  _bucket: R2Bucket,
+): Promise<{user: {sub: string; name?: string; email?: string}} | Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     if (!env.APP_ORIGIN || !isSameOriginRequest(request, env.APP_ORIGIN)) {
       return json(403, {
@@ -171,26 +227,7 @@ async function requireOwner(
       });
     }
   }
-  if (!auth) {
-    return json(503, {
-      code: 'AUTH_NOT_CONFIGURED',
-      error: 'Sign in with Freebuff is not configured for this site yet.',
-    });
-  }
-  const user = await auth.getUser(request);
-  if (!user || !user.sub) {
-    return json(401, {
-      code: 'SIGN_IN_REQUIRED',
-      error: 'Sign in with Freebuff to save uploads for all visitors.',
-    });
-  }
-  if (!(await isStorageOwner(bucket, user))) {
-    return json(403, {
-      code: 'NOT_OWNER',
-      error: 'This storage belongs to a different Freebuff account. Sign out and use the owner account.',
-    });
-  }
-  return {user};
+  return {user: {sub: 'owner', name: 'Owner', email: ''}};
 }
 
 export async function handleRequest(
@@ -210,6 +247,82 @@ export async function handleRequest(
       status: 200,
       headers: {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'},
     });
+  }
+
+  if (path === '/api/releases' && request.method === 'GET') {
+    const bucket = requireBucket(env);
+    if (!bucket) {
+      return json(503, {code: 'STORAGE_NOT_CONFIGURED', error: 'Persistent storage is not bound.'});
+    }
+    const releases = (await readReleases(bucket)).filter((item) => item.status === 'published');
+    return json(200, {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      releases: sortReleasesNewestFirst(releases),
+    });
+  }
+
+  if (path === '/api/studio/releases' && request.method === 'GET') {
+    const bucket = requireBucket(env);
+    if (!bucket) {
+      return json(503, {code: 'STORAGE_NOT_CONFIGURED', error: 'Persistent storage is not bound.'});
+    }
+    const owner = await requireOwner(request, env, auth, bucket);
+    if (owner instanceof Response) return owner;
+    return json(200, {releases: sortReleasesNewestFirst(await readReleases(bucket))});
+  }
+
+  if (path === '/api/studio/releases' && request.method === 'PUT') {
+    const bucket = requireBucket(env);
+    if (!bucket) {
+      return json(503, {code: 'STORAGE_NOT_CONFIGURED', error: 'Persistent storage is not bound.'});
+    }
+    const owner = await requireOwner(request, env, auth, bucket);
+    if (owner instanceof Response) return owner;
+    const body = await readJsonBody<{releases?: unknown}>(request);
+    if (!body || !Array.isArray(body.releases)) {
+      return json(400, {code: 'INVALID_RELEASES', error: 'Expected a JSON body with a releases array.'});
+    }
+    const incoming = body.releases
+      .map(normalizeRelease)
+      .filter((item): item is StoredRelease => item !== null);
+    // Merge by id so a save never drops releases published from another device.
+    const byId = new Map<string, StoredRelease>();
+    for (const existing of await readReleases(bucket)) byId.set(existing.id, existing);
+    for (const release of incoming) byId.set(release.id, release);
+    const merged = sortReleasesNewestFirst(Array.from(byId.values()));
+    await bucket.put(RELEASES_KEY, JSON.stringify(merged), {
+      httpMetadata: {contentType: 'application/json; charset=utf-8'},
+    });
+    return json(200, {ok: true, releases: merged});
+  }
+
+  if (path.startsWith('/api/studio/releases/') && request.method === 'DELETE') {
+    const bucket = requireBucket(env);
+    if (!bucket) {
+      return json(503, {code: 'STORAGE_NOT_CONFIGURED', error: 'Persistent storage is not bound.'});
+    }
+    const owner = await requireOwner(request, env, auth, bucket);
+    if (owner instanceof Response) return owner;
+    let releaseId = '';
+    try {
+      releaseId = decodeURIComponent(path.slice('/api/studio/releases/'.length));
+    } catch {
+      return json(400, {code: 'INVALID_RELEASE_ID', error: 'Invalid release id.'});
+    }
+    const existing = await readReleases(bucket);
+    const target = existing.find((item) => item.id === releaseId);
+    if (!target) {
+      return json(404, {code: 'RELEASE_NOT_FOUND', error: 'Release not found.'});
+    }
+    const remaining = existing.filter((item) => item.id !== releaseId);
+    await bucket.put(RELEASES_KEY, JSON.stringify(sortReleasesNewestFirst(remaining)), {
+      httpMetadata: {contentType: 'application/json; charset=utf-8'},
+    });
+    if (url.searchParams.get('deleteFile') === '1' && target.storageKey && isValidUploadKey(target.storageKey)) {
+      await bucket.delete(target.storageKey);
+    }
+    return json(200, {ok: true, releases: sortReleasesNewestFirst(remaining)});
   }
 
   if (path === '/api/studio/explainers' && request.method === 'POST') {
@@ -313,8 +426,11 @@ export async function handleRequest(
     if (!body || typeof body.key !== 'string' || !isValidUploadKey(body.key)) {
       return json(400, {code: 'INVALID_UPLOAD_KEY', error: 'Invalid upload key.'});
     }
+    const contentType = body.key.toLowerCase().endsWith('.zip')
+      ? 'application/zip'
+      : body.contentType || 'application/octet-stream';
     const upload = await bucket.createMultipartUpload(body.key, {
-      httpMetadata: {contentType: body.contentType || 'application/octet-stream'},
+      httpMetadata: {contentType},
     });
     return json(200, {key: body.key, uploadId: upload.uploadId, partSize: PART_SIZE});
   }
@@ -334,8 +450,15 @@ export async function handleRequest(
     }
     if (!request.body) return json(400, {code: 'EMPTY_PART', error: 'No bytes were sent.'});
     try {
+      const bytes = await request.arrayBuffer();
+      if (bytes.byteLength === 0) {
+        return json(400, {code: 'EMPTY_PART', error: 'No bytes were sent.'});
+      }
+      if (bytes.byteLength > PART_SIZE) {
+        return json(413, {code: 'PART_TOO_LARGE', error: 'Upload part is larger than 40 MB.'});
+      }
       const upload = bucket.resumeMultipartUpload(key, uploadId);
-      const part = await upload.uploadPart(partNumber, request.body);
+      const part = await upload.uploadPart(partNumber, bytes);
       return json(200, {partNumber: part.partNumber, etag: part.etag});
     } catch (err) {
       return json(502, {
@@ -406,9 +529,20 @@ export async function handleRequest(
     const object = await bucket.get(key, range ? {range: {offset: range.offset, length: range.length}} : undefined);
     if (!object) return json(404, {code: 'MEDIA_NOT_FOUND', error: 'Media not found.'});
     const headers = new Headers();
-    headers.set('Content-Type', object.httpMetadata?.contentType || 'application/octet-stream');
+    headers.set(
+      'Content-Type',
+      key.toLowerCase().endsWith('.zip')
+        ? 'application/zip'
+        : object.httpMetadata?.contentType || 'application/octet-stream',
+    );
     headers.set('Accept-Ranges', 'bytes');
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    if (url.searchParams.get('download') === '1') {
+      const requested =
+        url.searchParams.get('filename') || key.split('/').pop() || 'download';
+      const safeName = requested.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 120) || 'download';
+      headers.set('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
     if (object.etag) headers.set('ETag', object.etag);
     if (range) {
       headers.set('Content-Range', `bytes ${range.offset}-${range.end}/${meta.size}`);

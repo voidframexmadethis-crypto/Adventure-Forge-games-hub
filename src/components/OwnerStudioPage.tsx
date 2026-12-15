@@ -82,6 +82,11 @@ import {
   VIDEO_ACCEPT_ATTRIBUTE,
 } from '../../shared/uploadTypes.ts';
 import {uploadGamePackageDirect, uploadMediaFileDirect} from '../lib/directUpload.ts';
+import {
+  publishReleaseForGame,
+  recordReleaseForUploadedGame,
+} from '../lib/releasesStore.ts';
+import {StudioReleasesManager} from './StudioReleasesManager.tsx';
 import {StudioUploaderView} from './StudioUploaderView.tsx';
 import type {UploaderFormState} from './StudioUploaderView.tsx';
 
@@ -363,7 +368,7 @@ export function OwnerStudioPage({
 
   const syncNow = async (deletedIds: string[] = []): Promise<string> => {
     if (!isPersistentStorageConnected()) {
-      return ' Sign in with Freebuff (Persistent storage panel) to publish for all visitors.';
+      return ' Persistent storage is not connected. Refresh the Persistent storage panel and try again.';
     }
     setPersistentSyncing(true);
     try {
@@ -924,6 +929,25 @@ export function OwnerStudioPage({
         return;
       }
 
+      let releaseWarning = '';
+      if (isPersistentStorageConnected()) {
+        const recorded = await recordReleaseForUploadedGame(result.game, {
+          version: form.versionPlaceholder,
+          description: form.description,
+          releaseDate: form.releasePlaceholder,
+          fileName: file.name,
+          sizeBytes: file.size,
+        });
+        if (!recorded.ok && recorded.error) {
+          releaseWarning = ` Release could not be saved: ${recorded.error}`;
+        } else if (options?.publishNow) {
+          const published = await publishReleaseForGame(result.game);
+          if (!published.ok && published.error) {
+            releaseWarning = ` Release could not be published: ${published.error}`;
+          }
+        }
+      }
+
       await fetchStudioData();
       await fetchStorageStatus();
       await onRefreshCatalog();
@@ -936,6 +960,7 @@ export function OwnerStudioPage({
           coverImage: prev.coverImage || result.game.coverImage,
           status: result.game.status,
           externalStoragePath: result.game.externalStoragePath || prev.externalStoragePath,
+          downloadPackageUrl: result.game.downloadPackageUrl || prev.downloadPackageUrl,
           downloadPackageName: result.game.downloadPackageName,
           downloadPlatforms: result.game.downloadPlatforms || prev.downloadPlatforms,
           testedInstallPlatforms:
@@ -957,9 +982,11 @@ export function OwnerStudioPage({
             : '— Saved as Draft.'
         } ${
           isPersistentStorageConnected()
-            ? 'Saved in persistent storage.'
+            ? options?.publishNow
+              ? 'Saved in persistent storage and published as a release.'
+              : 'Saved in persistent storage. A draft release is ready in the Releases tab.'
             : 'Saved in this browser. Sign in with Freebuff to publish it for all visitors.'
-        }`,
+        }${releaseWarning}`,
       );
     } catch {
       setStudioStatus('The ZIP upload failed. Check your connection and try again.');
@@ -1062,6 +1089,7 @@ export function OwnerStudioPage({
       })
       .filter((x): x is {platform: string; controls: string} => x !== null);
 
+    const existingGame = form.id ? games.find((item) => item.id === form.id) : null;
     const payload = {
       title: form.title,
       tagline: form.tagline,
@@ -1082,10 +1110,10 @@ export function OwnerStudioPage({
       supportedDevices,
       payhipProductId: form.payhipProductId,
       payhipCheckoutUrl: form.payhipCheckoutUrl,
-      externalStoragePath: form.externalStoragePath,
+      externalStoragePath: form.externalStoragePath || existingGame?.externalStoragePath || '',
       storageProviderLabel: form.storageProviderLabel,
-      downloadPackageUrl: form.downloadPackageUrl,
-      downloadPackageName: form.downloadPackageName,
+      downloadPackageUrl: form.downloadPackageUrl || existingGame?.downloadPackageUrl || '',
+      downloadPackageName: form.downloadPackageName || existingGame?.downloadPackageName || '',
       downloadPlatforms: form.downloadPlatforms,
       testedInstallPlatforms: form.testedInstallPlatforms,
       downloadFormatLabel: form.downloadFormatLabel,
@@ -1106,11 +1134,18 @@ export function OwnerStudioPage({
       }
       const game = await saveLocalGamePatch(form.id || null, patch);
       const syncWarning = await syncNow();
+      let releaseNote = '';
+      if (effectiveStatus === 'published' && isPersistentStorageConnected()) {
+        const releaseResult = await publishReleaseForGame(game);
+        if (!releaseResult.ok && releaseResult.error) {
+          releaseNote = ` Release could not be published: ${releaseResult.error}`;
+        }
+      }
       await fetchStudioData();
       await onRefreshCatalog();
       setForm((prev) => ({...prev, id: game.id, status: game.status}));
       setStudioStatus(
-        `${game.status === 'published' ? 'Published' : 'Saved as draft'} “${game.title}”.${syncWarning}`,
+        `${game.status === 'published' ? 'Published' : 'Saved as draft'} “${game.title}”.${syncWarning}${releaseNote}`,
       );
     } catch {
       setStudioStatus('Could not save the game in this browser.');
@@ -1314,15 +1349,9 @@ export function OwnerStudioPage({
               </p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
                 {persistentTest?.message || 'Checking persistent storage...'}
-                {persistentTest?.authorized ? (
-                  <>
-                    {' '}Signed in as{' '}
-                    {persistentTest.user?.name || persistentTest.user?.email || 'Freebuff owner'}. Files
-                    and listings are saved online and visible to every visitor.
-                  </>
-                ) : (
-                  ' No keys or settings are needed. No app-level file size or game count cap.'
-                )}
+                {persistentTest?.authorized
+                  ? ' Files and listings are saved online and visible to every visitor. No keys or settings are needed.'
+                  : ' No keys or settings are needed. No app-level file size or game count cap.'}
               </p>
             </div>
           </div>
@@ -1362,15 +1391,17 @@ export function OwnerStudioPage({
                 ? 'Files and listings are saved online for every visitor.'
                 : 'Sign out, then sign in with the owner account.'}
             </span>
-            <form method="post" action="/auth/freebuff/signout">
-              <input type="hidden" name="returnTo" value="/#/owner-studio" />
-              <button
-                type="submit"
-                className="min-h-[34px] px-3 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
-              >
-                Sign out
-              </button>
-            </form>
+            {persistentTest?.signedIn && (
+              <form method="post" action="/auth/freebuff/signout">
+                <input type="hidden" name="returnTo" value="/#/owner-studio" />
+                <button
+                  type="submit"
+                  className="min-h-[34px] px-3 rounded-full border border-white/15 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
+                >
+                  Sign out
+                </button>
+              </form>
+            )}
           </div>
         )}
 
@@ -1397,7 +1428,7 @@ export function OwnerStudioPage({
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
                 {localStats.count} file{localStats.count === 1 ? '' : 's'} cached on this device
                 {' '}({(localStats.bytes / 1024 / 1024).toFixed(2)} MB). Use the zip to move a copy
-                through GitHub. The live store uses persistent storage when you sign in with Freebuff.
+                through GitHub. The live store uses persistent storage automatically.
               </p>
             </div>
           </div>
@@ -1663,6 +1694,7 @@ export function OwnerStudioPage({
             [
               {id: 'listings', label: 'Manage Listings'},
               {id: 'uploader', label: 'Uploader'},
+              {id: 'releases', label: 'Releases'},
               {id: 'reviews', label: 'Reviews'},
               {id: 'payhip', label: 'Payhip & URLs'},
               {id: 'editor', label: form.id ? 'Edit Details' : 'Quick Editor'},
@@ -1742,6 +1774,15 @@ export function OwnerStudioPage({
           onUnauthorized={() =>
             onLogout('Your Owner Studio session expired. Please sign in again.')
           }
+        />
+      )}
+
+      {/* TAB: Releases Publisher */}
+      {tab === 'releases' && (
+        <StudioReleasesManager
+          games={games}
+          onStatusMessage={setStudioStatus}
+          onRefreshCatalog={onRefreshCatalog}
         />
       )}
 

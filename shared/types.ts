@@ -124,6 +124,25 @@ export interface PublicGameListing {
   updatedAt: string;
 }
 
+export type ReleaseStatus = 'draft' | 'published';
+
+export interface GameRelease {
+  id: string;
+  gameId?: string;
+  title: string;
+  version: string;
+  description: string;
+  releaseDate: string;
+  fileName: string;
+  sizeBytes: number;
+  downloadUrl: string;
+  storageKey: string;
+  contentType: string;
+  status: ReleaseStatus;
+  createdAt: string;
+  publishedAt?: string;
+}
+
 export interface StudioGameRecord extends PublicGameListing {
   /** Private launch link. Never returned by the public catalog. */
   launchUrl?: string;
