@@ -8,7 +8,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
-  Cloud,
   Copy,
   Crown,
   Download,
@@ -34,7 +33,6 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import type {
-  DurableStorageStatus,
   GameCategory,
   GameListingStatus,
   IntegrationReadiness,
@@ -53,13 +51,14 @@ import {
 } from '../lib/localAuth.ts';
 import {
   deleteLocalGame,
-  listLocalFiles,
   listLocalGames,
   listLocalPublications,
   primeLocalMediaUrls,
   saveLocalGame,
   saveLocalGamePatch,
 } from '../lib/localStudioStore.ts';
+import {getStorageHealth, publishStorageLibrary} from '../lib/storageClient.ts';
+import type {StorageHealth} from '../../shared/storageTypes.ts';
 import {
   isGameLive,
   prepareSiteUpdate,
@@ -134,7 +133,7 @@ function gameStoreStatus(
     };
   }
   return {
-    label: `${game.status === 'upcoming' ? 'Upcoming' : 'Public-ready'} — local only, not live yet`,
+    label: `${game.status === 'upcoming' ? 'Upcoming' : 'Public-ready'} — stored, not verified live yet`,
     tone: 'local',
   };
 }
@@ -280,24 +279,10 @@ export function OwnerStudioPage({
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
-  // Durable Storage, Migration & Independent Backup state
-  const [storageStatus, setStorageStatus] = useState<DurableStorageStatus | null>(null);
+  // Adventure Forge persistent storage health state
+  const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(null);
   const [storageProbeError, setStorageProbeError] = useState<string | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
-  const [migratingStorage, setMigratingStorage] = useState(false);
-  const [exportingBackup, setExportingBackup] = useState(false);
-  const [restoringBackup, setRestoringBackup] = useState(false);
-  const [storageFeedback, setStorageFeedback] = useState<string | null>(null);
-  const [migrationReport, setMigrationReport] = useState<{
-    ok: boolean;
-    dryRun: boolean;
-    plannedFilesCount: number;
-    migratedFilesCount: number;
-    firestoreSynced: boolean;
-    backupSha256: string | null;
-    blockers: string[];
-  } | null>(null);
-  const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
   const [revokingAllSessions, setRevokingAllSessions] = useState(false);
 
   const [purchaseSearch, setPurchaseSearch] = useState('');
@@ -347,16 +332,17 @@ export function OwnerStudioPage({
     if (!studioToken) return;
     setStorageLoading(true);
     try {
-      const files = await listLocalFiles();
-      setLocalStats({
-        count: files.length,
-        bytes: files.reduce((sum, file) => sum + file.size, 0),
-      });
-      setStorageStatus(null);
+      const health = await getStorageHealth();
+      setLocalStats({count: health.filesCount, bytes: health.totalBytes});
+      setStorageHealth(health);
       setStorageProbeError(null);
     } catch (err) {
+      setLocalStats({count: 0, bytes: 0});
+      setStorageHealth(null);
       setStorageProbeError(
-        err instanceof Error ? err.message : 'Could not read local browser storage.',
+        err instanceof Error
+          ? err.message
+          : 'Adventure Forge Storage is not reachable.',
       );
     } finally {
       setStorageLoading(false);
@@ -372,25 +358,26 @@ export function OwnerStudioPage({
       const snapshot = await prepareSiteUpdate();
       if (snapshot.includedGames.length === 0 && snapshot.includedReleases.length === 0) {
         setPublishMessage(
-          'No public-ready games or published releases exist in this browser. Local drafts are never included in the public store. Save a game as Published or Upcoming, or publish a release first.',
+          'No public-ready games or published releases exist in Adventure Forge Storage. Drafts are not public. Save a game as Published or Upcoming, or publish a release first.',
         );
         return;
       }
-      const url = URL.createObjectURL(snapshot.blob);
-      const a = document.createElement('a');
-      const stamp = new Date().toISOString().slice(0, 10);
-      a.href = url;
-      a.download = `adventure-forge-site-update-${stamp}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const result = await publishStorageLibrary();
+      if (!result.ok) {
+        setPublishMessage(
+          `Adventure Forge Storage found ${result.missingFiles.length} missing stored file(s). Restore or re-upload those files before publishing.`,
+        );
+        return;
+      }
+      await fetchStudioData();
+      await fetchStorageStatus();
+      await onRefreshCatalog();
       setPublishMessage(
-        `Publish package downloaded: ${snapshot.includedGames.length} public-ready game(s), ${snapshot.includedReleases.length} release(s), and ${snapshot.localFileCount} uploaded file(s). It is NOT live yet. Upload it to the repository as content/site-update.zip, wait for the publish workflow, deploy or rebuild the public site if your host requires it, then press Verify Live Store.`,
+        `Adventure Forge Storage has ${result.includedGames} public-ready game(s), ${result.includedReleases} published release(s), and ${result.referencedFiles} referenced stored file(s). Files are persistent. Press Verify Live Store to confirm the live storefront serves them.`,
       );
     } catch (err) {
       setPublishMessage(
-        err instanceof Error ? err.message : 'Could not build the site update zip.',
+        err instanceof Error ? err.message : 'Could not check Adventure Forge Storage.',
       );
     } finally {
       setPublishingStore(false);
@@ -411,11 +398,11 @@ export function OwnerStudioPage({
         await fetchStudioData();
         await onRefreshCatalog();
         setPublishMessage(
-          `Verified live on ${result.origin}: ${snapshot.includedGames.length} game(s), ${snapshot.includedReleases.length} release(s), and ${result.fileChecks.length} uploaded file(s) are served by the public website.`,
+          `Verified live on ${result.origin}: ${snapshot.includedGames.length} game(s), ${snapshot.includedReleases.length} release(s), and ${result.fileChecks.length} stored file(s) are served from Adventure Forge Storage.`,
         );
       } else {
         setPublishMessage(
-          `Not live yet on ${result.origin}. Nothing was marked published. ${result.errors[0] || 'The public site does not serve the uploaded files yet.'}`,
+          `Not live yet on ${result.origin}. Nothing was marked verified. ${result.errors[0] || 'The live storefront does not serve the stored library yet.'}`,
         );
       }
     } catch (err) {
@@ -424,182 +411,6 @@ export function OwnerStudioPage({
       );
     } finally {
       setVerifyingStore(false);
-    }
-  };
-
-  const handleRunStorageMigration = async (dryRun: boolean) => {
-    if (!studioToken) return;
-    setMigratingStorage(true);
-    setStorageFeedback(null);
-    try {
-      const res = await fetch('/api/studio/storage/migrate', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({dryRun}),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const migrationType = (res.headers.get('content-type') || '').toLowerCase();
-      if (!migrationType.includes('application/json')) {
-        setStorageFeedback(
-          `The storage migration API is not reachable: POST /api/studio/storage/migrate returned HTTP ${res.status}${migrationType ? ` (${migrationType})` : ''} instead of JSON.`,
-        );
-        return;
-      }
-      const data = (await res.json()) as {
-        ok: boolean;
-        dryRun: boolean;
-        status?: DurableStorageStatus;
-        plannedFiles?: unknown[];
-        migratedFiles?: unknown[];
-        firestoreSynced?: boolean;
-        backupSha256?: string | null;
-        blockers?: string[];
-      };
-      if (data.status) {
-        setStorageStatus(data.status);
-      }
-      const plannedCount = Array.isArray(data.plannedFiles) ? data.plannedFiles.length : 0;
-      const migratedCount = Array.isArray(data.migratedFiles) ? data.migratedFiles.length : 0;
-      const blockers = Array.isArray(data.blockers) ? data.blockers : [];
-      setMigrationReport({
-        ok: Boolean(data.ok),
-        dryRun: Boolean(data.dryRun),
-        plannedFilesCount: plannedCount,
-        migratedFilesCount: migratedCount,
-        firestoreSynced: Boolean(data.firestoreSynced),
-        backupSha256: data.backupSha256 || null,
-        blockers,
-      });
-      if (data.dryRun) {
-        setStorageFeedback(
-          `Dry run complete: ${plannedCount} local upload(s) inspected.${
-            blockers.length > 0 ? ` ${blockers.length} cloud blocker(s) detected.` : ''
-          }`,
-        );
-      } else if (data.ok) {
-        setStorageFeedback(
-          `Verified migration complete: ${migratedCount} upload(s) stored and catalog synced.`,
-        );
-        await fetchStudioData();
-      } else {
-        setStorageFeedback(
-          blockers[0] ||
-            'Migration stayed safely in read-only mode because hosted storage access is not yet granted.',
-        );
-      }
-    } catch {
-      setStorageFeedback('Unable to check durable storage migration right now.');
-    } finally {
-      setMigratingStorage(false);
-    }
-  };
-
-  const handleExportIndependentBackup = async () => {
-    if (!studioToken) return;
-    setExportingBackup(true);
-    setStorageFeedback(null);
-    try {
-      const res = await fetch('/api/studio/storage/backup', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({}),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {
-        exportedAt?: string;
-        sha256?: string;
-        sizeBytes?: number;
-        uploadedToGcs?: boolean;
-        gcsUri?: string | null;
-        error?: string | null;
-        backupDocument?: string;
-      };
-      if (!res.ok || !data.backupDocument) {
-        setStorageFeedback(data.error || 'Could not generate independent backup.');
-        return;
-      }
-      const blob = new Blob([data.backupDocument], {type: 'application/json'});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `adventure-forge-backup-${(data.exportedAt || new Date().toISOString()).slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setLastBackupAt(data.exportedAt || new Date().toISOString());
-      setStorageFeedback(
-        `Independent JSON backup downloaded (SHA-256: ${data.sha256?.slice(0, 16)}...).${
-          data.uploadedToGcs && data.gcsUri
-            ? ` Also stored in ${data.gcsUri}.`
-            : data.error
-              ? ` Note: ${data.error}`
-              : ''
-        }`,
-      );
-    } catch {
-      setStorageFeedback('Network error exporting independent backup.');
-    } finally {
-      setExportingBackup(false);
-    }
-  };
-
-  const handleRestoreBackupFile = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !studioToken) return;
-    setRestoringBackup(true);
-    setStorageFeedback(null);
-    try {
-      const backupDocument = await file.text();
-      const res = await fetch('/api/studio/storage/restore', {
-        method: 'POST',
-        headers: ownerAuthHeaders(studioToken, true),
-        credentials: 'include',
-        body: JSON.stringify({backupDocument}),
-      });
-      if (res.status === 401) {
-        onLogout('Your Owner Studio session expired. Please sign in again.');
-        return;
-      }
-      const data = (await res.json()) as {
-        restored?: boolean;
-        sha256?: string;
-        error?: string;
-        summary?: {
-          gamesAdded: number;
-          gamesUpdated: number;
-          gamesSkippedNewer: number;
-          purchasesAdded: number;
-          purchasesUpdated: number;
-          purchasesSkippedNewerOrRefunded: number;
-          customersAdded: number;
-          customersUpdated: number;
-        };
-      };
-      if (!res.ok || !data.restored || !data.summary) {
-        setStorageFeedback(data.error || 'Backup verification or safe recovery failed.');
-        return;
-      }
-      await fetchStudioData();
-      await fetchStorageStatus();
-      await onRefreshCatalog();
-      const s = data.summary;
-      setStorageFeedback(
-        `Verified & merged backup (SHA-256: ${data.sha256?.slice(0, 12)}...): +${s.gamesAdded} games (${s.gamesSkippedNewer} newer kept), +${s.purchasesAdded} purchases (${s.purchasesSkippedNewerOrRefunded} newer/refunded kept), +${s.customersAdded} customers.`,
-      );
-    } catch {
-      setStorageFeedback('Network error verifying or restoring backup file.');
-    } finally {
-      setRestoringBackup(false);
     }
   };
 
@@ -924,7 +735,7 @@ export function OwnerStudioPage({
     setPwaUploading(true);
     setStudioStatus(null);
     try {
-      // The ZIP stays in this browser and goes into the site update ZIP.
+      // Resumable upload to the persistent Adventure Forge storage server.
       const result = await uploadGamePackageDirect({
         file,
         authHeaders: ownerAuthHeaders(studioToken),
@@ -992,16 +803,16 @@ export function OwnerStudioPage({
           result.pwaBundle.manifestFound ? ', PWA manifest detected' : ''
         }) ${
           result.game.status === 'published'
-            ? '— Public-ready locally, not live yet.'
-            : '— Saved as a local draft.'
-        } It stays private in this browser until you press Publish to Store, upload the ZIP to the repository, and press Verify Live Store.${
+            ? '— Public-ready in Adventure Forge Storage, not verified live yet.'
+            : '— Saved as a draft in Adventure Forge Storage.'
+        } It is saved in Adventure Forge Storage.${
           options?.publishNow
-            ? ' A local published release is also ready.'
-            : ' A local draft release is ready in the Releases tab.'
-        }${releaseWarning}`,
+            ? ' A published release is also stored.'
+            : ' A draft release is ready in the Releases tab.'
+        } Press Verify Live Store to confirm the public storefront serves it.${releaseWarning}`,
       );
     } catch {
-      setStudioStatus('The ZIP upload failed. Check your connection and try again.');
+      setStudioStatus('The ZIP upload failed. Check that Adventure Forge Storage is running and has disk space.');
     } finally {
       setPwaUploading(false);
       e.target.value = '';
@@ -1024,8 +835,8 @@ export function OwnerStudioPage({
       await onRefreshCatalog();
       setStudioStatus(
         nextStatus === 'published'
-          ? `${game.title} is marked public-ready locally and is not live yet. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store.${releaseNote}`
-          : `${game.title} moved to local draft in this browser. It is hidden from the public catalog. Older public releases are preserved until the next publish or repository update.`,
+          ? `${game.title} is marked public-ready in Adventure Forge Storage. Press Verify Live Store to confirm the live storefront serves it.${releaseNote}`
+          : `${game.title} moved to draft in Adventure Forge Storage. It is hidden from the public catalog. Older published releases and stored files are preserved.`,
       );
     } catch {
       setStudioStatus('Unable to update game status.');
@@ -1046,7 +857,7 @@ export function OwnerStudioPage({
       await fetchStudioData();
       await onRefreshCatalog();
       setStudioStatus(
-        `Deleted “${game.title}” from the local listing catalog in this browser. Existing local upload files are not removed. The public site keeps existing games until a verified publish update. Use Publish to Store to publish any changes.`,
+        `Deleted “${game.title}” from the game listings in Adventure Forge Storage. Stored files and release records are preserved.`,
       );
     } catch {
       setStudioStatus('Unable to remove game listing right now.');
@@ -1055,7 +866,7 @@ export function OwnerStudioPage({
     }
   };
 
-  // Uploads cover art and trailer into this browser. The site update ZIP carries them.
+  // Uploads cover art and trailer to persistent Adventure Forge Storage.
   const handleFileUpload = async (
     e: ChangeEvent<HTMLInputElement>,
     field: 'coverImage' | 'heroImage' | 'trailerUrl',
@@ -1079,7 +890,7 @@ export function OwnerStudioPage({
         return;
       }
       setForm((prev) => ({...prev, [field]: result.asset.url}));
-      setStudioStatus(`Saved ${result.asset.originalName} in this browser. Press Publish to Store to include it in the public store update.`);
+              setStudioStatus(`Saved ${result.asset.originalName} in Adventure Forge Storage.`);
     } catch {
       setStudioStatus('Upload failed. Check your connection and try again.');
     } finally {
@@ -1164,12 +975,12 @@ export function OwnerStudioPage({
       setStudioStatus(
         `${
           game.status === 'published'
-            ? `Saved “${game.title}” as public-ready locally (not live yet)`
-            : `Saved “${game.title}” as a local draft`
-        } in this browser. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store.${releaseNote}`,
+            ? `Saved “${game.title}” as public-ready in Adventure Forge Storage`
+            : `Saved “${game.title}” as a draft in Adventure Forge Storage`
+        }. Press Verify Live Store to confirm the live storefront serves it.${releaseNote}`,
       );
     } catch {
-      setStudioStatus('Could not save the game in this browser.');
+      setStudioStatus('Could not save the game in Adventure Forge Storage.');
     } finally {
       setSavingGame(false);
     }
@@ -1366,13 +1177,12 @@ export function OwnerStudioPage({
               <UploadCloud className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <p className="text-sm font-semibold text-white">Publish to Store</p>
+              <p className="text-sm font-semibold text-white">Adventure Forge Storage</p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                Owner Studio keeps its local IndexedDB storage. Local drafts stay private in
-                this browser. Publish to Store builds the site update ZIP with public-ready
-                games, release records, catalog entries, and every uploaded file in Base64 and
-                Base85. Existing public games and older releases are merged and kept. Nothing
-                is marked live until Verify Live Store succeeds.
+                Adventure Forge Storage keeps public-ready games, release records, catalog
+                entries, and uploaded files on the persistent storage server. Every upload is
+                verified with SHA-256 and tracked with resumable multipart transfers. Drafts
+                stay private. Nothing is marked live until Verify Live Store succeeds.
               </p>
             </div>
           </div>
@@ -1396,7 +1206,7 @@ export function OwnerStudioPage({
               className="gold-pill-button min-h-[40px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>{publishingStore ? 'Building ZIP...' : 'Publish to Store'}</span>
+              <span>{publishingStore ? 'Checking storage...' : 'Publish to Store'}</span>
             </button>
             <button
               type="button"
@@ -1412,11 +1222,11 @@ export function OwnerStudioPage({
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div className="rounded-xl border border-white/10 bg-[#07080A] px-3.5 py-3">
-            <p className="text-[11px] text-zinc-500">Local drafts (not public)</p>
+            <p className="text-[11px] text-zinc-500">Drafts (not public)</p>
             <p className="mt-1 font-mono text-lg font-bold text-zinc-300 tabular-nums">{localDraftCount}</p>
           </div>
           <div className="rounded-xl border border-amber-400/25 bg-[#07080A] px-3.5 py-3">
-            <p className="text-[11px] text-amber-300/80">Public-ready locally (not live yet)</p>
+            <p className="text-[11px] text-amber-300/80">Public-ready in storage (not verified live yet)</p>
             <p className="mt-1 font-mono text-lg font-bold text-amber-200 tabular-nums">{localOnlyGameCount}</p>
           </div>
           <div className="rounded-xl border border-emerald-400/25 bg-[#07080A] px-3.5 py-3">
@@ -1424,7 +1234,7 @@ export function OwnerStudioPage({
             <p className="mt-1 font-mono text-lg font-bold text-emerald-300 tabular-nums">{liveGameCount}</p>
           </div>
           <div className="rounded-xl border border-white/10 bg-[#07080A] px-3.5 py-3">
-            <p className="text-[11px] text-zinc-500">Local files in browser</p>
+            <p className="text-[11px] text-zinc-500">Files in Adventure Forge Storage</p>
             <p className="mt-1 font-mono text-lg font-bold text-zinc-300 tabular-nums">
               {localStats.count}
               <span className="ml-1.5 text-[11px] font-normal text-zinc-500">
@@ -1480,85 +1290,77 @@ export function OwnerStudioPage({
           </div>
         )}
 
+        {storageProbeError && (
+          <p
+            role="alert"
+            className="rounded-xl border border-rose-500/30 bg-rose-500/[0.06] px-3.5 py-3 text-xs leading-relaxed text-rose-200"
+          >
+            {storageProbeError}
+          </p>
+        )}
+
         <div className="pt-3 border-t border-white/[0.07] text-xs text-zinc-400 leading-relaxed space-y-2">
           <p>
-            <span className="font-semibold text-zinc-200">Publish to Store downloads the ZIP; it cannot update GitHub by itself.</span>{' '}
-            Without a GitHub token, account, or storage provider, this browser page cannot write
-            to the repository. The connected workflow in
-            <span className="font-mono text-zinc-200"> .github/workflows/publish-content.yml</span>{' '}
-            runs only after you upload
-            <span className="font-mono text-amber-300"> content/site-update.zip</span>{' '}
-            to the repository (GitHub → Add file → Upload files). It merges your new
-            catalog and releases with the existing repository copies, keeps existing games and
-            older releases, decodes Base64 and Base85 files into
-            <span className="font-mono text-zinc-200"> public/uploads/</span>, and commits the
-            result. Nothing is deleted.
+            <span className="font-semibold text-zinc-200">Adventure Forge Storage is the permanent store.</span>{' '}
+            Owner Studio uploads directly to the storage server with resumable multipart
+            transfer, automatic retry, real progress, duplicate detection, and SHA-256
+            verification. The public catalog, releases, and customer download links come from
+            that same persistent library, so every device gets the stored files.
           </p>
           <p>
-            The workflow updates repository files only. It cannot deploy the live site without
-            the site host&apos;s own connection or credentials. If your host does not rebuild the
-            public site from the repository automatically, deploy or rebuild it from the site
-            host, then press <span className="font-semibold text-emerald-300">Verify Live Store</span>.
-            Verification checks public
+            If the storage server is not running, Owner Studio shows an error instead of saving
+            to browser-only storage. Start it on a machine with a persistent storage directory
+            using <span className="font-mono text-zinc-200">npm run storage:serve</span>, or deploy
+            the built storage server with its persistent disk and <span className="font-mono text-zinc-200">dist</span>{' '}
+            behind a public HTTPS URL. Visit the site through that same server.
+          </p>
+          <p>
+            <span className="font-semibold text-emerald-300">Verify Live Store</span> checks public
             <span className="font-mono text-zinc-200"> catalog.json</span>,
-            <span className="font-mono text-zinc-200"> releases.json</span>, and every referenced
-            uploaded file (exact size and not an HTML fallback) before marking a game live.
-          </p>
-          <p>
-            GitHub&apos;s web upload accepts files up to 25 MB. For a larger package, use the
-            external storage link field.{' '}
+            <span className="font-mono text-zinc-200"> releases.json</span>, stored file sizes, and
+            full SHA-256 integrity before marking a game live.{' '}
             {lastVerifiedAt
               ? `Last successful verification: ${new Date(lastVerifiedAt).toLocaleString()}.`
-              : 'No live publication has been verified from this browser yet.'}
+              : 'No live publication has been verified yet.'}
           </p>
         </div>
       </section>
 
-      {/* Legacy backend storage panel (hidden in local mode) */}
-      {!localMode && (
+      {/* Adventure Forge persistent storage health */}
       <section
-        aria-label="Durable Storage and Independent Backups"
+        aria-label="Adventure Forge Storage"
         className={`obsidian-surface rounded-2xl border px-5 py-4 space-y-4 ${
-          storageStatus?.durableReady ? 'border-emerald-500/35' : 'border-amber-400/35'
+          storageHealth ? 'border-emerald-500/35' : 'border-amber-400/35'
         }`}
       >
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start sm:items-center gap-3.5 min-w-0">
             <div
               className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                storageStatus?.durableReady
+                storageHealth
                   ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
                   : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
               }`}
             >
-              {storageStatus?.durableReady ? (
-                <Cloud className="w-5 h-5" />
-              ) : (
-                <AlertCircle className="w-5 h-5" />
-              )}
+              {storageHealth ? <HardDrive className="w-5 h-5" /> : <AlertCircle className="w-5 h-5" />}
             </div>
             <div className="min-w-0">
               <p className="text-sm font-semibold text-white">
-                {storageStatus?.durableReady
-                  ? 'Hosted Storage Active'
+                {storageHealth
+                  ? 'Adventure Forge Storage Server Online'
                   : storageProbeError
-                    ? 'Storage Status Unavailable — Backend API Not Connected'
-                    : storageStatus
-                      ? 'Hosted Storage Not Ready — Pending'
-                      : 'Checking hosted storage readiness...'}
+                    ? 'Adventure Forge Storage Unavailable'
+                    : 'Checking Adventure Forge Storage...'}
               </p>
               <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                {storageProbeError
-                  ? storageProbeError
-                  : storageStatus?.summaryMessage ||
-                    'Checking hosted storage readiness...'}
-                {storageStatus
-                  ? ` Local files: ${storageStatus.localUploadsCount} (${(
-                      storageStatus.localUploadsBytes /
+                {storageHealth
+                  ? `Persistent library on the storage server: ${storageHealth.filesCount} stored file(s) (${(
+                      storageHealth.totalBytes /
                       1024 /
                       1024
-                    ).toFixed(2)} MB).`
-                  : ''}
+                    ).toFixed(2)} MB), ${storageHealth.gamesCount} game(s), ${storageHealth.releasesCount} release(s).`
+                  : storageProbeError ||
+                    'Reading storage health from the Adventure Forge storage server.'}
               </p>
             </div>
           </div>
@@ -1573,161 +1375,59 @@ export function OwnerStudioPage({
               <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
               <span>Refresh</span>
             </button>
-
-            <button
-              type="button"
-              disabled={migratingStorage}
-              onClick={() => void handleRunStorageMigration(true)}
-              className="min-h-[40px] px-3.5 rounded-full border border-sky-400/40 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-            >
-              <HardDrive className="w-3.5 h-3.5" />
-              <span>{migratingStorage ? 'Checking...' : 'Check Migration (Dry Run)'}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={migratingStorage || !storageStatus?.durableReady}
-              onClick={() => void handleRunStorageMigration(false)}
-              title={
-                storageStatus?.durableReady
-                  ? 'Copy local uploads to hosted storage without deleting originals'
-                  : 'Hosted storage is not configured in this browser mode'
-              }
-              className="min-h-[40px] px-3.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Cloud className="w-3.5 h-3.5" />
-              <span>Run Safe Migration</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={exportingBackup}
-              onClick={() => void handleExportIndependentBackup()}
-              className="gold-pill-button min-h-[40px] px-4 rounded-full text-xs font-extrabold text-[#07080A] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{exportingBackup ? 'Exporting...' : 'Download JSON Backup'}</span>
-            </button>
-
-            <label className="min-h-[40px] px-3.5 rounded-full border border-white/15 bg-white/[0.04] hover:bg-white/[0.09] text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer">
-              <Upload className="w-3.5 h-3.5" />
-              <span>{restoringBackup ? 'Restoring...' : 'Verify & Restore Backup'}</span>
-              <input
-                type="file"
-                accept=".json,application/json"
-                disabled={restoringBackup}
-                onChange={(e) => void handleRestoreBackupFile(e)}
-                className="sr-only"
-              />
-            </label>
           </div>
         </div>
 
-        {(storageProbeError ||
-          storageStatus ||
-          storageFeedback ||
-          migrationReport) && (
-          <div className="pt-3 border-t border-white/[0.07] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            {storageProbeError && (
-              <div className="md:col-span-2 rounded-xl border border-rose-500/30 bg-rose-500/[0.06] p-3 space-y-1 text-rose-200">
-                <p className="font-semibold">Backend API status</p>
-                <p>{storageProbeError}</p>
-              </div>
-            )}
+        {storageHealth && (
+          <div className="pt-3 border-t border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">Cloud provider</p>
+              <p className="font-semibold text-zinc-200">Stored files</p>
+              <p className="text-emerald-300">{storageHealth.filesCount} file(s)</p>
+              <p className="text-zinc-500">
+                {(storageHealth.totalBytes / 1024 / 1024).toFixed(2)} MB of game files and media
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">Library records</p>
+              <p className="text-zinc-300">{storageHealth.gamesCount} game(s)</p>
+              <p className="text-zinc-500">{storageHealth.releasesCount} release(s)</p>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
+              <p className="font-semibold text-zinc-200">Upload engine</p>
               <p className="text-zinc-300">
-                {storageStatus?.storageProviderLabel || 'Browser local storage'}
+                {(storageHealth.chunkSizeBytes / 1024 / 1024).toFixed(0)} MB resumable parts
               </p>
               <p className="text-zinc-500">
-                Runtime: {storageStatus?.runtimePlatform || 'unknown'}
+                {storageHealth.pendingUploads} pending upload(s) ({(storageHealth.pendingUploadBytes / 1024 / 1024).toFixed(2)} MB)
               </p>
             </div>
             <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">
-                Bucket ({storageStatus?.gcsBucketName || 'not set'})
-              </p>
-              <p className={storageStatus?.gcsReachable ? 'text-emerald-300' : 'text-amber-300'}>
-                {storageStatus?.gcsReachable
-                  ? 'Bucket exists and is reachable from the backend'
-                  : storageStatus?.gcsBlocker || 'Not checked'}
-              </p>
-              <p className="text-zinc-500">
-                Project: {storageStatus?.gcsProjectId || 'unknown'}
-              </p>
-            </div>
-            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">Authentication</p>
-              <p
-                className={
-                  storageStatus &&
-                  (storageStatus.gcsCredentials === 'service-account-key' ||
-                    storageStatus.gcsCredentials === 'runtime-service-account' ||
-                    storageStatus.gcsCredentials === 'emulator')
-                    ? 'text-emerald-300'
-                    : 'text-amber-300'
-                }
-              >
-                {!storageStatus
-                  ? 'Unknown: storage status not loaded'
-                  : storageStatus.gcsCredentials === 'none'
-                    ? 'No hosted credentials configured'
-                    : storageStatus.gcsCredentials === 'emulator'
-                      ? 'Local storage test mode'
-                      : storageStatus.gcsCredentials === 'service-account-key'
-                        ? 'Service-account key file'
-                        : 'Runtime service account credentials'}
-              </p>
-              {storageStatus?.gcsServiceAccountEmail && (
-                <p className="text-zinc-500 break-all">{storageStatus.gcsServiceAccountEmail}</p>
+              <p className="font-semibold text-zinc-200">Disk capacity</p>
+              {storageHealth.disk.totalBytes !== null && storageHealth.disk.freeBytes !== null ? (
+                <>
+                  <p className="text-emerald-300">
+                    {(storageHealth.disk.freeBytes / 1024 / 1024 / 1024).toFixed(2)} GB free
+                  </p>
+                  <p className="text-zinc-500">
+                    of {(storageHealth.disk.totalBytes / 1024 / 1024 / 1024).toFixed(2)} GB on the storage disk
+                  </p>
+                </>
+              ) : (
+                <p className="text-zinc-500">The host did not report disk capacity.</p>
               )}
             </div>
-            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">Upload sessions (resumable)</p>
-              <p className={storageStatus?.gcsUploadSessionReady ? 'text-emerald-300' : 'text-amber-300'}>
-                {storageStatus?.gcsUploadSessionReady
-                  ? 'Ready: the backend created and cancelled a test session'
-                  : storageStatus?.gcsUploadSessionBlocker || 'Not checked'}
-              </p>
-            </div>
-            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">
-                Hosted metadata ({storageStatus?.firestoreProjectId || 'not configured'})
-              </p>
-              <p className={storageStatus?.firestoreAdminReachable ? 'text-emerald-300' : 'text-amber-300'}>
-                {storageStatus?.firestoreAdminReachable
-                  ? 'Reachable via Admin SDK'
-                  : storageStatus?.firestoreBlocker || 'Not checked'}
-              </p>
-            </div>
-            <div className="rounded-xl border border-white/[0.07] bg-[#07080A] p-3 space-y-1">
-              <p className="font-semibold text-zinc-200">Durable storage</p>
-              <p className={storageStatus?.durableReady ? 'text-emerald-300' : 'text-amber-300'}>
-                {storageStatus?.durableReady
-                  ? 'Ready: metadata and files stored'
-                  : 'Not ready: .data/ files are temporary and are lost when the container is replaced'}
-              </p>
-            </div>
-            {storageStatus?.lastBackupSha256 && (
-              <div className="md:col-span-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] px-3.5 py-2 text-emerald-200 font-mono text-[11px] break-all">
-                Latest verified backup: {storageStatus.lastBackupLocation} (SHA-256: {storageStatus.lastBackupSha256.slice(0, 16)}...)
-              </div>
-            )}
-            {storageFeedback && (
-              <div className="md:col-span-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3.5 py-2 text-amber-200">
-                {storageFeedback}
-              </div>
-            )}
-            {migrationReport && migrationReport.blockers.length > 0 && (
-              <div className="md:col-span-2 rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-3.5 py-2 text-rose-200">
-                Migration blockers: {migrationReport.blockers.join(' · ')}
-              </div>
-            )}
           </div>
         )}
-      </section>
 
-      )}
+        {storageProbeError && (
+          <p
+            role="alert"
+            className="rounded-xl border border-rose-500/30 bg-rose-500/[0.06] px-3.5 py-3 text-xs leading-relaxed text-rose-200"
+          >
+            {storageProbeError}
+          </p>
+        )}
+      </section>
 
       {/* Studio Navigation Bar + Highlighted Analytics & Library Link Controls */}
       <nav
@@ -1843,8 +1543,8 @@ export function OwnerStudioPage({
           analyticsData={analyticsData}
           loading={analyticsLoading}
           error={analyticsError}
-          cloudConnected={Boolean(storageStatus?.firestoreAdminReachable)}
-          lastCloudSyncedAt={lastBackupAt}
+          cloudConnected={Boolean(storageHealth)}
+          lastCloudSyncedAt={lastVerifiedAt}
           onRefresh={() => void fetchAnalytics()}
           onReset={handleResetAnalytics}
         />
@@ -2420,7 +2120,7 @@ export function OwnerStudioPage({
                 onChange={(e) => setForm({...form, status: e.target.value as GameListingStatus})}
                 className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-sm text-white focus:outline-none focus:border-sky-400"
               >
-                <option value="published">Public-ready locally (not live until verified)</option>
+                <option value="published">Public-ready in storage (not verified live yet)</option>
                 <option value="upcoming">Upcoming Release (public-ready locally)</option>
                 <option value="draft">Local Draft (never in public catalog)</option>
               </select>
@@ -2644,7 +2344,7 @@ export function OwnerStudioPage({
                   type="text"
                   value={form.storageProviderLabel}
                   onChange={(e) => setForm({...form, storageProviderLabel: e.target.value})}
-                  placeholder="e.g. External HTTPS URL, site update ZIP"
+                  placeholder="e.g. Stored file URL or external HTTPS URL"
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-sky-400"
                 />
               </div>
@@ -3260,7 +2960,7 @@ export function OwnerStudioPage({
               </h2>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks. Game ZIP packages stay in this browser and are included in the site update ZIP when you publish.
+              Payhip is used ONLY for checkout links and <span className="font-mono text-zinc-200">paid</span> / <span className="font-mono text-zinc-200">refunded</span> webhooks. Game ZIP packages are stored in Adventure Forge Storage and served from the public library.
             </p>
             <dl className="divide-y divide-white/[0.07] text-xs">
               <div className="py-3 flex justify-between gap-4">
@@ -3302,27 +3002,15 @@ export function OwnerStudioPage({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Hosted Metadata Store</dt>
+                <dt className="text-zinc-400">Adventure Forge Storage</dt>
                 <dd
                   className={
-                    storageStatus?.firestoreAdminReachable ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
+                    storageHealth ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
                   }
                 >
-                  {storageStatus?.firestoreAdminReachable
-                    ? 'Connected (Admin SDK)'
-                    : 'Configured (Pending IAM Access)'}
-                </dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-zinc-400">Hosted Storage Bucket</dt>
-                <dd
-                  className={
-                    storageStatus?.gcsReachable ? 'text-emerald-400 text-right' : 'text-amber-300 text-right'
-                  }
-                >
-                  {storageStatus?.gcsReachable
-                    ? storageStatus.gcsBucketName
-                    : 'Not connected'}
+                  {storageHealth
+                    ? `Connected · ${storageHealth.filesCount} stored file(s)`
+                    : 'Storage server not reachable'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">

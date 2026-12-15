@@ -40,6 +40,7 @@ interface UploadedZip {
   url: string;
   fileName: string;
   sizeBytes: number;
+  sha256: string;
 }
 
 export function StudioReleasesManager({
@@ -98,17 +99,18 @@ export function StudioReleasesManager({
     }
     setUploaded(null);
     setUploading(true);
-    setUploadProgress({percent: 2, label: `Preparing ${file.name}...`});
+    setUploadProgress({percent: 0, label: `Preparing ${file.name}...`});
     try {
-      const stored = await saveLocalFile(file, 'package');
+      const stored = await saveLocalFile(file, 'package', (progress) => setUploadProgress(progress));
       setUploaded({
         key: stored.path,
         url: stored.url,
         fileName: file.name,
         sizeBytes: file.size,
+        sha256: stored.sha256,
       });
-      setUploadProgress({percent: 100, label: 'ZIP saved in this browser.'});
-      onStatusMessage(`Saved ${file.name} in this browser.`);
+      setUploadProgress({percent: 100, label: 'ZIP saved in Adventure Forge Storage.'});
+      onStatusMessage(`Saved ${file.name} in Adventure Forge Storage.`);
     } catch (err) {
       setUploadProgress(null);
       setUploadError(
@@ -152,6 +154,7 @@ export function StudioReleasesManager({
         sizeBytes: uploaded.sizeBytes,
         downloadUrl: uploaded.url,
         storageKey: uploaded.key,
+        sha256: uploaded.sha256,
         contentType: 'application/zip',
         status: 'published',
         createdAt: new Date().toISOString(),
@@ -164,8 +167,8 @@ export function StudioReleasesManager({
       }
       setReleases(saved.releases || [release, ...releases]);
       setLastPublished(release);
-      setFormMessage(`Saved ${release.title} v${release.version} as a local published release in this browser. It is not live yet. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store.`);
-      onStatusMessage(`Saved release ${release.title} v${release.version} locally. Not live yet.`);
+      setFormMessage(`Saved ${release.title} v${release.version} in Adventure Forge Storage. Press Verify Live Store to confirm the public storefront serves it.`);
+      onStatusMessage(`Saved release ${release.title} v${release.version} in Adventure Forge Storage.`);
       setTitle('');
       setVersion('');
       setDescription('');
@@ -209,9 +212,7 @@ export function StudioReleasesManager({
 
   const handleDeleteRelease = async (release: GameRelease) => {
     const confirmed = window.confirm(
-      `Delete release "${release.title}" v${release.version}${
-        release.storageKey ? ' and its ZIP file' : ''
-      }? This cannot be undone.`,
+      `Delete release "${release.title}" v${release.version}? The stored file stays available and existing download links are not destroyed.`,
     );
     if (!confirmed) return;
     setDeletingReleaseId(release.id);
@@ -227,13 +228,7 @@ export function StudioReleasesManager({
         result.releases || releases.filter((item) => item.id !== release.id),
       );
       setLastPublished((prev) => (prev?.id === release.id ? null : prev));
-      const message = result.fileKeptByReference
-        ? `Deleted ${release.title} v${release.version}. The ZIP file was kept because another release or game still uses it.`
-        : release.storageKey && result.fileDeleted === false
-          ? `Deleted ${release.title} v${release.version}. Its ZIP file could not be removed.`
-          : `Deleted ${release.title} v${release.version}${
-              release.storageKey ? ' and its ZIP file' : ''
-            }.`;
+      const message = `Deleted release ${release.title} v${release.version}. Stored files and file records are preserved in Adventure Forge Storage.`;
       setListMessage(message);
       onStatusMessage(message);
       await onRefreshCatalog();
@@ -273,9 +268,10 @@ export function StudioReleasesManager({
               Publish a Game Release
             </h2>
             <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-              Upload a game ZIP with its title, version, description, and release date. Releases
-              stay in this browser and go into the site update ZIP when you press Publish to
-              Store. They are not public until Verify Live Store succeeds.
+              Upload a game ZIP with its title, version, description, and release date. Files
+              upload to Adventure Forge Storage with resumable, verified transfer. Published
+              releases are served from that same persistent library; press Verify Live Store
+              to confirm the public storefront serves them.
             </p>
           </div>
           <button
@@ -376,7 +372,7 @@ export function StudioReleasesManager({
                 <div>
                   <p className="text-sm font-semibold text-white">Game ZIP file *</p>
                   <p className="text-xs text-zinc-400">
-                    Pick the .zip from this device. It stays in this browser and goes into the Publish to Store site update ZIP.
+                    Pick the .zip from this device. It uploads directly to Adventure Forge Storage and is kept persistently.
                   </p>
                 </div>
               </div>
@@ -423,7 +419,7 @@ export function StudioReleasesManager({
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>
                   Saved {uploaded.fileName} ({formatReleaseBytes(uploaded.sizeBytes) || 'saved'})
-                  in this browser.
+                  in Adventure Forge Storage.
                 </span>
               </p>
             )}
@@ -452,16 +448,15 @@ export function StudioReleasesManager({
           {lastPublished && (
             <div className="rounded-2xl border border-amber-400/35 bg-amber-400/[0.07] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs text-amber-100">
-                Saved locally: {lastPublished.title} v{lastPublished.version}. It is not live
-                yet. Press Publish to Store, upload content/site-update.zip, then press Verify
-                Live Store.
+                Saved in Adventure Forge Storage: {lastPublished.title} v{lastPublished.version}.
+                Press Verify Live Store to confirm the public storefront serves it.
               </p>
               <a
                 href={releaseDownloadHref(lastPublished)}
                 download={lastPublished.fileName || 'release.zip'}
                 className="inline-flex min-h-[38px] items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-4 text-xs font-semibold text-emerald-100"
               >
-                Open local download
+                Open stored download
               </a>
             </div>
           )}
@@ -481,10 +476,10 @@ export function StudioReleasesManager({
         <div>
           <h2 className="font-display text-xl font-bold text-white">Published Releases</h2>
           <p className="mt-1 text-xs sm:text-sm text-zinc-400">
-            Releases marked <span className="text-emerald-300">Live in store</span> are served
-            by the public site. Releases marked <span className="text-amber-300">Published
-            locally — not live yet</span> exist only in this browser. Use Delete to remove a
-            local release and its ZIP file. Other releases stay online.
+            Releases marked <span className="text-emerald-300">Live in store</span> are verified
+            and served by the public site. Releases marked <span className="text-amber-300">Stored
+            — not verified live yet</span> are already in Adventure Forge Storage. Delete removes
+            the release record only; stored files stay available.
           </p>
         </div>
 

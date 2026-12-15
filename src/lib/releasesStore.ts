@@ -1,14 +1,13 @@
-// Local releases store. Releases stay in this browser and are published by the
-// Owner Studio site update ZIP through public/releases.json and public/uploads/*.
+// Release records backed by Adventure Forge Storage.
+// Public releases are read from /releases.json served by the persistent library.
 import type {GameRelease, StudioGameRecord} from '../../shared/types.ts';
+import {resolveMediaUrl} from './localStudioStore.ts';
 import {
-  deleteLocalFile,
-  listLocalGames,
-  listLocalReleases,
-  resolveMediaUrl,
-  saveLocalRelease,
-  deleteLocalRelease,
-} from './localStudioStore.ts';
+  deleteStudioReleaseRemote,
+  listStudioReleasesRemote,
+  saveStudioReleaseRemote,
+} from './storageClient.ts';
+import {StorageApiError} from '../../shared/storageTypes.ts';
 
 export function todayIsoDate(): string {
   const now = new Date();
@@ -69,6 +68,7 @@ function normalizeRelease(raw: unknown): GameRelease | null {
         : 0,
     downloadUrl,
     storageKey: typeof value.storageKey === 'string' ? value.storageKey : '',
+    ...(typeof value.sha256 === 'string' && value.sha256 ? {sha256: value.sha256} : {}),
     contentType: typeof value.contentType === 'string' ? value.contentType : 'application/zip',
     status: value.status === 'published' ? 'published' : 'draft',
     createdAt:
@@ -91,8 +91,8 @@ export function sortReleasesNewestFirst(releases: GameRelease[]): GameRelease[] 
   });
 }
 
-// Public storefront releases come only from the published static file. Local
-// IndexedDB releases stay private until the site update is verified live.
+// Public storefront releases come from the persistent library API through
+// /releases.json. Static fallback files are still read when no server is present.
 export async function fetchPublicReleases(): Promise<GameRelease[]> {
   const byId = new Map<string, GameRelease>();
   try {
@@ -120,7 +120,7 @@ export async function fetchStudioReleases(): Promise<{
   error?: string;
 }> {
   try {
-    const releases = (await listLocalReleases())
+    const releases = (await listStudioReleasesRemote())
       .map(normalizeRelease)
       .filter((item): item is GameRelease => item !== null);
     return {ok: true, releases: sortReleasesNewestFirst(releases)};
@@ -128,8 +128,8 @@ export async function fetchStudioReleases(): Promise<{
     return {
       ok: false,
       releases: [],
-      code: 'LOCAL_STORAGE_ERROR',
-      error: err instanceof Error ? err.message : 'Could not read releases in this browser.',
+      code: err instanceof StorageApiError ? err.code : 'STORAGE_ERROR',
+      error: err instanceof Error ? err.message : 'Could not read releases from Adventure Forge Storage.',
     };
   }
 }
@@ -142,13 +142,14 @@ export async function saveStudioRelease(
     if (!normalized) {
       return {ok: false, code: 'INVALID_RELEASE', error: 'The release data is incomplete.'};
     }
-    await saveLocalRelease(normalized);
-    return {ok: true, releases: sortReleasesNewestFirst(await listLocalReleases())};
+    await saveStudioReleaseRemote(normalized);
+    const saves = await listStudioReleasesRemote();
+    return {ok: true, releases: sortReleasesNewestFirst(saves)};
   } catch (err) {
     return {
       ok: false,
-      code: 'LOCAL_STORAGE_ERROR',
-      error: err instanceof Error ? err.message : 'Could not save the release in this browser.',
+      code: err instanceof StorageApiError ? err.code : 'STORAGE_ERROR',
+      error: err instanceof Error ? err.message : 'Could not save the release in Adventure Forge Storage.',
     };
   }
 }
@@ -164,47 +165,20 @@ export async function deleteStudioRelease(
   error?: string;
 }> {
   try {
-    const existing = await listLocalReleases();
-    const target = existing.find((item) => item.id === releaseId);
-    if (!target) {
-      return {ok: false, code: 'RELEASE_NOT_FOUND', error: 'Release not found.'};
-    }
-    const remaining = existing.filter((item) => item.id !== releaseId);
-    await deleteLocalRelease(releaseId);
-    let fileDeleted = false;
-    let fileKeptByReference = false;
-    if (target.storageKey) {
-      const referencedByRelease = remaining.some(
-        (item) =>
-          item.storageKey === target.storageKey ||
-          (Boolean(target.downloadUrl) && item.downloadUrl === target.downloadUrl),
-      );
-      let referencedByGame = false;
-      if (!referencedByRelease) {
-        const games: StudioGameRecord[] = await listLocalGames().catch(() => []);
-        referencedByGame = games.some(
-          (game) =>
-            game.gcsObjectKey === target.storageKey ||
-            (Boolean(target.downloadUrl) && game.downloadPackageUrl === target.downloadUrl),
-        );
-      }
-      if (referencedByRelease || referencedByGame) {
-        fileKeptByReference = true;
-      } else {
-        await deleteLocalFile(target.storageKey);
-        fileDeleted = true;
-      }
-    }
+    await deleteStudioReleaseRemote(releaseId);
+    const releases = (await listStudioReleasesRemote())
+      .map(normalizeRelease)
+      .filter((item): item is GameRelease => item !== null);
     return {
       ok: true,
-      releases: sortReleasesNewestFirst(remaining),
-      fileDeleted,
-      fileKeptByReference,
+      releases: sortReleasesNewestFirst(releases),
+      fileDeleted: false,
+      fileKeptByReference: true,
     };
   } catch (err) {
     return {
       ok: false,
-      code: 'LOCAL_STORAGE_ERROR',
+      code: err instanceof StorageApiError ? err.code : 'STORAGE_ERROR',
       error: err instanceof Error ? err.message : 'Could not delete the release.',
     };
   }
@@ -225,6 +199,7 @@ export async function publishStudioRelease(
 }
 
 function releaseFromGame(game: StudioGameRecord): GameRelease {
+  const sha = game.packageSha256 || (game.gcsObjectKey && /^[a-f0-9]{64}$/i.test(game.gcsObjectKey) ? game.gcsObjectKey : '');
   return {
     id: makeReleaseId(),
     gameId: game.id,
@@ -235,7 +210,8 @@ function releaseFromGame(game: StudioGameRecord): GameRelease {
     fileName: game.downloadPackageName || 'game.zip',
     sizeBytes: game.pwaBundle?.zipSizeBytes || 0,
     downloadUrl: game.downloadPackageUrl,
-    storageKey: game.gcsObjectKey || '',
+    storageKey: sha || game.gcsObjectKey || '',
+    ...(sha ? {sha256: sha} : {}),
     contentType: 'application/zip',
     status: 'draft',
     createdAt: new Date().toISOString(),
@@ -255,6 +231,7 @@ export async function recordReleaseForUploadedGame(
   if (!game.downloadPackageUrl) {
     return {ok: false, error: 'The uploaded game has no download URL.'};
   }
+  const sha = game.packageSha256 || (game.gcsObjectKey && /^[a-f0-9]{64}$/i.test(game.gcsObjectKey) ? game.gcsObjectKey : '');
   const release: GameRelease = {
     id: makeReleaseId(),
     gameId: game.id,
@@ -269,17 +246,16 @@ export async function recordReleaseForUploadedGame(
         ? meta.sizeBytes
         : game.pwaBundle?.zipSizeBytes || 0,
     downloadUrl: game.downloadPackageUrl,
-    storageKey: game.gcsObjectKey || '',
+    storageKey: sha || game.gcsObjectKey || '',
+    ...(sha ? {sha256: sha} : {}),
     contentType: 'application/zip',
     status: 'draft',
     createdAt: new Date().toISOString(),
   };
-  const saved = await saveStudioRelease(release);
-  if (!saved.ok) return {ok: false, error: saved.error};
-  return {
-    ok: true,
-    release: saved.releases?.find((item) => item.id === release.id) || release,
-  };
+  const result = await saveStudioRelease(release);
+  if (!result.ok) return {ok: false, error: result.error};
+  const saved = result.releases?.find((item) => item.id === release.id) || release;
+  return {ok: true, release: saved};
 }
 
 // Called when the owner publishes a game listing. It publishes the newest

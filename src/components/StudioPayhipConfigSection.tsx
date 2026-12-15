@@ -215,10 +215,10 @@ export function StudioPayhipConfigSection({
       }
       await onRefreshAll();
       onStatusMessage(
-        `Saved Payhip & URL configuration for “${updated.title}” in this browser. Press Publish to Store, upload the ZIP to the repository, then press Verify Live Store to make it live.`,
+        `Saved Payhip & URL configuration for “${updated.title}” in Adventure Forge Storage. Press Verify Live Store to confirm the live storefront serves it.`,
       );
     } catch {
-      onStatusMessage('Could not save Payhip game configuration in this browser.');
+      onStatusMessage('Could not save Payhip game configuration in Adventure Forge Storage.');
     } finally {
       setSavingGameId(null);
     }
@@ -253,10 +253,10 @@ export function StudioPayhipConfigSection({
       }
       await onRefreshAll();
       onStatusMessage(
-        `Created “${created.title}” in this browser (saved as Draft until you publish the site update).`,
+        `Created “${created.title}” in Adventure Forge Storage (saved as Draft until you publish it).`,
       );
     } catch {
-      onStatusMessage('Could not create game configuration in this browser.');
+      onStatusMessage('Could not create game configuration in Adventure Forge Storage.');
     } finally {
       setCreatingGame(false);
     }

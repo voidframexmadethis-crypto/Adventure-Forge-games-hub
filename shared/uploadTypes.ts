@@ -1,5 +1,5 @@
 // Supported Owner Studio upload file types.
-// Size is not a type check: the server validates the real file signature for every type.
+// The persistent storage engine stores the declared type and verifies SHA-256 content integrity.
 
 export type UploadCategory = 'archive' | 'image' | 'video' | 'audio' | 'code' | 'model';
 export type UploadKind = 'package' | 'media';

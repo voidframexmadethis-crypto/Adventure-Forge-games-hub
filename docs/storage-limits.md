@@ -1,31 +1,36 @@
-# Storage limits for Adventure Forge
+# Storage capacity and limits
 
-Adventure Forge does not use hosted persistent storage. It keeps uploaded files
-in this browser only.
+Adventure Forge stores game ZIPs, media, and library metadata in persistent
+storage owned by Adventure Forge. Browser IndexedDB and GitHub repository
+uploads are not used as permanent storage.
 
 ## Where data lives
 
-- Games, releases, and uploaded files stay in this browser's IndexedDB.
-- Publishing uses a site update ZIP downloaded by **Publish to Store** in Owner
-  Studio and added to the repository as `content/site-update.zip`. The workflow
-  merges existing games and older releases before committing. A game is marked
-  live only after **Verify Live Store** confirms the public site serves it.
+- Stored files are written to the persistent `STORAGE_DIR` directory on the
+  storage server (default `.data/storage`) as immutable, content-addressed
+  blobs with SHA-256 verification.
+- Game records, release records, file records, and publication records are JSON
+  files in the same persistent directory.
+- Owner Studio uploads directly to the storage server in resumable parts with
+  automatic retry, progress, duplicate detection, and integrity checks.
+- The public storefront and customer downloads read the same persistent library
+  through the storage server.
 
-## Limits
+## Capacity
 
-- Browser storage is limited by the browser and device. Clearing site data
-  deletes local drafts and files.
-- The site update ZIP carries each file twice: once in Base64 and once in
-  Base85. The ZIP is larger than the original files.
-- GitHub's web upload accepts files up to 25 MB. The repository also has its
-  normal repository size guidelines.
-- The workflow updates repository files. Rebuilding or deploying the public
-  site is a separate host action unless the host is connected to the repository.
-- There is no hosted upload quota because there is no hosted storage service.
-- The app sets no cap on the number of games, releases, or files.
+- The application sets no artificial upload-size ceiling and no game, release,
+  or file-count quota. `maxUploadBytes` is `null`.
+- Capacity is limited by the actual disk configured for `STORAGE_DIR` and by the
+  host's network and compute capacity. The engine does not claim unlimited
+  storage.
+- The health endpoint reports the real filesystem free and total bytes. Add disk
+  capacity on the host as the library grows.
+- Each stored file is kept while its file record exists; deleting a release
+  record keeps the stored file and its download link data intact.
 
-## No hosted provider
+## Deployment requirement
 
-No hosted storage provider is connected. No API keys, tokens, or new accounts
-were added. Removing hosted storage keeps uploaded files local to one device
-until the site update ZIP is published.
+The static Worker host has no writable persistent disk, so it cannot run this
+storage engine. Production use requires deploying `build/storage-server.mjs`
+with a persistent `STORAGE_DIR` and the built `dist/` frontend behind the public
+HTTPS URL.

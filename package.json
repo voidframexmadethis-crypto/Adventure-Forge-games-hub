@@ -12,7 +12,11 @@
     "lint": "tsc --noEmit",
     "splain:test": "tsx scripts/test-splain.ts",
     "build:worker": "esbuild worker/index.ts --bundle --format=esm --platform=neutral --target=es2022 --outfile=build/worker.js --log-level=warning",
-    "build:site": "npm run build && npm run build:worker"
+    "build:storage": "esbuild server/storageServer.ts --bundle --format=esm --platform=node --target=node22 --outfile=build/storage-server.mjs --log-level=warning",
+    "build:site": "npm run build && npm run build:worker && npm run build:storage",
+    "storage:serve": "node build/storage-server.mjs",
+    "storage:dev": "tsx server/storageServer.ts",
+    "test:storage": "node scripts/test-storage-engine.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

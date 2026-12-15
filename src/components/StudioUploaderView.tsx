@@ -146,8 +146,7 @@ export function StudioUploaderView({
     [form.screenshotsText],
   );
 
-  // Saves cover art, banners, screenshots, audio and video in this browser.
-  // The site update ZIP carries them to the live store.
+  // Saves cover art, banners, screenshots, audio and video to persistent storage.
   const uploadMediaWithProgress = async (
     file: File,
     label: string,
@@ -173,18 +172,18 @@ export function StudioUploaderView({
       return;
     }
     setUploadProgress({
-      label: `${label} saved in this browser`,
+      label: `${label} saved in Adventure Forge Storage`,
       percent: 100,
     });
     onDone(result.asset.url, result.asset.originalName);
     onStatusMessage(
-      `Saved ${result.asset.originalName} in this browser. Press Publish to Store to include it in the public store update.`,
+      `Saved ${result.asset.originalName} in Adventure Forge Storage. File is persistent and verified.`,
     );
     void onUploadCompleted();
     window.setTimeout(() => setUploadProgress(null), 1600);
   };
 
-  // Saves a game file in this browser. The site update ZIP carries it to the live store.
+  // Uploads and verifies a game file in Adventure Forge Storage.
   const uploadZipBundleWithProgress = async (file: File) => {
     setUploadProgress({label: `Preparing ${file.name}...`, percent: 1});
 
@@ -212,7 +211,7 @@ export function StudioUploaderView({
     }
 
     setUploadProgress({
-      label: 'ZIP saved in this browser.',
+      label: 'ZIP saved in Adventure Forge Storage.',
       percent: 100,
     });
     setForm((prev) => ({
@@ -253,8 +252,8 @@ export function StudioUploaderView({
     await onUploadCompleted(result.game);
     onStatusMessage(
       form.status === 'published'
-        ? `Package saved for "${result.game.title}" locally. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published locally in the Releases tab, not live yet. Press Publish to Store, upload the ZIP, then press Verify Live Store.${releaseNote}`
-        : `Package saved for "${result.game.title}" as a local draft. A draft release is ready in the Releases tab. Mark it public-ready, then press Publish to Store, upload the ZIP, and press Verify Live Store.${releaseNote}`,
+        ? `Package saved for "${result.game.title}" in Adventure Forge Storage. Release v${form.versionPlaceholder.trim().replace(/^v/i, '') || result.game.versionPlaceholder || '1.0.0'} is published in the Releases tab. Press Verify Live Store to confirm the live storefront serves it.${releaseNote}`
+        : `Package saved for "${result.game.title}" as a draft in Adventure Forge Storage. A draft release is ready in the Releases tab. Mark it public-ready, then press Verify Live Store.${releaseNote}`,
     );
     window.setTimeout(() => setUploadProgress(null), 1800);
   };
@@ -450,7 +449,7 @@ export function StudioUploaderView({
                 Drag &amp; drop your game file here
               </p>
               <p className="mt-1 text-sm text-zinc-400">
-                Files stay in this browser and go into the Publish to Store site update ZIP.
+                Files upload to Adventure Forge Storage with resumable, verified transfer.
               </p>
               <label className="mt-4 gold-pill-button min-h-[56px] px-6 rounded-full text-base font-extrabold text-[#07080A] inline-flex items-center gap-2 cursor-pointer">
                 <UploadCloud className="w-4 h-4" />
@@ -519,7 +518,7 @@ export function StudioUploaderView({
                   type="text"
                   value={form.storageProviderLabel}
                   onChange={(e) => setForm({...form, storageProviderLabel: e.target.value})}
-                  placeholder="e.g. External HTTPS URL, site update ZIP"
+                  placeholder="e.g. Stored file URL or external HTTPS URL"
                   className="w-full min-h-[44px] rounded-xl border border-white/10 bg-[#07080A] px-3.5 text-xs text-white focus:outline-none focus:border-amber-400"
                 />
               </div>

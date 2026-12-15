@@ -95,7 +95,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // Optional local Worker API (Splain explainer route) runs in `wrangler dev` on port 8787.
+      // Local Adventure Forge storage server runs on port 8787 (`npm run storage:dev`).
       proxy: {
         '/api': 'http://127.0.0.1:8787',
       },

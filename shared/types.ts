@@ -144,6 +144,7 @@ export interface GameRelease {
   sizeBytes: number;
   downloadUrl: string;
   storageKey: string;
+  sha256?: string;
   contentType: string;
   status: ReleaseStatus;
   createdAt: string;

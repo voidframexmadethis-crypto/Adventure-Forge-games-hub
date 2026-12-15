@@ -1,20 +1,17 @@
-// Backend-free Owner Studio uploads.
-// Files are written to this browser's IndexedDB. The storefront on this device
-// can show them right away. To make them live for visitors, Owner Studio exports
-// a site update zip with public/catalog.json and public/uploads/*.
+// Owner Studio uploads now go to Adventure Forge Storage through resumable
+// multipart transfers. Files are verified with SHA-256 and stored persistently.
 import type {
-  DirectUploadCompleteResponse,
   UploadedPublicAsset,
 } from '../../shared/uploadProtocol.ts';
-import type {UploadKind} from '../../shared/uploadTypes.ts';
 import type {PwaBundleInfo, StudioGameRecord} from '../../shared/types.ts';
+import {StorageApiError} from '../../shared/storageTypes.ts';
 import {
   buildPwaBundle,
   getLocalGame,
   resolveMediaUrl,
-  saveLocalFile,
   saveLocalGamePatch,
 } from './localStudioStore.ts';
+import {uploadFileResumable} from './storageClient.ts';
 
 export interface DirectUploadProgress {
   percent: number;
@@ -23,7 +20,7 @@ export interface DirectUploadProgress {
 
 interface DirectUploadBaseParams {
   file: File;
-  /** Kept for compatibility. No backend request is made. */
+  /** Kept for compatibility. Storage access is same-origin and needs no token. */
   authHeaders?: Record<string, string>;
   onProgress?: (progress: DirectUploadProgress) => void;
 }
@@ -52,37 +49,31 @@ export type MediaUploadResult =
   | {ok: true; kind: 'media'; asset: UploadedPublicAsset}
   | UploadFailure;
 
-type InternalParams = DirectUploadBaseParams & {
-  kind: UploadKind;
-  gameId?: string;
-  title?: string;
-  publishNow?: boolean;
-  externalStoragePath?: string;
-};
-
-function clampPercent(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(100, Math.round(value)));
-}
-
 function emit(params: DirectUploadBaseParams, percent: number, label: string): void {
-  params.onProgress?.({percent: clampPercent(percent), label});
+  if (!Number.isFinite(percent)) return;
+  params.onProgress?.({percent: Math.max(0, Math.min(100, Math.round(percent))), label});
 }
 
-function emptyChecksums(path: string, size: number) {
+function uploadFailure(err: unknown): UploadFailure {
+  if (err instanceof StorageApiError) {
+    return {
+      ok: false,
+      status: err.status,
+      error: err.message,
+      code: err.code,
+    };
+  }
   return {
-    bucketName: 'browser',
-    objectKey: path,
-    sizeBytes: size,
-    generation: 'local',
-    crc32c: '',
-    md5Hash: '',
+    ok: false,
+    status: 0,
+    error: err instanceof Error ? err.message : 'The file could not be saved in Adventure Forge Storage.',
+    code: 'STORAGE_UPLOAD_FAILED',
   };
 }
 
-async function runLocalUpload(
-  params: InternalParams,
-): Promise<{ok: true; response: DirectUploadCompleteResponse} | UploadFailure> {
+export async function uploadGamePackageDirect(
+  params: GamePackageUploadOptions,
+): Promise<PackageUploadResult> {
   const {file} = params;
   if (file.size === 0) {
     return {
@@ -92,109 +83,73 @@ async function runLocalUpload(
       code: 'EMPTY_FILE',
     };
   }
-
   try {
-    const kind = params.kind === 'package' ? 'package' : 'media';
-    emit(params, 5, `Saving ${file.name} in this browser...`);
-
-    const stored = await saveLocalFile(file, kind);
-    const storagePath = stored.path;
-    const storageType = stored.type;
-    const fileUrl = stored.url;
-    const storageLabel = 'This browser (site update ZIP)';
-    emit(params, 92, 'Finishing upload...');
-
-    if (params.kind === 'package') {
-      const existing = params.gameId ? await getLocalGame(params.gameId) : null;
-      const title =
-        params.title?.trim() || existing?.title || file.name.replace(/\.[^.]+$/, '') || 'Untitled';
-      const pwaBundle = buildPwaBundle(file);
-      const game = await saveLocalGamePatch(existing?.id ?? null, {
-        title,
-        status: params.publishNow ? 'published' : existing?.status || 'draft',
-        hasDownloadPackage: true,
-        downloadPackageName: file.name,
-        downloadPackageUrl: fileUrl,
-        externalStoragePath: params.externalStoragePath?.trim() || existing?.externalStoragePath || fileUrl,
-        storageProviderLabel: storageLabel,
-        gcsObjectKey: storagePath,
-        pwaBundle,
-        deliveryType: existing?.deliveryType || 'download',
-        downloadFormatLabel: existing?.downloadFormatLabel || 'Static package',
-        downloadPlatforms: existing?.downloadPlatforms || [],
-        testedInstallPlatforms: existing?.testedInstallPlatforms || [],
-      });
-      emit(
-        params,
-        100,
-        'Saved in this browser. Press Publish to Store to include it in the public store update.',
-      );
-      return {
-        ok: true,
-        response: {
-          kind: 'package',
-          game,
-          pwaBundle,
-          upload: emptyChecksums(storagePath, file.size),
-        },
-      };
-    }
-
-    const asset: UploadedPublicAsset = {
-      url: fileUrl,
-      originalName: file.name,
-      sizeBytes: file.size,
-      contentType: storageType,
-      gcsObjectKey: storagePath,
-      crc32c: '',
-      md5Hash: '',
-    };
+    const stored = await uploadFileResumable(file, {
+      kind: 'package',
+      onProgress: ({percent, label}) => emit(params, percent, label),
+    });
+    const pwaBundle = buildPwaBundle(file);
+    const existing = params.gameId ? await getLocalGame(params.gameId) : null;
+    const title =
+      params.title?.trim() || existing?.title || file.name.replace(/\.[^.]+$/, '') || 'Untitled';
+    const game = await saveLocalGamePatch(existing?.id ?? null, {
+      title,
+      status: params.publishNow ? 'published' : existing?.status || 'draft',
+      hasDownloadPackage: true,
+      downloadPackageName: file.name,
+      downloadPackageUrl: stored.downloadUrl,
+      externalStoragePath: params.externalStoragePath?.trim() || existing?.externalStoragePath || stored.downloadUrl,
+      storageProviderLabel: 'Adventure Forge Storage',
+      gcsObjectKey: stored.sha256,
+      packageSha256: stored.sha256,
+      pwaBundle,
+      deliveryType: existing?.deliveryType || 'download',
+      downloadFormatLabel: existing?.downloadFormatLabel || 'Stored game package',
+      downloadPlatforms: existing?.downloadPlatforms || [],
+      testedInstallPlatforms: existing?.testedInstallPlatforms || [],
+    });
     emit(
       params,
       100,
-      'Saved in this browser. Press Publish to Store to include it in the public store update.',
+      stored.duplicate
+        ? 'Upload complete. Duplicate detected; the existing stored file was reused.'
+        : 'Saved in Adventure Forge Storage. File is persistent and verified.',
     );
-    return {
-      ok: true,
-      response: {
-        kind: 'media',
-        asset,
-        upload: emptyChecksums(storagePath, file.size),
-      },
-    };
+    return {ok: true, kind: 'package', game, pwaBundle};
   } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'The file could not be saved in this browser. Check that storage is allowed.',
-      code: 'LOCAL_STORAGE_FAILED',
-    };
+    return uploadFailure(err);
   }
-}
-
-export async function uploadGamePackageDirect(
-  params: GamePackageUploadOptions,
-): Promise<PackageUploadResult> {
-  const result = await runLocalUpload({...params, kind: 'package'});
-  if (!result.ok) return result;
-  const response = result.response;
-  if (response.kind !== 'package') {
-    return {ok: false, status: 500, error: 'Unexpected upload response.', code: 'UPLOAD_RESPONSE_MISMATCH'};
-  }
-  return {ok: true, kind: 'package', game: response.game, pwaBundle: response.pwaBundle};
 }
 
 export async function uploadMediaFileDirect(params: MediaUploadOptions): Promise<MediaUploadResult> {
-  const result = await runLocalUpload({...params, kind: 'media'});
-  if (!result.ok) return result;
-  const response = result.response;
-  if (response.kind !== 'media') {
-    return {ok: false, status: 500, error: 'Unexpected upload response.', code: 'UPLOAD_RESPONSE_MISMATCH'};
+  const {file} = params;
+  if (file.size === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'The file is empty (0 bytes). Choose a file that contains data.',
+      code: 'EMPTY_FILE',
+    };
   }
-  return {ok: true, kind: 'media', asset: response.asset};
+  try {
+    const stored = await uploadFileResumable(file, {
+      kind: 'media',
+      onProgress: ({percent, label}) => emit(params, percent, label),
+    });
+    const asset: UploadedPublicAsset = {
+      url: stored.downloadUrl,
+      originalName: file.name,
+      sizeBytes: stored.sizeBytes,
+      contentType: stored.contentType,
+      gcsObjectKey: stored.sha256,
+      crc32c: '',
+      md5Hash: '',
+    };
+    emit(params, 100, 'Saved in Adventure Forge Storage. File is persistent and verified.');
+    return {ok: true, kind: 'media', asset};
+  } catch (err) {
+    return uploadFailure(err);
+  }
 }
 
 export {resolveMediaUrl};
