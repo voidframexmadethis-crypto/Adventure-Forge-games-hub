@@ -874,6 +874,7 @@ export function OwnerStudioPage({
           ...prev,
           id: data.game!.id,
           title: prev.title || data.game!.title,
+          coverImage: prev.coverImage || data.game!.coverImage,
           status: data.game!.status,
           externalStoragePath: data.game!.externalStoragePath || prev.externalStoragePath,
           downloadPackageUrl: data.game!.downloadPackageUrl,

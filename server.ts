@@ -644,6 +644,74 @@ function ensureStorageDirs() {
 
 const STORE_BACKUP_FILE = path.join(DATA_DIR, 'store.backup.json');
 
+const MAX_PACKAGE_COVER_BYTES = 8 * 1024 * 1024;
+const PACKAGE_COVER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const PACKAGE_COVER_PREFERRED = [
+  'icon-512',
+  'icon-384',
+  'icon-192',
+  'icon',
+  'apple-touch-icon',
+  'logo',
+  'cover',
+  'banner',
+  'hero',
+  'splash',
+  'thumbnail',
+  'poster',
+];
+
+function packageCoverContentType(ext: string): string {
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
+  return 'image/jpeg';
+}
+
+// Chooses the image inside an uploaded package that best serves as the game cover art.
+// Manifest icons win, then files with icon / logo / cover style names, then the shallowest image.
+function pickPackageCoverEntry(
+  entryNames: string[],
+  manifestIcons?: Array<{src?: string; sizes?: string}>,
+): string | null {
+  const byLowerName = new Map(entryNames.map((name) => [name.toLowerCase(), name]));
+
+  for (const icon of manifestIcons || []) {
+    const rawSrc = typeof icon?.src === 'string' ? icon.src.trim() : '';
+    if (!rawSrc) continue;
+    const cleanSrc = rawSrc.split('?')[0]!.split('#')[0]!.replace(/^\.?\//, '');
+    const match = byLowerName.get(cleanSrc.toLowerCase());
+    if (match && PACKAGE_COVER_EXTENSIONS.has(path.extname(match).toLowerCase())) {
+      return match;
+    }
+  }
+
+  const images = entryNames.filter((name) =>
+    PACKAGE_COVER_EXTENSIONS.has(path.extname(name).toLowerCase()),
+  );
+  if (images.length === 0) return null;
+
+  const rank = (name: string): number => {
+    const base = path.basename(name).toLowerCase().replace(/\.[^.]+$/, '');
+    const index = PACKAGE_COVER_PREFERRED.findIndex(
+      (token) =>
+        base === token ||
+        base.startsWith(`${token}-`) ||
+        base.startsWith(`${token}_`) ||
+        base.includes(token),
+    );
+    return index === -1 ? PACKAGE_COVER_PREFERRED.length : index;
+  };
+
+  const ranked = [...images].sort((a, b) => {
+    const byRank = rank(a) - rank(b);
+    if (byRank !== 0) return byRank;
+    const byDepth = a.split('/').length - b.split('/').length;
+    return byDepth !== 0 ? byDepth : a.localeCompare(b);
+  });
+  return ranked[0] ?? null;
+}
+
 function readFirstBytes(filePath: string, count: number): Buffer {
   const fd = fs.openSync(filePath, 'r');
   try {
@@ -3975,7 +4043,13 @@ async function startServer() {
 
       let totalUncompressed = 0;
       const htmlCandidates: string[] = [];
-      let manifestData: {name?: string; short_name?: string; description?: string} | null = null;
+      const archiveEntries = new Map<string, (typeof rawEntries)[number]>();
+      let manifestData: {
+        name?: string;
+        short_name?: string;
+        description?: string;
+        icons?: Array<{src?: string; sizes?: string; type?: string}>;
+      } | null = null;
       let manifestFound = false;
 
       try {
@@ -3988,6 +4062,7 @@ async function startServer() {
           if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
             throw new Error(`ZIP uncompressed contents exceed the ${MAX_ZIP_LABEL} limit.`);
           }
+          archiveEntries.set(rel, entry);
           const lowerRel = rel.toLowerCase();
           if (lowerRel.endsWith('.html') || lowerRel.endsWith('.htm')) {
             htmlCandidates.push(rel);
@@ -4025,6 +4100,43 @@ async function startServer() {
         return a.split('/').length - b.split('/').length;
       });
       const entryFile = htmlCandidates[0] || '';
+
+      // Use the cover art that the package already carries, so a new game never shows a blank icon.
+      const coverEntryName = pickPackageCoverEntry(
+        Array.from(archiveEntries.keys()),
+        manifestData?.icons,
+      );
+      let packageCoverUrl = '';
+      const coverEntry = coverEntryName ? archiveEntries.get(coverEntryName) : undefined;
+      if (coverEntry && !coverEntry.isDirectory) {
+        try {
+          const coverData = coverEntry.getData();
+          if (coverData.length > 0 && coverData.length <= MAX_PACKAGE_COVER_BYTES) {
+            ensureStorageDirs();
+            const coverExt = PACKAGE_COVER_EXTENSIONS.has(
+              path.extname(coverEntryName || '').toLowerCase(),
+            )
+              ? path.extname(coverEntryName || '').toLowerCase()
+              : '.png';
+            const coverFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${coverExt}`;
+            const coverPath = path.resolve(UPLOADS_DIR, coverFileName);
+            if (coverPath.startsWith(UPLOADS_DIR + path.sep)) {
+              fs.writeFileSync(coverPath, coverData);
+              packageCoverUrl = `/uploads/${coverFileName}`;
+              const coverGcsCfg = getGcsConfig();
+              if (coverGcsCfg.configured) {
+                await uploadObjectToGcs({
+                  objectKey: normalizeGcsKey(coverGcsCfg.prefix, 'media', coverFileName),
+                  buffer: coverData,
+                  contentType: packageCoverContentType(coverExt),
+                });
+              }
+            }
+          }
+        } catch {
+          // A damaged image entry keeps the default placeholder art.
+        }
+      }
 
       ensureStorageDirs();
       const zipFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`;
@@ -4090,6 +4202,7 @@ async function startServer() {
         savedGame = {
           ...existing,
           status: publishNow ? 'published' : existing.status,
+          coverImage: existing.coverImage || packageCoverUrl,
           externalStoragePath: requestedExternalPath || existing.externalStoragePath || '',
           downloadPackageUrl: zipUrl,
           downloadPackageName: rawFilename,
@@ -4119,7 +4232,7 @@ async function startServer() {
           vaultExclusive: false,
           description:
             typeof manifestData?.description === 'string' ? manifestData.description.trim() : '',
-          coverImage: '',
+          coverImage: packageCoverUrl,
           heroImage: '',
           screenshots: [],
           trailerUrl: '',
